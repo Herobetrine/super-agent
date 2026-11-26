@@ -139,7 +139,7 @@ async fn claude_full_access_turn_sends_through_the_bus() {
         prompt: "say hello to the lead".into(),
         images: vec![],
         cwd: home.path().into(),
-        route: Route { provider: provider["id"].as_str().unwrap().into(), model: "claude-opus-5-5".into(), mode: "cli".into(), reasoning_effort: None },
+        route: Route { provider: provider["id"].as_str().unwrap().into(), model: "claude-opus-5-5".into(), mode: "cli".into(), options: Default::default(), reasoning_effort: None },
         profile: "full".into(),
         writable: true,
         session_id: None,
@@ -268,7 +268,7 @@ async fn codex_full_access_turn_sends_through_the_bus() {
         prompt: "say hello to the lead".into(),
         images: vec![],
         cwd: home.path().into(),
-        route: Route { provider: provider["id"].as_str().unwrap().into(), model: "stub-model".into(), mode: "cli".into(), reasoning_effort: None },
+        route: Route { provider: provider["id"].as_str().unwrap().into(), model: "stub-model".into(), mode: "cli".into(), options: Default::default(), reasoning_effort: None },
         profile: "full".into(),
         writable: true,
         session_id: None,
@@ -464,6 +464,7 @@ async fn live_pair(keeper_prompt: &'static str, worker_prompt: &'static str) {
                 provider: side.provider.clone(),
                 model: side.model.clone(),
                 mode: "cli".into(),
+                options: Default::default(),
                 reasoning_effort: None,
             },
             profile: "full".into(),
@@ -610,7 +611,7 @@ async fn claude_receives_a_note_while_its_tool_runs() {
         prompt: "run the slow command".into(),
         images: vec![],
         cwd: home.path().into(),
-        route: Route { provider: provider["id"].as_str().unwrap().into(), model: "claude-opus-5-5".into(), mode: "cli".into(), reasoning_effort: None },
+        route: Route { provider: provider["id"].as_str().unwrap().into(), model: "claude-opus-5-5".into(), mode: "cli".into(), options: Default::default(), reasoning_effort: None },
         profile: "full".into(),
         writable: true,
         session_id: None,
@@ -666,7 +667,7 @@ async fn live_cross_harness_advise() {
             Ok(())
         })
         .unwrap();
-    let route = Route { provider: advisor.provider.clone(), model: advisor.model.clone(), mode: "cli".into(), reasoning_effort: None };
+    let route = Route { provider: advisor.provider.clone(), model: advisor.model.clone(), mode: "cli".into(), options: Default::default(), reasoning_effort: None };
     engine.set_advisor(Some(1), Some((&advisor.agent, &route))).unwrap();
     let bus = CollabBus::start(data.path(), None).await.unwrap();
     bus.set_consultant(Arc::new(engine.clone()));
@@ -682,7 +683,7 @@ async fn live_cross_harness_advise() {
         prompt: prompt.into(),
         images: vec![],
         cwd: work.path().into(),
-        route: Route { provider: worker.provider.clone(), model: worker.model.clone(), mode: "cli".into(), reasoning_effort: None },
+        route: Route { provider: worker.provider.clone(), model: worker.model.clone(), mode: "cli".into(), options: Default::default(), reasoning_effort: None },
         profile: "full".into(),
         writable: true,
         session_id: None,
@@ -775,7 +776,7 @@ async fn claude_keepalive_shares_the_next_turns_prefix_without_touching_the_sess
         prompt: prompt.into(),
         images: vec![],
         cwd: home.path().into(),
-        route: Route { provider: provider.clone(), model: "claude-opus-5-5".into(), mode: "cli".into(), reasoning_effort: None },
+        route: Route { provider: provider.clone(), model: "claude-opus-5-5".into(), mode: "cli".into(), options: Default::default(), reasoning_effort: None },
         profile: "full".into(),
         writable: true,
         session_id: session,

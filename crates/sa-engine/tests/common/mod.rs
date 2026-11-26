@@ -151,6 +151,16 @@ struct Fake {
 }
 
 impl Adapter for Fake {
+    fn capabilities(&self, _: Option<&sa_engine::adapter::Route>) -> sa_engine::adapter::AdapterCapabilities {
+        sa_engine::adapter::AdapterCapabilities {
+            mid_turn_input: self.local.get("fixture_mid_turn_input").and_then(Value::as_bool)
+                .unwrap_or(matches!(self.name, "codex" | "claude")),
+            native_images: matches!(self.name, "codex" | "claude" | "antigravity"),
+            options: self.local.get("fixture_options").map(|v| serde_json::from_value(v.clone()).unwrap()).unwrap_or_default(),
+            ..Default::default()
+        }
+    }
+
     fn agent(&self) -> &'static str {
         self.name
     }

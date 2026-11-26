@@ -16,6 +16,94 @@ fn catalog() -> Value {
     value
 }
 
+fn option_catalog() -> Value {
+    use sa_engine::adapter::{OptionDescriptor, OptionKind};
+    let mut catalog = catalog();
+    let tier = OptionDescriptor {
+        key: "tier".into(),
+        label: "Tier".into(),
+        kind: OptionKind::Select { values: vec!["fast".into()], default: None },
+    };
+    catalog["fixture_options"] = json!([
+        &tier,
+        OptionDescriptor { key: "old_tier".into(), ..tier.clone() },
+        OptionDescriptor { key: "switch".into(), label: "Switch".into(), kind: OptionKind::Bool { default: false } }
+    ]);
+    catalog
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn selection_rejects_invalid_options_before_creating_a_ticket() {
+    use sa_engine::adapter::RouteOptionError;
+    let fx = Fx::new(script(|_| async { Ok("verified".into()) }), option_catalog());
+    for (options, expected) in [
+        (json!({"obsolete":true}), RouteOptionError::Unknown("obsolete".into())),
+        (json!({"tier":true}), RouteOptionError::WrongType("tier".into())),
+        (json!({"tier":"other"}), RouteOptionError::DisallowedValue("tier".into())),
+    ] {
+        let mut pick = route("default", "low");
+        pick["options"] = options;
+        let mut params = fx.params();
+        params.selections = Some(json!({"codex":pick}));
+        let error = fx.engine.create(params).await.unwrap_err();
+        assert_eq!(error.downcast_ref::<RouteOptionError>(), Some(&expected));
+    }
+    assert_eq!(fx.int("SELECT count(*) FROM tickets"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reopening_a_bound_route_drops_stale_options_with_one_warning() {
+    let mut fx = Fx::new(script(|ctx| async move {
+        assert_eq!(json!(ctx.req.route.options), json!({"tier":"fast"}));
+        Ok("verified".into())
+    }), option_catalog());
+    let mut pick = route("default", "low");
+    pick["options"] = json!({"tier":"fast"});
+    let mut params = fx.params();
+    params.selections = Some(json!({"codex": pick}));
+    let ticket = fx.begin(params).await;
+    fx.finish(ticket, "done").await;
+    pick["options"]["retired"] = json!(true);
+    pick["options"]["old_tier"] = json!("retired-value");
+    pick["options"]["switch"] = json!("true");
+    fx.engine.db().tx(|q| {
+        q.run("UPDATE native_routes SET route=? WHERE job=(SELECT id FROM jobs WHERE ticket=? AND parent IS NULL)",
+            &[&pick.to_string(), &ticket])?;
+        Ok(())
+    }).unwrap();
+    fx.restart(quiet()).await;
+    fx.engine.follow(ticket, "再核对一次", false).unwrap();
+    fx.engine.start().unwrap();
+    fx.finish(ticket, "done").await;
+    assert_eq!(payloads(&fx, "SELECT payload FROM events WHERE kind='route.options_ignored'"),
+        [json!({"agent":"codex","keys":["old_tier","retired","switch"]})]);
+    let saved = fx.all("SELECT route FROM native_routes");
+    let saved: Value = serde_json::from_str(saved[0]["route"].as_str().unwrap()).unwrap();
+    assert_eq!(saved["options"], json!({"tier":"fast"}));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn option_only_dispatch_checks_the_recipient_and_replay_identity() {
+    let fx = Fx::new(script(|ctx| async move {
+        if ctx.depth() == 0 && ctx.turn() == 1 {
+            let command = send(json!({"options":{"tier":"fast"}}));
+            return Ok([send(json!({"id":"invalid","options":{"tier":false}})),
+                command.clone(), command, send(json!({"model":"default","options":{}}))].join("\n"));
+        }
+        if ctx.depth() == 1 {
+            assert_eq!(ctx.req.route.options.get("tier"), Some(&json!("fast")));
+        }
+        Ok("verified".into())
+    }), option_catalog());
+    let ticket = fx.begin(fx.params()).await;
+    fx.finish(ticket, "done").await;
+    assert_eq!(fx.int("SELECT count(*) FROM jobs WHERE parent IS NOT NULL"), 1);
+    let rejected = payloads(&fx, "SELECT payload FROM events WHERE kind='protocol.rejected' ORDER BY seq");
+    assert_eq!(rejected.len(), 2);
+    assert!(rejected[0]["reason"].as_str().unwrap().contains("类型"));
+    assert!(rejected[1]["reason"].as_str().unwrap().contains("同一消息 ID"));
+}
+
 fn route(model: &str, effort: &str) -> Value {
     json!({"provider":"test-local", "model":model, "mode":"cli", "reasoning_effort":effort})
 }

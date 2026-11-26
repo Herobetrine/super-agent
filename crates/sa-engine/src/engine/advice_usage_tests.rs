@@ -61,6 +61,7 @@ async fn timeout_retains_usage_and_records_a_terminal_without_cancelling_the_cal
         provider: "test-local".into(),
         model: "fixture".into(),
         mode: "cli".into(),
+        options: Default::default(),
         reasoning_effort: None,
     };
     engine

@@ -49,6 +49,9 @@ fn probe(
         writeln!(output, "gemini-fixture\tFixture Gemini")?;
         output.flush()?;
         "agy-models"
+    } else if args.windows(2).any(|pair| pair == ["-p", "/effort"]) {
+        send(output, &json!({"command":{"data":{"adjustable":true,"available":["low","high"],"current":"low"}}}))?;
+        "agy-effort"
     } else if args.ends_with(&["auth".into(), "status".into()]) {
         send(output, &json!({"loggedIn":true,"apiProvider":"firstParty"}))?;
         "claude-auth"
@@ -87,6 +90,7 @@ fn match_frame(
 fn replay(
     script: &str,
     rpc: bool,
+    args: &[String],
     input: &mut impl BufRead,
     output: &mut impl Write,
     receipt: &mut impl Write,
@@ -114,6 +118,7 @@ fn replay(
             match action.as_str() {
                 "expect" => {
                     let mut expected = value.clone();
+                    let absent = expected.as_object_mut().and_then(|fields| fields.shift_remove("absent"));
                     let notification = expected
                         .as_object_mut()
                         .and_then(|fields| fields.shift_remove("notification"))
@@ -124,10 +129,21 @@ fn replay(
                         !notification || actual.get("id").is_none(),
                         "expected notification without id, received {actual}"
                     );
+                    if let Some(pointer) = absent {
+                        let pointer = pointer.as_str().context("absent requires a JSON pointer")?;
+                        ensure!(actual.pointer(pointer).is_none(), "expected {pointer} to be absent, received {actual}");
+                    }
                     if let Some(id) = actual.get("id").filter(|id| !id.is_null()) {
                         let method = actual["method"].as_str().map(str::to_owned);
                         requests.push((method, id.clone()));
                     }
+                    writeln!(receipt, "{line_number}")?;
+                }
+                "expect_args" => {
+                    let pair: [String; 2] = serde_json::from_value(value["pair"].clone())?;
+                    let present = value["present"].as_bool().context("missing argument expectation")?;
+                    ensure!(args.windows(2).any(|args| args == pair.as_slice()) == present,
+                        "unexpected presence of argument pair {pair:?}");
                     writeln!(receipt, "{line_number}")?;
                 }
                 "respond" | "respond_error" => {
@@ -246,7 +262,7 @@ fn run() -> Result<u8> {
         .ok()
         .map(TcpStream::connect)
         .transpose()?;
-    replay(&script, rpc, &mut input, &mut output, &mut receipt)
+    replay(&script, rpc, &args, &mut input, &mut output, &mut receipt)
 }
 
 fn main() -> ExitCode {

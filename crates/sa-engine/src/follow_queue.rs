@@ -19,11 +19,6 @@ pub enum Promotion {
     NextTurn,
 }
 
-fn supports_mid_turn_notes(agent: &str) -> bool {
-    // M1.4's adapter capability table will replace this mapping.
-    matches!(agent, "codex" | "claude")
-}
-
 #[derive(Debug)]
 pub struct NotQueued;
 
@@ -69,6 +64,7 @@ pub(crate) fn submit(
     body: &str,
     resume: bool,
     additions: &[Value],
+    native_images: bool,
 ) -> Result<FollowOutcome> {
     let job = int_of(root, "id");
     let state = str_of(root, "state");
@@ -96,7 +92,7 @@ pub(crate) fn submit(
         Ok(FollowOutcome::Queued { id })
     } else {
         schedule(q, root, resume)?;
-        let seq = deliver(q, ticket, root, body, additions)?;
+        let seq = deliver(q, ticket, root, body, additions, native_images)?;
         fresh_turn(q, job)?;
         if !additions.is_empty() {
             validate_manifests(q, job)?;
@@ -219,6 +215,7 @@ fn deliver(
     root: &Map<String, Value>,
     body: &str,
     additions: &[Value],
+    native_images: bool,
 ) -> Result<i64> {
     let id = int_of(root, "id");
     if !additions.is_empty() {
@@ -227,7 +224,7 @@ fn deliver(
                 .as_str()
                 .is_some_and(crate::images::is_image_name)
         });
-        if new_images && !crate::images::supports_native_images(str_of(root, "agent")) {
+        if new_images && !native_images {
             bail!(crate::images::UNSUPPORTED);
         }
         let mut manifest = manifest(q, id)?;
@@ -315,7 +312,7 @@ impl Engine {
             let root = q.root(ticket)?;
             let job = int_of(&root, "id");
             if str_of(&root, "state") == "running"
-                && supports_mid_turn_notes(str_of(&root, "agent"))
+                && self.capabilities(str_of(&root, "agent"), None).mid_turn_input
                 && str_of(&row, "manifest") == "[]"
             {
                 let seq = q.steering_note(ticket, job, &row["body"])?;
@@ -437,7 +434,7 @@ pub(crate) fn revoke_assignment(q: &Q, job: i64) -> Result<()> {
 }
 
 /// Called after route, quota and workspace gates, before building the packet.
-pub(crate) fn admit(q: &Q, root: &Map<String, Value>) -> Result<bool> {
+pub(crate) fn admit(q: &Q, root: &Map<String, Value>, native_images: bool) -> Result<bool> {
     let job = int_of(root, "id");
     let ticket = int_of(root, "ticket");
     if !q.exists(
@@ -467,7 +464,7 @@ pub(crate) fn admit(q: &Q, root: &Map<String, Value>) -> Result<bool> {
         return Ok(false);
     };
     let files: Vec<Value> = serde_json::from_str(str_of(&item, "manifest"))?;
-    deliver(q, ticket, root, str_of(&item, "body"), &files)?;
+    deliver(q, ticket, root, str_of(&item, "body"), &files, native_images)?;
     changed(q.run(
         "DELETE FROM follow_queue WHERE id=?",
         &[&int_of(&item, "id")],

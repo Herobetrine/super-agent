@@ -62,6 +62,7 @@ fn request(cwd: &std::path::Path, model: &str, effort: &str) -> RunRequest {
             provider: "google".into(),
             model: model.into(),
             mode: "cli".into(),
+            options: Default::default(),
             reasoning_effort: Some(effort.into()),
         },
         profile: "readonly".into(),

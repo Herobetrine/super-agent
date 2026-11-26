@@ -215,7 +215,7 @@ fn recovery_of(q: &Q, j: &JobCtx) -> Result<Value> {
 /// `envelope(j)` (S:302-375) in exact key order, plus the Rust-port fields
 /// `harness_health` and `recovery` after `autonomy`, and `project_knowledge`
 /// after them when the project has active entries.
-pub fn envelope(q: &Q, j: &JobCtx, harness_health: Value) -> Result<Map<String, Value>> {
+pub fn envelope(q: &Q, j: &JobCtx, harness_health: Value, native_images: impl Fn(&str) -> bool) -> Result<Map<String, Value>> {
     let t = q
         .one("SELECT * FROM tickets WHERE id=?", &[&j.ticket])?
         .unwrap_or_default();
@@ -281,7 +281,7 @@ pub fn envelope(q: &Q, j: &JobCtx, harness_health: Value) -> Result<Map<String, 
     let mut caps = Map::new();
     for a in AGENTS {
         let mut cap = json!({"read_project": true, "write_project": p::can_write(a, &j.profile),
-            "native_images": crate::images::supports_native_images(a)});
+            "native_images": native_images(a)});
         if let Some(commands) = readonly_commands(a) {
             cap["readonly_commands"] = json!(commands);
         }

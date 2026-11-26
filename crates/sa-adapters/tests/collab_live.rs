@@ -211,6 +211,7 @@ async fn live_collaboration_scenario() {
         provider,
         model,
         mode: "cli".into(),
+        options: Default::default(),
         reasoning_effort: None,
     };
     sa_adapters::common::select(&catalog, &route).unwrap();

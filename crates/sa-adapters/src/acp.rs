@@ -382,7 +382,7 @@ pub(crate) async fn run_server(
             };
             *callback_active.lock().unwrap()=Some(sid.clone()); callback_emit.session(&sid);
             if antigravity {
-                configure_native(&connection, &callback_req, &sid, &session, restricted_mode.as_deref()).await?;
+                configure_native(&connection, &callback_req, &sid, &session, restricted_mode.as_deref(), &callback_emit).await?;
             } else if let Some(mode)=&restricted_mode {
                 let advertised=session["modes"]["availableModes"].as_array().is_some_and(|m|m.iter().any(|m|m["id"]==*mode));
                 if !advertised{return Err(sdk::Error::invalid_params());}
@@ -532,6 +532,7 @@ async fn configure_native(
     sid: &str,
     session: &Value,
     mode: Option<&str>,
+    emit: &Emit,
 ) -> Result<(), sdk::Error> {
     let mut changed = false;
     if req.route.model != "@native" {
@@ -587,18 +588,26 @@ async fn configure_native(
     {
         return Err(sdk::Error::invalid_params().data("native route readback mismatch"));
     }
-    if let Some(effort) = &req.route.reasoning_effort {
+    let mut effort = crate::antigravity::thought_level(&req.route);
+    if req.route.options.contains_key("thought_level")
+        && effort.is_some_and(|v| native_option(loaded, "thought_level", v).is_err())
+    {
+        // ACP's live session descriptor is authoritative for the bound model.
+        emit.journal("route.options_ignored", json!({"agent":"antigravity","keys":["thought_level"]}));
+        effort = req.route.reasoning_effort.as_deref();
+    }
+    if let Some(effort) = effort {
         native_option(loaded, "thought_level", effort)?;
         let configured = connection
             .send_request(SetSessionConfigOptionRequest::new(
                 sid.to_string(),
                 "thought_level",
-                effort.as_str(),
+                effort,
             ))
             .block_task()
             .await?;
         let value = serde_json::to_value(configured)?;
-        if native_option(&value, "thought_level", effort)?["currentValue"] != *effort {
+        if native_option(&value, "thought_level", effort)?["currentValue"] != effort {
             return Err(sdk::Error::invalid_params().data("native effort readback mismatch"));
         }
     }

@@ -49,7 +49,7 @@ fn explicit_routes_fail_closed_for_stale_providers_models_and_desktops() {
         "providers": [{"id": "p", "models": [{"id": "m"}, {"id": "hidden", "available": false}]}],
         "modes": [{"id": "cli", "available": true}, {"id": "desktop", "available": false}]
     });
-    let route = |p: &str, m: &str, mode: &str| Route { provider: p.into(), model: m.into(), mode: mode.into(), reasoning_effort: None };
+    let route = |p: &str, m: &str, mode: &str| Route { provider: p.into(), model: m.into(), mode: mode.into(), options: Default::default(), reasoning_effort: None };
     assert_eq!(select(&cat, &route("p", "m", "cli")).unwrap(), route("p", "m", "cli"));
     for (r, retryable) in [(route("p", "hidden", "cli"), true), (route("other", "m", "cli"), true), (route("p", "m", "desktop"), false)] {
         let e = select(&cat, &r).unwrap_err();
@@ -87,7 +87,7 @@ fn request(profile: &str, writable: bool) -> RunRequest {
         prompt: "p".into(),
         images: vec![],
         cwd: std::env::current_dir().unwrap(),
-        route: Route { provider: "p".into(), model: "m".into(), mode: "cli".into(), reasoning_effort: None },
+        route: Route { provider: "p".into(), model: "m".into(), mode: "cli".into(), options: Default::default(), reasoning_effort: None },
         profile: profile.into(),
         writable,
         session_id: None,

@@ -1082,7 +1082,11 @@ impl Adapter for DeepSeek {
     ) -> BoxFuture<'static, Result<RunOutcome, AdapterError>> {
         let sys = self.sys.clone();
         let customs = custom::snapshot(&self.registry, "deepseek");
-        Box::pin(async move { run(sys, customs, request, host, Emit(events), cancel).await })
+        let images = crate::images::check(self, &request);
+        Box::pin(async move {
+            images?;
+            run(sys, customs, request, host, Emit(events), cancel).await
+        })
     }
 }
 
@@ -1096,7 +1100,6 @@ async fn run(
     cancel: CancellationToken,
 ) -> Result<RunOutcome, AdapterError> {
     resume_runtime(&mut sys, &req.route.provider, req.session_id.as_deref())?;
-    crate::images::check(&req)?;
     let boundary = scope("deepseek", &req, &host, &cancel, true).await?;
     let mut d = discover(&sys, &cancel)
         .await

@@ -17,7 +17,7 @@ use futures::future::BoxFuture;
 use futures::stream::{self, StreamExt};
 use regex::Regex;
 use sa_engine::adapter::{
-    Adapter, AdapterError, Catalog, ErrorClass, EventSink, Route, RunOutcome, RunRequest, TurnHost,
+    Adapter, AdapterCapabilities, AdapterError, OptionDescriptor, OptionKind, Catalog, ErrorClass, EventSink, Route, RunOutcome, RunRequest, TurnHost,
 };
 use sa_engine::resilience::classify::{classified, classify_text, from_http_status};
 use serde::{Deserialize, Serialize};
@@ -453,7 +453,7 @@ async fn discover_sources(
                     let (env, key, overrides) = (&env, &key, overrides.as_str());
                     async move {
                         if route.is_some_and(|route| {
-                            route.reasoning_effort.is_none() || model["id"] != route.model
+                            thought_level(route).is_none() || model["id"] != route.model
                         }) {
                             return (model, None);
                         }
@@ -625,6 +625,41 @@ async fn discover_sources(
 }
 
 impl Adapter for Antigravity {
+    fn capabilities(&self, route: Option<&Route>) -> AdapterCapabilities {
+        let mut caps = AdapterCapabilities {
+            native_images: true,
+            ..Default::default()
+        };
+        if route.is_some_and(|r| r.mode != "cli") {
+            return caps;
+        }
+        let mut values = ["low", "medium", "high", "xhigh", "max"].map(String::from).to_vec();
+        let mut default = None;
+        // A completed native /effort probe can narrow the CLI's vocabulary
+        // for this provider and model. Reuse its normal freshness and identity.
+        if let Some(r) = route.filter(|r| matches!(r.provider.as_str(), "google" | "adc"))
+            && let Ok((env, overrides)) = environment(&self.sys, &r.provider, None, false)
+        {
+            let key = DiscoveryInputs::read(&self.sys).native_key(&env, &r.provider, &overrides);
+            match self.probes.read::<Effort>(&key, &r.model) {
+                Some(Effort::Fixed) => return caps,
+                Some(Effort::Adjustable { available, current }) => {
+                    values.retain(|v| available.contains(v));
+                    default = values.contains(&current).then_some(current);
+                }
+                None => {}
+            }
+        }
+        if !values.is_empty() {
+            caps.options.push(OptionDescriptor {
+                key: "thought_level".into(),
+                label: "思考强度".into(),
+                kind: OptionKind::Select { values, default },
+            });
+        }
+        caps
+    }
+
     fn agent(&self) -> &'static str {
         "antigravity"
     }
@@ -711,6 +746,10 @@ impl Adapter for Antigravity {
     }
 }
 
+pub(crate) fn thought_level(route: &Route) -> Option<&str> {
+    route.options.get("thought_level").and_then(Value::as_str).or(route.reasoning_effort.as_deref())
+}
+
 /// Tool steps carry no id in the documented frames; key them by the
 /// step's own id when present, else by tool name.
 fn tool_key(step: &Value) -> Option<String> {
@@ -723,19 +762,19 @@ fn tool_key(step: &Value) -> Option<String> {
 /// `run(o)` (AG:151-205).
 async fn run(
     adapter: &Antigravity,
-    req: RunRequest,
+    mut req: RunRequest,
     host: Arc<dyn TurnHost>,
     emit: Emit,
     cancel: CancellationToken,
     eviction: &mut Option<(ProbeKey, Stamp)>,
 ) -> Result<RunOutcome, AdapterError> {
     let sys = &adapter.sys;
-    crate::images::check(&req)?;
+    crate::images::check(adapter, &req)?;
     let boundary = scope("antigravity", &req, &host, &cancel, false).await?;
     let started = Instant::now();
     let inputs = DiscoveryInputs::read(sys);
     let mut read_cache = true;
-    let (d, s) = loop {
+    let (d, mut s) = loop {
         let mut d = discover(adapter, &inputs, &cancel, Some(&req.route), read_cache)
             .await
             .map_err(|e| {
@@ -760,6 +799,12 @@ async fn run(
         }
     };
     let timing = DiscoveryTiming::new(started, d.used_cached_probes && !d.probed, !read_cache);
+    if s.options.contains_key("thought_level") && adapter.capabilities(Some(&s)).validate_options(&s).is_err() {
+        // The native model list may have changed since the engine bound this route.
+        s.options.remove("thought_level");
+        req.route.options.remove("thought_level");
+        emit.journal("route.options_ignored", json!({"agent":"antigravity","keys":["thought_level"]}));
+    }
     let high = boundary == "danger-full-access";
     if !req.images.is_empty() {
         image_provider(&s.provider)?;
@@ -828,8 +873,8 @@ async fn run(
     if s.model != "@native" {
         args.extend(["--model".to_string(), s.model.clone()]);
     }
-    if let Some(effort) = &s.reasoning_effort {
-        args.extend(["--effort".into(), effort.clone()]);
+    if let Some(effort) = thought_level(&s) {
+        args.extend(["--effort".into(), effort.to_owned()]);
     }
     if high {
         args.extend([
@@ -1208,6 +1253,7 @@ int main(int argc, char **argv) {
             provider: provider.into(),
             model: model.into(),
             mode: "cli".into(),
+            options: Default::default(),
             reasoning_effort: effort.map(str::to_string),
         }
     }
@@ -1380,6 +1426,23 @@ int main(int argc, char **argv) {
                     .iter()
                     .any(|line| line.contains("\trun\t"))
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_json_thought_level_reaches_the_cli_and_respects_model_values() {
+        for (value, expected) in [("high", Some("high")), ("max", None)] {
+            let root = tempfile::tempdir().unwrap();
+            let mut sys = fixture_sys(root.path());
+            sys.set("FAKE_AGY_LOG_ARGS", "1");
+            let mut pick = route("google", "model-b", None);
+            pick.options.insert("thought_level".into(), json!(value));
+            assert_eq!(run_fixture(sys, pick).await.unwrap().text, "fixture-ok");
+            let calls = calls(root.path());
+            let run = calls.iter().find(|line| line.starts_with("google\trun\t")).unwrap();
+            let args: Vec<_> = run.split('\t').collect();
+            let effort = args.windows(2).find(|pair| pair[0] == "--effort").map(|pair| pair[1]);
+            assert_eq!(effort, expected);
         }
     }
 

@@ -16,7 +16,7 @@ use futures::FutureExt;
 use futures::future::{BoxFuture, Shared, join_all};
 use regex::Regex;
 use sa_engine::adapter::{
-    Adapter, AdapterError, Catalog, ErrorClass, EventSink, Route, RunOutcome, RunRequest, TurnHost,
+    Adapter, AdapterCapabilities, AdapterError, OptionDescriptor, OptionKind, Catalog, ErrorClass, EventSink, Route, RunOutcome, RunRequest, TurnHost,
 };
 use sa_engine::resilience::classify::{
     MAX_QUOTA_RESET, classified, classify_text, claude_api_retry, from_http_status, quota,
@@ -934,6 +934,23 @@ async fn discover_with(
 }
 
 impl Adapter for Claude {
+    fn capabilities(&self, route: Option<&Route>) -> AdapterCapabilities {
+        let mut caps = AdapterCapabilities {
+            mid_turn_input: true,
+            native_fork: true, // --fork-session during keepalive
+            native_images: true,
+            ..Default::default()
+        };
+        if route.is_none_or(|r| r.mode == "cli") {
+            caps.options.push(OptionDescriptor {
+                key: "ultracode".into(),
+                label: "Ultracode".into(),
+                kind: OptionKind::Bool { default: false },
+            });
+        }
+        caps
+    }
+
     fn agent(&self) -> &'static str {
         "claude"
     }
@@ -985,7 +1002,11 @@ impl Adapter for Claude {
         crate::cache_policy::select_fallback(&mut sys, ttl);
         let customs = custom::snapshot(&self.registry, "claude");
         let cache = self.probes.clone();
-        Box::pin(async move { run(sys, customs, request, host, Emit(events), cancel, false, cache).await })
+        let images = crate::images::check(self, &request);
+        Box::pin(async move {
+            images?;
+            run(sys, customs, request, host, Emit(events), cancel, false, cache).await
+        })
     }
 
     /// A forked, unpersisted one-line turn on the same session. Claude Code
@@ -1008,7 +1029,28 @@ impl Adapter for Claude {
         crate::cache_policy::select_fallback(&mut sys, ttl);
         let customs = custom::snapshot(&self.registry, "claude");
         let cache = self.probes.clone();
-        Some(Box::pin(async move { run(sys, customs, request, host, Emit(events), cancel, true, cache).await }))
+        let images = crate::images::check(self, &request);
+        Some(Box::pin(async move {
+            images?;
+            run(sys, customs, request, host, Emit(events), cancel, true, cache).await
+        }))
+    }
+}
+
+fn add_turn_options(args: &mut Vec<String>, route: &Route, mut settings: Value) {
+    let ultracode = route.options.get("ultracode").and_then(Value::as_bool) == Some(true);
+    if let Some(effort) = &route.reasoning_effort {
+        args.extend(["--effort".into(), effort.clone()]);
+        if ultracode {
+            // --effort ultracode also sets xhigh. The independent setting
+            // keeps an explicitly selected effort and shares the gateway override.
+            settings["ultracode"] = json!(true);
+        }
+    } else if ultracode {
+        args.extend(["--effort".into(), "ultracode".into()]);
+    }
+    if settings.as_object().is_some_and(|fields| !fields.is_empty()) {
+        args.extend(["--settings".into(), settings.to_string()]);
     }
 }
 
@@ -1072,7 +1114,6 @@ async fn run(
     fork: bool,
     cache: ProbeCache,
 ) -> Result<RunOutcome, AdapterError> {
-    crate::images::check(&req)?;
     let boundary = scope("claude", &req, &host, &cancel, false).await?;
     let started = Instant::now();
     let exe = executable(&sys);
@@ -1239,15 +1280,15 @@ async fn run_selected(
         None if sdk => String::new(),
         None => r.base.clone(),
     };
+    let mut turn_settings = json!({});
     if endpoint(&gateway_base).is_ok_and(|u| local_host(u.host_str().unwrap_or_default())) {
-        let settings = local_gateway_settings(&env, &req.cwd, high)?;
-        let capabilities = settings["env"][MODEL_CAPABILITIES]
+        turn_settings = local_gateway_settings(&env, &req.cwd, high)?;
+        let capabilities = turn_settings["env"][MODEL_CAPABILITIES]
             .as_str()
             .unwrap_or_default();
+        // Claude applies settings.env after inherited shell variables. Carry
+        // the same narrow gateway override into the per-session --settings.
         env.set(MODEL_CAPABILITIES, capabilities);
-        // Claude applies settings.env after inherited shell variables. A narrow
-        // per-session override keeps this local gateway compatibility setting effective.
-        args.extend(["--settings".into(), settings.to_string()]);
     }
     if high {
         env.set("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST", "1");
@@ -1283,9 +1324,7 @@ async fn run_selected(
     .await?;
     args.push("--model".into());
     args.push(s.model.clone());
-    if let Some(effort) = &s.reasoning_effort {
-        args.extend(["--effort".into(), effort.clone()]);
-    }
+    add_turn_options(&mut args, &s, turn_settings);
     if let Some(sid) = &req.session_id {
         args.push("--resume".into());
         args.push(sid.clone());
@@ -1761,6 +1800,19 @@ mod terminal_tests {
         let error = quota_failure(classified(ErrorClass::Cancelled, "cancelled"), None, true);
         assert_eq!(error.class, ErrorClass::Cancelled);
         assert!(!error.quota_exhausted());
+    }
+
+    #[test]
+    fn ultracode_preserves_explicit_effort_and_gateway_settings() {
+        let route: Route = serde_json::from_value(json!({"provider":"p","model":"m","mode":"cli",
+            "reasoning_effort":"high","options":{"ultracode":true}})).unwrap();
+        let mut args = Vec::new();
+        let settings = json!({"env":{"gateway":"override"}});
+        add_turn_options(&mut args, &route, settings.clone());
+        assert_eq!(&args[..3], ["--effort", "high", "--settings"]);
+        assert_eq!(args.len(), 4);
+        assert_eq!(serde_json::from_str::<Value>(&args[3]).unwrap(),
+            json!({"env":settings["env"], "ultracode":true}));
     }
 
     #[test]

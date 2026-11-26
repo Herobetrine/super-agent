@@ -628,6 +628,7 @@ async fn failed_stack_member_is_only_retried_when_the_gateway_route_needs_it() {
             provider: provider.clone(),
             model: model.into(),
             mode: "cli".into(),
+            options: Default::default(),
             reasoning_effort: None,
         };
         let probes = Probes::new(&cache, &key, true);

@@ -114,6 +114,7 @@ impl Harness {
             provider,
             model: model.into(),
             mode: "cli".into(),
+            options: Default::default(),
             reasoning_effort: None,
         }
     }
@@ -249,6 +250,10 @@ async fn replay(harness: Harness, scenario: &str) -> Replay {
 }
 
 async fn replay_turn(fixture: &ReplayFixture, scenario: &str, warm: bool) -> Replay {
+    replay_route(fixture, scenario, warm, fixture.harness.route()).await
+}
+
+async fn replay_route(fixture: &ReplayFixture, scenario: &str, warm: bool, route: Route) -> Replay {
     let harness = fixture.harness;
     let root = fixture.dir.path();
     let script = transcripts()
@@ -266,7 +271,7 @@ async fn replay_turn(fixture: &ReplayFixture, scenario: &str, warm: bool) -> Rep
         prompt: PROMPT.into(),
         images: vec![],
         cwd: root.to_owned(),
-        route: harness.route(),
+        route,
         profile: "full".into(),
         writable: true,
         session_id: (scenario == "resume").then(|| harness.session().into()),
@@ -310,14 +315,20 @@ async fn replay_turn(fixture: &ReplayFixture, scenario: &str, warm: bool) -> Rep
         .enumerate()
         .filter_map(|(index, line)| {
             let step: Value = serde_json::from_str(line).unwrap();
-            if step.get("expect").is_some() || step.get("expect_response").is_some() {
+            if ["expect", "expect_response", "expect_args"].iter().any(|key| step.get(*key).is_some()) {
                 Some(format!("{}\n", index + 1))
             } else {
                 None
             }
         })
         .collect();
-    let expected_probes = if warm { "" } else { harness.cold_probes() };
+    let expected_probes = if warm {
+        ""
+    } else if matches!(harness, Harness::Antigravity) && scenario == "options" {
+        "probe:agy-models\nprobe:agy-effort\n"
+    } else {
+        harness.cold_probes()
+    };
     let expected_receipt = format!("{expected_probes}{expected_frames}");
     let actual_receipt = fs::read_to_string(receipt)
         .unwrap_or_default()
@@ -375,6 +386,53 @@ async fn codex_normal() {
                 "turn/started"
             ]
         );
+    }
+}
+
+#[test]
+fn adapters_declare_their_native_capabilities() {
+    use sa_engine::adapter::{OptionKind, RouteOptionError};
+    let dir = tempfile::tempdir().unwrap();
+    let sys = Sys::new(vec![], dir.path().into(), dir.path().into());
+    for adapter in sa_adapters::all(sys) {
+        let mut route = Harness::Codex.route();
+        let caps = adapter.capabilities(Some(&route));
+        let agent = adapter.agent();
+        assert_eq!(caps.mid_turn_input, matches!(agent, "claude" | "codex"));
+        assert_eq!(caps.native_images, sa_engine::images::supports_native_images(agent));
+        assert_eq!(caps.native_fork, agent == "claude");
+        assert!(!caps.native_rollback);
+        let keys: Vec<_> = caps.options.iter().map(|d| d.key.as_str()).collect();
+        match agent {
+            "codex" => assert_eq!(keys, ["serviceTier"]),
+            "claude" => {
+                assert_eq!(keys, ["ultracode"]);
+                assert_eq!(caps.options[0].kind, OptionKind::Bool { default: false });
+                route.options.insert("ultracode".into(), json!("true"));
+                assert_eq!(caps.validate_options(&route), Err(RouteOptionError::WrongType("ultracode".into())));
+            }
+            "antigravity" => assert_eq!(keys, ["thought_level"]),
+            "deepseek" | "acp" => assert!(keys.is_empty()),
+            _ => panic!("unexamined adapter {agent}"),
+        }
+        route.mode = "desktop".into();
+        assert!(adapter.capabilities(Some(&route)).options.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn native_route_options_reach_the_turn_peer() {
+    for (harness, key, value, scenario, result, tool) in [
+        (Harness::Codex, "serviceTier", json!("priority"), "options", "Codex fixture result.\n", "command-1"),
+        (Harness::Claude, "ultracode", json!(true), "options", "Claude fixture result.\n", "tool-1"),
+        (Harness::Claude, "ultracode", json!(false), "normal", "Claude fixture result.\n", "tool-1"),
+        (Harness::Antigravity, "thought_level", json!("high"), "options", "Gemini fixture result.\n", "tool-1"),
+    ] {
+        let fixture = replay_fixture(harness, false).await;
+        let mut route = harness.route();
+        route.options.insert(key.into(), value);
+        fixture.adapter.capabilities(Some(&route)).validate_options(&route).unwrap();
+        replay_route(&fixture, scenario, false, route).await.assert_success(harness, result, tool, "ok");
     }
 }
 

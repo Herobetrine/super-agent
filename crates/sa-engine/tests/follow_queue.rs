@@ -110,7 +110,7 @@ async fn running_follows_are_private_until_each_committed_reply_delivers_one() {
         .db()
         .with(|q| {
             let job = sa_engine::job::JobCtx::from_row(&q.root(t)?);
-            let packet = sa_engine::job::envelope(q, &job, json!({}))?;
+            let packet = sa_engine::job::envelope(q, &job, json!({}), |a| fx.engine.capabilities(a, None).native_images)?;
             assert!(!serde_json::to_string(&packet)?.contains("private instruction"));
             Ok(())
         })
@@ -135,6 +135,22 @@ async fn running_follows_are_private_until_each_committed_reply_delivers_one() {
         json!(kinds),
         json!(["reply", "user.follow", "reply", "user.follow", "reply"])
     );
+}
+
+#[tokio::test]
+async fn promotion_uses_the_registered_adapters_capability() {
+    for (agent, supported, promotion) in [
+        ("deepseek", true, Promotion::Steered),
+        ("codex", false, Promotion::NextTurn),
+    ] {
+        let mut catalog = t1_catalog();
+        catalog["fixture_mid_turn_input"] = json!(supported);
+        let fx = Fx::new(script(|_| async { Ok("verified".into()) }), catalog);
+        let ticket = fx.create(fx.params().lead(agent)).await;
+        state(&fx, ticket, "running");
+        let queued = enqueue(&fx, ticket, "promote");
+        assert_eq!(fx.engine.promote_queued(ticket, queued).unwrap(), promotion);
+    }
 }
 
 #[tokio::test]
@@ -190,7 +206,7 @@ async fn compare_and_set_and_native_note_ack_are_scoped_to_the_item() {
                 assert_eq!(notes[0]["body"], "edited");
                 let job = sa_engine::job::JobCtx::from_row(&q.root(t)?);
                 assert_eq!(
-                    sa_engine::job::envelope(q, &job, json!({}))?["notes"],
+                    sa_engine::job::envelope(q, &job, json!({}), |a| fx.engine.capabilities(a, None).native_images)?["notes"],
                     json!([])
                 );
                 q.accept(who, &[notes[0]["seq"].as_i64().unwrap()])

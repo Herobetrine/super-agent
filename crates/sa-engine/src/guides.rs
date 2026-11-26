@@ -33,6 +33,7 @@ pub const BASE: &str = concat!(
     "and \"reasoning_effort\":\"<supported value from delegate_models.reasoning_efforts[model]>\" to SA_SEND.\n",
     "Choose the least costly authorized collaborator model and effort that can reliably do the assignment; escalate on evidence.\n",
     "Your own model stays fixed. Omit effort to use the harness default.\n",
+    "An authorized lead may also pass an options object with keys and values declared by the recipient's delegate_models.options. Omit options on a continue or when lead routing is disabled.\n",
     "If allow_lead_routing is false, omit model, reasoning_effort and permission_profile; inherit the fixed route and permissions.\n",
     "Only when allow_lead_routing is true may you add \"permission_profile\":\"<one of allowed_child_permissions>\" to SA_SEND.\n",
     "Grant only needed access. Use readonly for unrestricted-ticket checks that need no edits.\n",

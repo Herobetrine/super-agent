@@ -53,6 +53,7 @@ async fn fixture() -> (Fx, Who) {
         provider: "test-local".into(),
         model: "review".into(),
         mode: "cli".into(),
+        options: Default::default(),
         reasoning_effort: None,
     };
     fx.engine

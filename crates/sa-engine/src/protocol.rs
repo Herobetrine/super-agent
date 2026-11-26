@@ -137,6 +137,9 @@ pub fn route_value(r: &Route) -> Value {
     if let Some(effort) = &r.reasoning_effort {
         value["reasoning_effort"] = json!(effort);
     }
+    if !r.options.is_empty() {
+        value["options"] = json!(r.options);
+    }
     value
 }
 
@@ -147,7 +150,8 @@ pub fn route(v: Option<&Value>) -> Result<Route, String> {
         return Err(bad());
     };
     let mode = o.get("mode").and_then(Value::as_str);
-    if o.keys().any(|key| !matches!(key.as_str(), "provider" | "model" | "mode" | "reasoning_effort"))
+    if o.keys().any(|key| !matches!(key.as_str(), "provider" | "model" | "mode" | "reasoning_effort" | "options"))
+        || o.get("options").is_some_and(|v| !v.is_object())
         || !ident(o.get("provider"))
         || !ident(o.get("model"))
         || !matches!(mode, Some("cli" | "desktop"))
@@ -159,6 +163,8 @@ pub fn route(v: Option<&Value>) -> Result<Route, String> {
         provider: o["provider"].as_str().unwrap_or_default().to_string(),
         model: o["model"].as_str().unwrap_or_default().to_string(),
         mode: mode.unwrap_or_default().to_string(),
+        options: o.get("options").and_then(Value::as_object).into_iter().flatten()
+            .map(|(key, value)| (key.clone(), value.clone())).collect(),
         reasoning_effort: o.get("reasoning_effort").and_then(Value::as_str).map(str::to_string),
     })
 }
@@ -602,6 +608,24 @@ mod tests {
         let gone = json!({"provider": "p", "model": "c", "mode": "cli"});
         assert!(options(Some(&cat), Some(&gone)).unwrap().is_none());
         assert!(options(Some(&cat), None).is_err());
+    }
+
+    #[test]
+    fn route_options_round_trip_without_changing_legacy_rows() {
+        let legacy = json!({"provider":"p","model":"m","mode":"cli"});
+        let old: Route = serde_json::from_value(legacy.clone()).unwrap();
+        assert!(old.options.is_empty());
+        assert_eq!(json!(&old), legacy);
+        let mut selected = legacy;
+        selected["options"] = json!({"serviceTier":"priority", "enabled":false});
+        let parsed = route(Some(&selected)).unwrap();
+        assert_eq!(route_value(&parsed), selected);
+        assert_eq!(serde_json::from_value::<Route>(selected.clone()).unwrap(), parsed);
+        assert_eq!(json!(parsed), selected);
+        for invalid in [json!("priority"), Value::Null, json!([])] {
+            selected["options"] = invalid;
+            assert!(route(Some(&selected)).is_err());
+        }
     }
 
     #[test]

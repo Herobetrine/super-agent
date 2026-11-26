@@ -15,7 +15,7 @@ use crate::proc::{Lines, Proc, cancelled, capture, start};
 use crate::sys::Sys;
 use futures::future::BoxFuture;
 use sa_engine::adapter::{
-    Adapter, AdapterError, Catalog, ErrorClass, EventSink, RunOutcome, RunRequest, TurnHost,
+    Adapter, AdapterCapabilities, AdapterError, OptionDescriptor, OptionKind, Catalog, ErrorClass, EventSink, RunOutcome, RunRequest, TurnHost,
 };
 use sa_engine::resilience::classify::{classified, codex_error};
 use serde_json::{Map, Value, json};
@@ -204,6 +204,25 @@ fn is_tool_item(item: &Value) -> bool {
 }
 
 impl Adapter for Codex {
+    fn capabilities(&self, route: Option<&sa_engine::adapter::Route>) -> AdapterCapabilities {
+        let mut caps = AdapterCapabilities {
+            mid_turn_input: true,
+            native_images: true,
+            ..Default::default()
+        };
+        if route.is_none_or(|r| r.mode == "cli") {
+            caps.options.push(OptionDescriptor {
+                key: "serviceTier".into(),
+                label: "服务等级".into(),
+                kind: OptionKind::Select {
+                    values: ["default", "priority", "flex", "fast"].map(String::from).to_vec(),
+                    default: None,
+                },
+            });
+        }
+        caps
+    }
+
     fn agent(&self) -> &'static str {
         "codex"
     }
@@ -245,7 +264,11 @@ impl Adapter for Codex {
         let sys = self.sys.clone();
         let customs = custom::snapshot(&self.registry, "codex");
         let cache = self.probes.clone();
-        Box::pin(async move { run(sys, customs, request, host, Emit(events), cancel, cache).await })
+        let images = crate::images::check(self, &request);
+        Box::pin(async move {
+            images?;
+            run(sys, customs, request, host, Emit(events), cancel, cache).await
+        })
     }
 }
 
@@ -258,7 +281,6 @@ async fn run(
     cancel: CancellationToken,
     cache: ProbeCache,
 ) -> Result<RunOutcome, AdapterError> {
-    crate::images::check(&req)?;
     let perm = policy(&req.profile, req.writable)?;
     let started = std::time::Instant::now();
     let exe = codex_config::executable(&sys);
@@ -457,6 +479,7 @@ struct Turn {
     model: String,
     provider: String,
     reasoning_effort: Option<String>,
+    service_tier: Option<String>,
     perm: Policy,
     settings: Map<String, Value>,
     host: Arc<dyn TurnHost>,
@@ -515,6 +538,7 @@ impl Turn {
             model: s.model.clone(),
             provider: s.provider.clone(),
             reasoning_effort: s.reasoning_effort.clone(),
+            service_tier: s.options.get("serviceTier").and_then(Value::as_str).map(str::to_owned),
             perm,
             settings,
             host,
@@ -764,11 +788,11 @@ impl Turn {
                     json!({"provider": self.provider, "model": self.model, "mode": "cli"}),
                 );
                 self.send(json!({"id": 5, "method": "account/rateLimits/read", "params": {}}));
-                self.send(json!({
-                    "id": 3,
-                    "method": "turn/start",
-                    "params": {"threadId": thread, "input": self.input, "effort": self.reasoning_effort}
-                }));
+                let mut params = json!({"threadId": thread, "input": self.input, "effort": self.reasoning_effort});
+                if let Some(tier) = &self.service_tier {
+                    params["serviceTier"] = json!(tier);
+                }
+                self.send(json!({"id": 3, "method": "turn/start", "params": params}));
                 return Ok(None);
             }
             Some(3) => {
@@ -1088,7 +1112,7 @@ const recv = async () => JSON.parse((await lines.next()).value), send = (o) => p
                 base64::engine::general_purpose::STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=").unwrap()
             }).unwrap()],
             cwd: cwd.clone(),
-            route: sa_engine::adapter::Route { provider: "p".into(), model: "m".into(), mode: "cli".into(), reasoning_effort: Some("high".into()) },
+            route: sa_engine::adapter::Route { provider: "p".into(), model: "m".into(), mode: "cli".into(), options: Default::default(), reasoning_effort: Some("high".into()) },
             profile: "partial".into(),
             writable: true,
             session_id: None,
@@ -1183,7 +1207,7 @@ const recv = async () => JSON.parse((await lines.next()).value), send = o => pro
             let req = RunRequest {
                 ticket:1, job:1, turn:1, agent:"codex".into(), prompt:"test".into(),
                 images:vec![], cwd:cwd.clone(),
-                route:sa_engine::adapter::Route {provider:"p".into(),model:"m".into(),mode:"cli".into(),reasoning_effort:None},
+                route:sa_engine::adapter::Route {provider:"p".into(),model:"m".into(),mode:"cli".into(),options: Default::default(), reasoning_effort:None},
                 profile:"readonly".into(), writable:false,
                 session_id:(index == 1).then(|| "thread".into()), bus:None,
             };

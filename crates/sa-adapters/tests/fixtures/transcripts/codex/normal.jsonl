@@ -7,7 +7,7 @@
 {"emit":{"method":"mcpServer/startupStatus/updated","params":{"threadId":"00000000-0000-4000-8000-000000000001","name":"fixture-server","environmentId":null,"status":"starting","error":null,"failureReason":null},"emittedAtMs":1000}}
 {"expect":{"method":"account/rateLimits/read","params":{}}}
 {"respond":{"rateLimits":{"primary":null,"secondary":null}}}
-{"expect":{"method":"turn/start","params":{"threadId":"00000000-0000-4000-8000-000000000001","input":[{"type":"text","text":"Inspect fixture.txt."}]}}}
+{"expect":{"method":"turn/start","params":{"threadId":"00000000-0000-4000-8000-000000000001","input":[{"type":"text","text":"Inspect fixture.txt."}]},"absent":"/params/serviceTier"}}
 {"respond":{"turn":{"id":"00000000-0000-4000-8000-000000000002","rootTurnId":"00000000-0000-4000-8000-000000000002","items":[],"itemsView":"summary","status":"inProgress","error":null,"startedAt":1,"completedAt":null,"durationMs":null}}}
 {"emit":{"method":"turn/started","params":{"threadId":"00000000-0000-4000-8000-000000000001","turn":{"id":"00000000-0000-4000-8000-000000000002","rootTurnId":"00000000-0000-4000-8000-000000000002","items":[],"itemsView":"summary","status":"inProgress","error":null,"startedAt":1,"completedAt":null,"durationMs":null}},"emittedAtMs":1000}}
 {"emit":{"method":"item/started","params":{"threadId":"00000000-0000-4000-8000-000000000001","turnId":"00000000-0000-4000-8000-000000000002","item":{"type":"commandExecution","id":"command-1","pluginId":null,"scriptPath":null,"command":"echo fixture","cwd":".","processId":"100","source":"agent","status":"inProgress","commandActions":[{"type":"unknown","command":"echo fixture"}],"aggregatedOutput":null,"exitCode":null,"durationMs":null,"startedAtMs":1000,"completedAtMs":null}},"emittedAtMs":1000}}

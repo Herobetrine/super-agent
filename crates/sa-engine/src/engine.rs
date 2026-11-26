@@ -13,7 +13,7 @@
 //! caller's responsibility.
 
 use crate::activity::{ActivityPhase, JobActivity, RetryInfo, Tracker};
-use crate::adapter::{AGENTS, Adapter, AdapterError, AdapterEvent, ErrorClass, Route, RunRequest, TurnHost};
+use crate::adapter::{AGENTS, Adapter, AdapterCapabilities, AdapterError, AdapterEvent, ErrorClass, Route, RunRequest, TurnHost};
 use crate::autonomy;
 use crate::checks;
 use crate::context::{self, MAX_PROMPT_BYTES};
@@ -402,6 +402,23 @@ pub struct Engine {
 }
 
 impl Engine {
+    pub fn capabilities(&self, agent: &str, route: Option<&Route>) -> AdapterCapabilities {
+        self.inner.capabilities(agent, route)
+    }
+
+    /// Normalize new selections before persisting them, including picker edits.
+    pub fn selected_routes(&self, raw: &Value) -> Result<Map<String, Value>> {
+        let selections = p::routes(raw).map_err(anyhow::Error::msg)?;
+        for (agent, value) in &selections {
+            if value.get("options").is_none() {
+                continue;
+            }
+            let route = p::route(Some(value)).map_err(anyhow::Error::msg)?;
+            self.capabilities(agent, Some(&route)).validate_options(&route)?;
+        }
+        Ok(selections)
+    }
+
     /// Open (and migrate) `<dir>/hub.sqlite3`. Recovery runs on [`start`](Self::start).
     pub fn open(dir: impl AsRef<Path>, adapters: Vec<Arc<dyn Adapter>>, opts: EngineOptions) -> Result<Self> {
         let data_dir = std::path::absolute(dir.as_ref())?;
@@ -974,7 +991,7 @@ impl Engine {
             let defaults = q.one("SELECT routes FROM route_defaults WHERE singleton=1", &[])?;
             let raw = params.selections.clone().unwrap_or_else(||
                 parse(Some(defaults.as_ref().map_or("{}", |d| str_of(d, "routes")))));
-            p::routes(&raw).map_err(|e| anyhow!(e))?;
+            self.selected_routes(&raw)?;
             if let Some((ticket, seq)) = params.checkpoint { crate::checkpoints::capture(q, ticket, seq)?; }
             Ok(())
         })?;
@@ -992,7 +1009,7 @@ impl Engine {
                 Some(s) => s.clone(),
                 None => parse(Some(defaults.as_ref().map_or("{}", |d| str_of(d, "routes")))),
             };
-            let picked = p::routes(&raw).map_err(|e| anyhow!(e))?;
+            let picked = self.selected_routes(&raw)?;
             let writes = profile != "readonly";
             let ticket = q.insert(
                 "INSERT INTO tickets(goal,cwd,writes,lead,created,claude_route,agent_routes,
@@ -1064,7 +1081,7 @@ impl Engine {
         let cwd = self.inner.db.with(|q| {
             let root = q.root(ticket)?;
             if files.iter().any(|name| crate::images::is_image_name(name))
-                && !crate::images::supports_native_images(str_of(&root, "agent"))
+                && !self.capabilities(str_of(&root, "agent"), None).native_images
             {
                 bail!(crate::images::UNSUPPORTED);
             }
@@ -1088,7 +1105,8 @@ impl Engine {
         }
         self.inner.db.tx(|q| {
             let root = q.root(ticket)?;
-            follow_queue::submit(q, ticket, &root, body, resume, additions)
+            let images = self.capabilities(str_of(&root, "agent"), None).native_images;
+            follow_queue::submit(q, ticket, &root, body, resume, additions, images)
         })
     }
 
@@ -2040,7 +2058,7 @@ impl Inner {
                         "reason": if reserve { "quota_reserve" } else { "quota_window" }, "window": kind}))?;
                     continue;
                 }
-                if job.is_root() && follow_queue::admit(q, &row)? {
+                if job.is_root() && follow_queue::admit(q, &row, self.capabilities(&job.agent, None).native_images)? {
                     job.auto_cycles = 0;
                 }
                 if job.auto_root() {
@@ -2051,7 +2069,7 @@ impl Inner {
                     q.run("UPDATE tickets SET auto_cycles=auto_cycles+1 WHERE id=?", &[&job.ticket])?;
                 }
                 q.run("UPDATE questions SET parked=0 WHERE job=? AND state='pending'", &[&job.id])?;
-                let mut packet = envelope(q, &job, health.clone())?;
+                let mut packet = envelope(q, &job, health.clone(), |agent| self.capabilities(agent, None).native_images)?;
                 if crate::integration_queue::enabled(q,job.ticket)? {
                     packet.insert("integration_queue".into(),json!({"enabled":true,"publication":"operator_confirmation"}));
                 }
@@ -2167,6 +2185,7 @@ impl Inner {
             let Ok(route) = p::route(Some(value)) else { continue };
             if self.cached_route(agent, value).is_some() { continue; }
             let Ok(cat) = self.catalog_request(agent, Some(route.clone())).await else { continue };
+            self.capabilities(agent, Some(&route)).validate_options(&route)?;
             match p::options(Some(&cat), Some(value)) {
                 Ok(Some(_)) => {}
                 Ok(None) if p::model_listing_failed(&cat, &route) => continue,
@@ -2178,6 +2197,21 @@ impl Inner {
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn capabilities(&self, agent: &str, route: Option<&Route>) -> AdapterCapabilities {
+        self.adapters.get(agent).map(|a| a.capabilities(route)).unwrap_or_default()
+    }
+
+    fn stored_route(&self, q: &Q, who: Who, agent: &str, mut route: Route) -> Result<Route> {
+        if route.options.is_empty() {
+            return Ok(route);
+        }
+        let ignored = self.capabilities(agent, Some(&route)).sanitize_stored_options(&mut route);
+        if !ignored.is_empty() {
+            q.log(who, "route.options_ignored", &json!({"agent": agent, "keys": ignored}))?;
+        }
+        Ok(route)
     }
 
     /// Hold the flights lock across freshness check and registration. The
@@ -2541,7 +2575,7 @@ impl Inner {
         let objects = self.data_dir.join("objects");
         let images = self.power.spawn_blocking(move || crate::images::from_manifest(&manifest, &objects))
             .await.map_err(|_| anyhow!("图片校验任务异常"))??;
-        if !images.is_empty() && !crate::images::supports_native_images(&job.agent) {
+        if !images.is_empty() && !self.capabilities(&job.agent, Some(&route)).native_images {
             return Err(anyhow!(crate::images::UNSUPPORTED).into());
         }
         // Keep the admission/enrichment snapshot separate from the delivery
@@ -2888,7 +2922,7 @@ impl Inner {
                     Ok(Some(menu)) => menu,
                     Ok(None) => {
                         let mut entry = json!({"available":false,"reason":"unavailable"});
-                        if !provisional && let Some(route) = picked.and_then(|v| p::route(Some(&v)).ok()) {
+                        if !provisional && let Ok(route) = p::route(picked.as_ref()) {
                             entry["reason"] = json!("route_not_in_catalog");
                             entry["route"] = json!({"provider":route.provider,"model":route.model,"mode":route.mode});
                         }
@@ -2897,6 +2931,12 @@ impl Inner {
                     Err(_) if provisional => json!({"available":false,"reason":"unavailable"}),
                     Err(_) => continue,
                 };
+                if menu.get("default_model").is_some() && let Ok(route) = p::route(picked.as_ref()) {
+                    let caps = self.capabilities(name, Some(&route));
+                    if !caps.options.is_empty() {
+                        menu["options"] = json!(caps.options);
+                    }
+                }
                 if provisional { menu["partial"] = json!(true); }
                 menus.insert(name.into(), menu);
             }
@@ -2930,14 +2970,29 @@ impl Inner {
                 own = local;
             }
         }
-        let (cat, picked) = if let Some(value) = fixed {
+        let mut malformed_options = false;
+        let (cat, picked) = if let Some(mut value) = fixed {
+            if let Some(fields) = value.as_object_mut()
+                && fields.get("options").is_some_and(|options| !options.is_object())
+            {
+                fields.remove("options");
+                malformed_options = true;
+            }
             let route = p::route(Some(&value)).map_err(|e| TurnError::Engine(anyhow!(e)))?;
             let cat = match self.cached_route(&job.agent, &value) {
                 Some(cat) => cat,
                 None if own_is_local && own.as_ref().is_some_and(|cat|
                     matches!(p::options(Some(cat), Some(&value)), Ok(Some(_)))) =>
                     own.expect("local catalog matched"),
-                None => self.catalog_request(&job.agent, Some(route)).await.map_err(probe_error)?,
+                None => {
+                    // Probes also receive the stored route. Strip stale options before
+                    // invoking the adapter, then journal the dropped keys when binding.
+                    let mut probe = route;
+                    if !probe.options.is_empty() {
+                        let _ = self.capabilities(&job.agent, Some(&probe)).sanitize_stored_options(&mut probe);
+                    }
+                    self.catalog_request(&job.agent, Some(probe)).await.map_err(probe_error)?
+                }
             };
             (cat, Some(value))
         } else {
@@ -2978,13 +3033,17 @@ impl Inner {
             Err(message) => return Err(route_error(code, message)),
         }
         turn.ensure_current()?;
-        self.db.tx(|q| {
+        let selected = self.db.tx(|q| {
+            if malformed_options {
+                q.log(job.who(), "route.options_ignored", &json!({"agent":job.agent,"keys":["options"]}))?;
+            }
+            let selected = self.stored_route(q, job.who(), &job.agent, selected)?;
             q.run(
                 "INSERT OR REPLACE INTO native_routes VALUES(?,?)",
                 &[&job.id, &stringify(&route_json(&selected))],
             )?;
             q.log(job.who(), "route.requested", &route_json(&selected))?;
-            Ok(())
+            Ok(selected)
         })?;
         *lock(&turn.route) = Some(selected.clone());
         Ok((selected, fresh))
@@ -3441,6 +3500,7 @@ impl Inner {
                 provider: "catalog".into(),
                 model: "*".into(),
                 mode: "cli".into(),
+                options: Default::default(),
                 reasoning_effort: None,
             });
             let quota = if e.quota_exhausted() {
@@ -3581,7 +3641,7 @@ impl Inner {
         let target = AGENTS.into_iter().find(|agent| {
             if tried.iter().any(|t| t == agent)
                 || !self.adapters.contains_key(*agent)
-                || (needs_images && !crate::images::supports_native_images(agent))
+                || (needs_images && !self.capabilities(agent, None).native_images)
             {
                 return false;
             }
@@ -4168,7 +4228,7 @@ impl Inner {
             .collect();
         for job in due {
             let Some(adapter) = self.adapters.get("claude").cloned() else { return };
-            let request = match self.db.with(|q| keepalive_request(q, job)) {
+            let request = match self.db.with(|q| keepalive_request(self, q, job)) {
                 Ok(Some(request)) => request,
                 // Not waiting any more (or not eligible): forget the clock.
                 _ => {
@@ -4246,7 +4306,7 @@ impl Inner {
 
 /// The request a keep-alive must send: the job's own session, route, working
 /// directory and permission, so the prefix equals its next real turn's.
-fn keepalive_request(q: &Q, job: i64) -> Result<Option<RunRequest>> {
+fn keepalive_request(inner: &Inner, q: &Q, job: i64) -> Result<Option<RunRequest>> {
     let Some(row) = q.one(
         "SELECT j.*,t.cwd AS ticket_cwd,coalesce(j.permission_override,t.permission_profile) AS profile,r.route AS bound
          FROM jobs j JOIN tickets t ON t.id=j.ticket LEFT JOIN native_routes r ON r.job=j.id
@@ -4264,6 +4324,7 @@ fn keepalive_request(q: &Q, job: i64) -> Result<Option<RunRequest>> {
     let Ok(route) = p::route(Some(&parse(row.get("bound").and_then(Value::as_str)))) else {
         return Ok(None);
     };
+    let route = inner.stored_route(q, who_of(&row), "claude", route)?;
     let cwd = if let Some(w) = crate::workspaces::get(q, job)? {
         w.path
     } else if let Some(d) = q.one("SELECT cwd FROM job_directories WHERE job=?", &[&job])? {
@@ -4321,8 +4382,9 @@ impl Engine {
 
     /// Store (or clear with `None`) the advisor of a scope.
     pub fn set_advisor(&self, ticket: Option<i64>, choice: Option<(&str, &Route)>) -> Result<()> {
-        if let Some((agent, _)) = choice {
+        if let Some((agent, route)) = choice {
             ensure!(self.inner.adapters.contains_key(agent), "未知的顾问执行端：{agent}");
+            self.capabilities(agent, Some(route)).validate_options(route)?;
         }
         self.inner.db.tx(|q| crate::advice::set(q, ticket, choice))
     }
@@ -4350,7 +4412,9 @@ impl Engine {
         let (advisor, cwd, requirements) = inner.db.tx(|q| {
             ensure!(q.live(who)?, "本轮已结束");
             let cwd = q.one("SELECT cwd FROM tickets WHERE id=?", &[&ticket])?.ok_or_else(|| anyhow!("工单不存在"))?;
-            Ok((crate::advice::choose(q, ticket)?, str_of(&cwd, "cwd").to_string(), crate::context_selection::advisor_section(q, ticket)?))
+            let mut advisor = crate::advice::choose(q, ticket)?;
+            advisor.route = inner.stored_route(q, who, &advisor.agent, advisor.route)?;
+            Ok((advisor, str_of(&cwd, "cwd").to_string(), crate::context_selection::advisor_section(q, ticket)?))
         })?;
         let adapter = inner.adapters.get(&advisor.agent).cloned().ok_or_else(|| anyhow!("顾问执行端不可用：{}", advisor.agent))?;
         if inner.opts.efficiency.read().unwrap_or_else(|e| e.into_inner()).quota_guard
@@ -4573,6 +4637,7 @@ mod catalog_tests {
                 provider: "google".into(),
                 model: "model-a".into(),
                 mode: "cli".into(),
+                options: Default::default(),
                 reasoning_effort: Some("low".into()),
             };
             let first = engine
