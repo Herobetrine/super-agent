@@ -217,9 +217,9 @@ mod tests {
     #[test]
     fn guides_are_byte_exact() {
         assert_eq!(digest(super::CHECKS), "56a85fc022b6880263a5ec1d3469bdbd968305f3c446862337ff3f08e3d0324f");
-        assert_eq!(digest(super::BASE), "77aa5aeba0c32bc0bbb559de17d82da7b7b1b824be41ee773747ecd533d1138d");
+        assert_eq!(digest(super::BASE), "7301bcb9630ad3742342ac14ed7c19abc46a36f7b142f3b009ca5d51c14b06c7");
         assert_eq!(digest(super::ECONOMY), "27202ffff9c2aac80b67ca52438217fa081dfd86c017134f00b4c817f2420b39");
-        assert_eq!(super::BASE.len(), 8650);
+        assert_eq!(super::BASE.len(), 8836);
         assert_eq!(super::ECONOMY.len(), 1436);
         assert_eq!(super::base(false), super::BASE);
         assert!(super::base(true).ends_with(super::CONCISE_HANDOFFS));

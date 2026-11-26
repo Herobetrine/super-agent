@@ -1480,9 +1480,21 @@ pub(crate) mod tests {
     /// requests one approval and waits for the operator.
     pub(crate) struct Echo(pub &'static str);
 
+    /// Test fakes report what the real adapter they stand in for can do.
+    fn fake_capabilities(agent: &str) -> sa_engine::adapter::AdapterCapabilities {
+        sa_engine::adapter::AdapterCapabilities {
+            mid_turn_input: matches!(agent, "codex" | "claude"),
+            native_images: matches!(agent, "codex" | "claude" | "antigravity"),
+            ..Default::default()
+        }
+    }
+
     impl Adapter for Echo {
         fn agent(&self) -> &'static str {
             self.0
+        }
+        fn capabilities(&self, _: Option<&Route>) -> sa_engine::adapter::AdapterCapabilities {
+            fake_capabilities(self.0)
         }
         fn catalog(&self) -> Boxed<anyhow::Result<Catalog>> {
             let route = json!({"provider": "test-local", "model": "default", "mode": "cli"});
@@ -1582,6 +1594,9 @@ pub(crate) mod tests {
     impl Adapter for Permissive {
         fn agent(&self) -> &'static str {
             self.0
+        }
+        fn capabilities(&self, _: Option<&Route>) -> sa_engine::adapter::AdapterCapabilities {
+            fake_capabilities(self.0)
         }
         fn catalog(&self) -> Boxed<anyhow::Result<Catalog>> {
             let mut providers: Vec<Value> =

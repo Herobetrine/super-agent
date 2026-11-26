@@ -215,7 +215,11 @@ impl Adapter for Codex {
                 key: "serviceTier".into(),
                 label: "服务等级".into(),
                 kind: OptionKind::Select {
-                    values: ["default", "priority", "flex", "fast"].map(String::from).to_vec(),
+                    // Omitting serviceTier selects the model's default tier. Every
+                    // model in the Codex catalog lists only "priority" (shown as Fast);
+                    // "default" and "fast" are labels, not wire values. Per-model tiers
+                    // from the catalog's service_tiers are a follow-up.
+                    values: vec!["priority".to_string()],
                     default: None,
                 },
             });
