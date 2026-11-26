@@ -83,6 +83,7 @@ pub struct TicketView {
     pub error: Option<String>,
     /// More events exist before the first loaded one.
     pub partial_history: bool,
+    #[cfg(test)]
     pub open_groups: HashSet<i64>,
     pub open_jobs: HashSet<i64>,
     pub paging: Option<Paging>,
@@ -132,6 +133,10 @@ pub struct App {
     pub epoch: u64,
     pub view: Option<TicketView>,
     pub scroll_to_bottom: bool,
+    pub timeline_level: crate::timeline::Level,
+    pub timelines: std::collections::HashMap<i64, crate::timeline::Reading>,
+    #[cfg(test)]
+    pub timeline_baseline: Option<f32>,
     pub auto_selected: bool,
     pub persist: bool,
     window_size_checked: bool,
@@ -238,6 +243,10 @@ impl App {
             epoch: 0,
             view: None,
             scroll_to_bottom: false,
+            timeline_level: crate::timeline::Level::load(get("timeline_level").as_deref()),
+            timelines: Default::default(),
+            #[cfg(test)]
+            timeline_baseline: None,
             auto_selected: false,
             persist: crate::window_persists(&opts, host.is_ok()),
             window_size_checked: false,
@@ -330,11 +339,12 @@ impl App {
             parsed: Default::default(),
             error: None,
             partial_history: false,
+            #[cfg(test)]
             open_groups: HashSet::new(),
             open_jobs: HashSet::new(),
             paging: None,
         });
-        self.scroll_to_bottom = true;
+        self.scroll_to_bottom = ticket.is_some_and(|id| !self.timelines.contains_key(&id)) && !self.opts.at_top;
         let _ = self.worker.tx.send(Cmd::Select {
             ticket,
             epoch: self.epoch,
@@ -404,7 +414,6 @@ impl App {
                     if full {
                         v.partial_history = events.iter().filter(|e| e.kind != "delta").count() >= 180;
                         v.events = events;
-                        self.scroll_to_bottom = true;
                     } else {
                         let last = v.events.last().map(|e| e.seq).unwrap_or(0);
                         v.events.extend(events.into_iter().filter(|e| e.seq > last));
@@ -418,6 +427,7 @@ impl App {
                     feed::fold_settled_rounds(&mut v.events, &snap.jobs, snap.lead_resumed);
                     v.feed = Arc::new(feed::build_with(&snap.ticket, &snap.jobs, &v.events, &mut v.parsed));
                     if self.opts.expand_all {
+                        #[cfg(test)]
                         for item in &v.feed.items {
                             if let feed::Item::Progress { key, .. } = item {
                                 v.open_groups.insert(*key);
@@ -712,6 +722,7 @@ impl eframe::App for App {
         storage.set_string("lead", self.composer.lead.clone());
         if self.main_notification_window() {
             self.notification_preferences.save(storage);
+            storage.set_string("timeline_level", self.timeline_level.key().into());
         }
         storage.set_string(crate::t3_import_ui::DISMISS_KEY, if self.t3.dismissed() { "1" } else { "0" }.into());
         if let Some(p) = &self.composer.project {
@@ -1026,6 +1037,7 @@ impl App {
                     self.inspector_open = !self.inspector_open;
                 }
                 if let Some(id) = self.view.as_ref().map(|v| v.id) {
+                    self.timeline_selector(ui, compact);
                     let busy = self.export.is_some();
                     let r = ui
                         .add_enabled_ui(!busy, |ui| {

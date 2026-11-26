@@ -319,6 +319,11 @@ impl Reader {
                 Ok(s) => s,
                 Err(e) => {
                     let error = message(&e);
+                    // Back off after a replay error. A successful loading
+                    // snapshot on retry must replace the inline error.
+                    self.busy = false;
+                    self.loading_sent = false;
+                    self.last_meta = None;
                     // A missing ticket is not a connection failure.
                     return self.send(Msg::SnapshotError {
                         epoch,

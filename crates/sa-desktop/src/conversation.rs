@@ -7,6 +7,7 @@ use crate::labels::{self, activity_state, activity_time, agent_name, stamp};
 use crate::markdown::{self, Look};
 use crate::theme::{self, Palette};
 use crate::widgets;
+use crate::timeline::{Level, Projection, Row};
 use egui::{
     Align, Align2, CornerRadius, Frame, Label, Layout, Margin, Rect, RichText, Sense, Stroke, Ui,
     UiBuilder, pos2, vec2,
@@ -152,7 +153,7 @@ impl App {
             }
             return;
         };
-        if let Some(err) = view.error.clone() {
+        if let Some(err) = view.error.clone().filter(|_| !snap.as_ref().is_some_and(|s| s.loading)) {
             centered(ui, COLUMN, 24.0, |ui| {
                 widgets::callout(pal.fail).show(ui, |ui| {
                     ui.set_width(ui.available_width());
@@ -186,6 +187,11 @@ impl App {
         if auto {
             centered(ui, COLUMN, 24.0, |ui| self.autonomy_strip(ui, &snap));
             ui.add_space(4.0);
+        }
+        #[cfg(test)]
+        if self.timeline_baseline.is_some() {
+            self.baseline_feed_area(ui, &snap);
+            return;
         }
         self.feed_area(ui, &snap);
     }
@@ -666,95 +672,162 @@ impl App {
         }
     }
 
-    fn feed_area(&mut self, ui: &mut Ui, snap: &Snapshot) {
-        let pal = self.pal.clone();
-        let Some(view) = self.view.as_mut() else {
-            return;
+    pub(crate) fn timeline_selector(&mut self, ui: &mut Ui, compact: bool) {
+        let level = self.timeline_level;
+        let label = if compact {
+            format!("{} {}", icon::LIST, level.short())
+        } else {
+            format!("显示：{} ▾", level.label())
         };
-        let ticket = view.id;
-        let at_top = self.opts.at_top;
-        let jump = std::mem::take(&mut self.scroll_to_bottom) && !at_top;
-        let feed = view.feed.clone();
-        let partial = view.partial_history;
-        let mut open_groups = std::mem::take(&mut view.open_groups);
-        let pending: Vec<i64> = snap.approvals.iter().map(|a| a.id).collect();
-        let writable = self.writable();
-        let area = ui.available_rect_before_wrap();
-        let out = egui::ScrollArea::vertical()
-            .id_salt(("feed", ticket))
-            .auto_shrink([false, false])
-            .stick_to_bottom(!at_top)
-            .show(ui, |ui| {
-                ui.add_space(12.0);
-                centered(ui, COLUMN, 24.0, |ui| {
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    if snap.loading {
-                        ui.vertical_centered(|ui| {
-                            ui.label(
-                                RichText::new("正在载入较早的执行记录 · 工具与子任务活动稍后显示")
-                                    .font(theme::body(theme::TINY))
-                                    .color(pal.faint),
-                            );
-                        });
-                        ui.add_space(14.0);
-                    }
-                    if partial {
-                        ui.vertical_centered(|ui| {
-                            ui.label(
-                                RichText::new("仅显示最近的记录 · 更早的内容保留在工单日志中")
-                                    .font(theme::body(theme::TINY))
-                                    .color(pal.faint),
-                            );
-                        });
-                        ui.add_space(14.0);
-                    }
-                    let mut prev: Option<&Item> = None;
-                    for item in &feed.items {
-                        ui.add_space(gap(prev, item));
-                        show_item(ui, item, snap, &pal, &mut open_groups, &pending, writable);
-                        prev = Some(item);
-                    }
-                    ui.add_space(28.0);
-                });
-                if jump {
-                    ui.scroll_to_cursor(Some(Align::BOTTOM));
+        let button = ui.button(label).on_hover_text(format!("时间线显示：{}", level.label()));
+        egui::Popup::menu(&button).show(|ui| {
+            ui.set_min_width(120.);
+            for choice in Level::ALL {
+                if ui.selectable_value(&mut self.timeline_level, choice, choice.label()).clicked() {
+                    ui.close();
                 }
-            });
-        if let Some(v) = self.view.as_mut() {
-            v.open_groups = open_groups;
+            }
+        });
+    }
+
+    fn feed_area(&mut self, ui: &mut Ui, snap: &Snapshot) {
+        let writable = self.writable();
+        let Some(view) = self.view.as_ref() else { return };
+        let pal = &self.pal;
+        let ticket = view.id;
+        let level = self.timeline_level;
+        let reading = self.timelines.entry(ticket).or_default();
+        let feed = view.feed.clone();
+        let projection = Projection::new(&feed.items, level, reading, self.opts.expand_all);
+        let metrics: Vec<_> = projection.rows.iter().map(|row| row.metric()).collect();
+        // A preliminary replay can omit the row we left visible. Paint that
+        // preview without overwriting the saved position for the full snapshot.
+        let mut preview = Default::default();
+        let reading = if snap.loading && reading.list.anchor().is_some_and(|(id, _)| !metrics.iter().any(|row| row.id == id)) {
+            &mut preview
+        } else {
+            reading
+        };
+        let pending: Vec<_> = snap.approvals.iter().map(|a| a.id).collect();
+        let area = ui.available_rect_before_wrap();
+        let jump = std::mem::take(&mut self.scroll_to_bottom);
+        let mut toggle = None;
+        let mut retry = false;
+        let mut show_all = false;
+        let mut painted_offset = 0.;
+        let mut scroll = egui::ScrollArea::vertical().id_salt(("feed", ticket))
+            .auto_shrink([false, false]).stick_to_bottom(!self.opts.at_top);
+        // The native scroll area's persisted state may have been evicted when
+        // visiting many tickets. The session's per-ticket anchor remains valid.
+        if reading.visited {
+            scroll = scroll.vertical_scroll_offset(reading.list.offset);
+        } else if self.opts.at_top {
+            scroll = scroll.vertical_scroll_offset(0.);
         }
+        let mut out = scroll.show_viewport(ui, |ui, viewport| {
+            let origin = ui.cursor().top();
+            painted_offset = viewport.top();
+            ui.add_space(12.);
+            centered(ui, COLUMN, 24., |ui| {
+                ui.spacing_mut().item_spacing.y = 0.;
+                ui.vertical_centered(|ui| {
+                    let text = if snap.loading {
+                        if let Some(error) = &view.error {
+                            format!("无法载入较早记录：{error}")
+                        } else {
+                            "正在载入较早的执行记录 · 工具与子任务活动稍后显示".into()
+                        }
+                    } else if view.partial_history {
+                        "仅显示最近的记录 · 更早的内容保留在工单日志中".into()
+                    } else {
+                        "已到对话开头".into()
+                    };
+                    ui.label(RichText::new(text).font(theme::body(theme::TINY)).color(pal.mute));
+                    if snap.loading && view.error.is_some() { retry = ui.button("重试").clicked(); }
+                    if projection.rows.is_empty() && projection.hidden > 0 {
+                        ui.label(format!("当前视图已隐藏 {} 条过程记录", projection.hidden));
+                        show_all = ui.button("显示全部过程").clicked();
+                    }
+                });
+                ui.add_space(14.);
+                let start = ui.cursor().top() - origin;
+                let delta = reading.list.show(ui, &metrics, start, viewport, jump, |ui, i| {
+                    let row = projection.rows[i];
+                    let prev = i.checked_sub(1).map(|j| projection.rows[j]);
+                    ui.add_space(row.gap(prev));
+                    match row {
+                        Row::Body(item, body) => show_item(ui, item, snap, pal, &pending, writable, level, body),
+                        Row::Activity(r) => progress_row(ui, r, snap, pal),
+                        Row::Summary {rows, failures, calls, open} => {
+                            let title = if failures > 0 {
+                                format!("{calls} 次调用，含 {failures} 次失败")
+                            } else { feed::group_summary(rows) };
+                            if group_button(ui, &title, failures > 0, open, pal) {
+                                toggle = Some((row.source(), !open));
+                            }
+                        }
+                        Row::Success {key, count, open} => {
+                            if group_button(ui, &format!("已完成 {count} 次调用"), false, open, pal) {
+                                toggle = Some((key, !open));
+                            }
+                        }
+                    }
+                });
+                ui.add_space(crate::virtual_list::BOTTOM_PADDING);
+                delta
+            })
+        });
+        let max = (out.content_size.y - out.inner_rect.height()).max(0.);
+        let bottom = (out.state.offset.y - max).abs() < 0.5;
+        let extent_changed = (max - reading.last_max).abs() > 0.5;
+        // egui clamps its native offset before returning. Do not interpret
+        // that clamp (e.g. after filtering 500 rows to 3) as a second scroll.
+        let input_delta = out.state.offset.y - painted_offset.clamp(0., max);
+        let follow = reading.following && extent_changed && input_delta.abs() < 0.5;
+        let offset = if jump || follow {
+            max
+        } else if bottom && reading.following {
+            out.state.offset.y
+        } else {
+            (painted_offset + out.inner + input_delta).clamp(0., max)
+        };
+        if (offset - out.state.offset.y).abs() > 0.01 {
+            out.state.offset.y = offset;
+            out.state.store(ui.ctx(), out.id);
+        }
+        if (jump || follow || out.inner.abs() > 0.5 || (bottom && reading.following))
+            && (painted_offset - offset).abs() > 0.5 {
+            ui.ctx().request_discard("position measured timeline rows");
+            ui.ctx().request_repaint();
+        }
+        reading.list.remember(&metrics, offset);
+        reading.visited = true;
+        reading.last_max = max;
+        reading.following = offset >= max - 48.;
+        if reading.seen.is_none() || reading.following {
+            reading.seen = Some(reading.seen.unwrap_or_default().max(projection.latest).max(snap.cursor));
+        }
+        if let Some((key, open)) = toggle {
+            reading.groups.insert((level, key), open);
+            ui.ctx().request_repaint();
+        }
+        if retry {
+            let _ = self.worker.tx.send(crate::worker::Cmd::Refresh);
+            if let Some(view) = self.view.as_mut() { view.error = None; }
+        }
+        if show_all { self.timeline_level = Level::All; }
         widgets::scroll_fades(ui, &out, pal.surface);
-        let max = (out.content_size.y - out.inner_rect.height()).max(0.0);
-        let at_bottom = out.state.offset.y >= max - 48.0;
-        if !at_bottom && !jump {
-            let size = vec2(108.0, 32.0);
-            let rect =
-                Rect::from_center_size(pos2(area.center().x, out.inner_rect.bottom() - 28.0), size);
-            let resp = ui.interact(rect, ui.id().with("jump-latest"), Sense::click());
-            let p = ui.painter();
-            p.rect_filled(
-                rect.translate(vec2(0.0, 2.0)).expand(1.0),
-                CornerRadius::same(17),
-                egui::Color32::from_black_alpha(if pal.dark { 60 } else { 16 }),
-            );
-            p.rect(
-                rect,
-                CornerRadius::same(16),
-                if resp.hovered() { pal.surface_alt } else { pal.surface },
-                Stroke::new(1.0_f32, pal.line),
-                egui::StrokeKind::Inside,
-            );
-            p.text(
-                rect.center(),
-                Align2::CENTER_CENTER,
-                format!("{}  跳到最新", icon::ARROW_DOWN),
-                theme::body(theme::SMALL),
-                pal.ink,
-            );
-            if resp
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .clicked()
-            {
+        if !reading.following {
+            let unread = projection.unread(reading.seen.unwrap_or_default(), level);
+            let label = match unread {
+                0 => "↓ 跳到最新".into(),
+                1..=99 => format!("↓ {unread} 条新消息"),
+                _ => "↓ 99+ 条新消息".into(),
+            };
+            let rect = Rect::from_center_size(pos2(area.center().x, out.inner_rect.bottom()-28.), vec2(138.,32.));
+            // A child UI keeps the floating button out of the feed geometry.
+            let mut overlay = ui.new_child(UiBuilder::new().id_salt("jump-latest").max_rect(rect));
+            if overlay.put(rect, egui::Button::new(label).fill(pal.surface).corner_radius(16.)).clicked() {
                 self.scroll_to_bottom = true;
             }
         }
@@ -809,26 +882,16 @@ impl App {
     }
 }
 
-/// Vertical space between two feed items.
-fn gap(prev: Option<&Item>, item: &Item) -> f32 {
-    let Some(prev) = prev else { return 0.0 };
-    let quiet = |i: &Item| matches!(i, Item::Line { .. } | Item::Progress { .. });
-    match (quiet(prev), quiet(item)) {
-        (true, true) => 2.0,
-        _ if matches!(item, Item::User { .. }) => 28.0,
-        (true, false) | (false, true) => 14.0,
-        _ => 22.0,
-    }
-}
-
+#[allow(clippy::too_many_arguments)]
 fn show_item(
     ui: &mut Ui,
     item: &Item,
     snap: &Snapshot,
     pal: &Palette,
-    open_groups: &mut std::collections::HashSet<i64>,
     pending: &[i64],
     writable: bool,
+    level: Level,
+    show_text: bool,
 ) {
     match item {
         Item::User {
@@ -846,6 +909,7 @@ fn show_item(
             ts,
             streaming,
             latest_result,
+            ..
         } => {
             let header = |ui: &mut Ui| {
                 ui.horizontal(|ui| {
@@ -896,7 +960,7 @@ fn show_item(
                         ui.ctx()
                             .request_repaint_after(std::time::Duration::from_millis(500));
                     }
-                    if !text.is_empty() && !*streaming {
+                    if show_text && !text.is_empty() && !*streaming {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let id = ui.id().with(("reply-copied", *key));
                             let now = ui.input(|i| i.time);
@@ -929,12 +993,12 @@ fn show_item(
                             size: theme::BODY,
                             color: pal.ink,
                         };
-                        markdown::show(ui, blocks, &look, *key as u64);
-                        if !controls.is_empty() {
-                            if !blocks.is_empty() {
+                        if show_text { markdown::show(ui, blocks.as_slice(), &look, *key as u64); }
+                        if controls.iter().any(|c| level.control(c.kind, show_text)) {
+                            if show_text && !blocks.is_empty() {
                                 ui.add_space(10.0);
                             }
-                            controls_box(ui, controls, pal);
+                            controls_box(ui, controls, pal, level, show_text);
                         }
                     });
             };
@@ -1120,7 +1184,7 @@ fn show_item(
                 ui.add(Label::new(markdown::plain_job(text, &look)).wrap());
             });
         }
-        Item::Progress { key, rows } => progress_group(ui, *key, rows, snap, pal, open_groups),
+        Item::Progress { .. } => unreachable!("activity rows have their own projection"),
     }
 }
 
@@ -1162,7 +1226,7 @@ fn user_bubble(ui: &mut Ui, text: &str, ts: f64, follow: bool, pal: &Palette) {
 }
 
 /// Control lines of a reply (report, next step, lesson …) as a quiet block.
-fn controls_box(ui: &mut Ui, controls: &[Control], pal: &Palette) {
+fn controls_box(ui: &mut Ui, controls: &[Control], pal: &Palette, level: Level, show_text: bool) {
     widgets::well(pal)
         .inner_margin(Margin {
             left: 10,
@@ -1173,7 +1237,7 @@ fn controls_box(ui: &mut Ui, controls: &[Control], pal: &Palette) {
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 0.0;
-            for c in controls {
+            for c in controls.iter().filter(|c| level.control(c.kind, show_text)) {
                 if matches!(c.kind, ControlKind::ReportDone | ControlKind::ReportPartial | ControlKind::ReportBlocked | ControlKind::Ask | ControlKind::CheckPass | ControlKind::CheckFail) {
                     let tone = match c.kind {
                         ControlKind::ReportDone | ControlKind::CheckPass => pal.ok,
@@ -1250,13 +1314,15 @@ fn line(
     } else {
         pal.mute
     };
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, text));
     let ic = match kind {
         LineKind::Send => icon::PAPER_PLANE_TILT,
         LineKind::Note => icon::CHAT_TEXT,
         LineKind::Tool => icon::WRENCH,
         LineKind::Decision => icon::SHIELD_CHECK,
         LineKind::Auto => icon::SPARKLE,
-        LineKind::Retry => icon::ARROWS_CLOCKWISE,
+        LineKind::Retry | LineKind::Interrupted => icon::ARROWS_CLOCKWISE,
+        LineKind::Question => icon::CHAT_TEXT,
     };
     p.text(
         pos2(rect.left() + 11.0, y),
@@ -1297,95 +1363,30 @@ fn line(
     resp.on_hover_text(format!("{text}\n{}", activity_time(ts)));
 }
 
-fn progress_group(
-    ui: &mut Ui,
-    key: i64,
-    rows: &[ProgressRow],
-    snap: &Snapshot,
-    pal: &Palette,
-    open_groups: &mut std::collections::HashSet<i64>,
-) {
-    let open = open_groups.contains(&key);
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
-    let p = ui.painter();
-    if resp.hovered() {
-        p.rect_filled(
-            rect.expand2(vec2(4.0, 0.0)),
-            CornerRadius::same(theme::CONTROL_RADIUS),
-            pal.hover,
-        );
-    }
-    let y = rect.center().y;
-    p.text(
-        pos2(rect.left() + 11.0, y),
-        Align2::CENTER_CENTER,
-        if open {
-            icon::CARET_DOWN
-        } else {
-            icon::CARET_RIGHT
-        },
-        theme::body(11.0),
-        pal.faint,
-    );
-    let summary = feed::group_summary(rows);
-    let last_state = rows.last().map(|r| r.state.as_str()).unwrap_or("");
-    let failed = rows
-        .iter()
-        .filter(|r| matches!(r.state.as_str(), "failed" | "error"))
-        .count();
-    let x = rect.left() + GUTTER;
-    let mut right = rect.right();
-    if failed > 0 {
-        let fg = widgets::line_galley(
-            ui,
-            &format!("{failed} 条失败"),
-            theme::body(theme::TINY),
-            pal.fail.fg,
-            120.0,
-        );
-        right -= fg.size().x;
-        p.galley(pos2(right, y - fg.size().y / 2.0), fg, pal.fail.fg);
-        right -= 8.0;
-    }
-    let color = if last_state == "failed" {
-        pal.fail.fg
+/// Keep the title accessible as a single button label while coloring just the
+/// failure word in its galley.
+fn group_title(title: &str, failed: bool, pal: &Palette) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let (prefix, suffix) = if failed {
+        (title.strip_suffix("失败").unwrap_or(title), "失败")
     } else {
-        pal.mute
+        (title, "")
     };
-    let g = widgets::line_galley(ui, &summary, theme::body(theme::SMALL), color, right - x - 8.0);
-    p.galley(pos2(x, y - g.size().y / 2.0), g, color);
-    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-    if resp.clicked() {
-        if open {
-            open_groups.remove(&key);
-        } else {
-            open_groups.insert(key);
-        }
+    let fmt = egui::TextFormat { font_id: theme::body(theme::SMALL), color: pal.mute, ..Default::default() };
+    job.append(prefix, 0., fmt.clone());
+    if !suffix.is_empty() {
+        job.append(suffix, 0., egui::TextFormat { color: pal.fail.fg, ..fmt });
     }
-    if !open {
-        return;
-    }
-    ui.add_space(2.0);
-    let resp = Frame::new()
-        .inner_margin(Margin {
-            left: GUTTER as i8,
-            right: 0,
-            top: 2,
-            bottom: 4,
-        })
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 2.0;
-            for r in rows {
-                progress_row(ui, r, snap, pal);
-            }
-        });
-    let rr = resp.response.rect;
-    ui.painter().rect_filled(
-        Rect::from_min_size(pos2(rect.left() + 10.5, rr.top()), vec2(1.0, rr.height())),
-        0.0,
-        pal.line,
-    );
+    job
+}
+
+fn group_button(ui: &mut Ui, title: &str, failed: bool, open: bool, pal: &Palette) -> bool {
+    ui.horizontal(|ui| {
+        let caret = if open { icon::CARET_DOWN } else { icon::CARET_RIGHT };
+        let caret = ui.add(egui::Button::new(caret).frame(false));
+        let button = ui.add(egui::Button::new(group_title(title, failed, pal)).frame(false));
+        caret.clicked() || button.clicked()
+    }).inner
 }
 
 fn progress_row(ui: &mut Ui, r: &ProgressRow, snap: &Snapshot, pal: &Palette) {
@@ -1427,6 +1428,7 @@ fn progress_row(ui: &mut Ui, r: &ProgressRow, snap: &Snapshot, pal: &Palette) {
     }
     let lg = widgets::line_galley(ui, &r.label, theme::body(theme::UI), pal.ink, right - x - 24.0);
     p.galley(pos2(x + 24.0, y - lg.size().y / 2.0), lg, pal.ink);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &r.label));
     resp.on_hover_text(&r.label);
 
     let mut meta = vec![agent_name(&agent)];
@@ -1531,3 +1533,7 @@ fn starter_row(ui: &mut Ui, ic: &str, title: &str, text: &str, pal: &Palette) ->
     }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
+
+#[cfg(test)]
+#[path = "timeline_baseline.rs"]
+mod baseline;

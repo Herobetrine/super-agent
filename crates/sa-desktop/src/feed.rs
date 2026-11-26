@@ -3,7 +3,7 @@
 //! SA_* control lines are folded into compact chips instead of being dropped.
 
 use crate::labels::{activity_state, activity_time, agent_name, compact, event_label, job_state};
-use crate::markdown::{self, Block};
+use crate::markdown::{self, Blocks};
 use sa_store::{EventView, JobView, TicketDetail};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -51,16 +51,39 @@ pub struct Control {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProgressRow {
     pub seq: i64,
+    pub part: usize,
     pub ts: f64,
     pub label: String,
     pub agent: String,
     pub job: Option<i64>,
     pub turn: Option<i64>,
     pub state: String,
+    pub category: String,
     pub tool: String,
     pub task_id: String,
     pub title: String,
     pub steps: Vec<(String, String)>,
+}
+
+impl ProgressRow {
+    pub fn failed(&self) -> bool {
+        matches!(self.state.as_str(), "failed" | "error")
+            || self
+                .steps
+                .iter()
+                .any(|(_, s)| matches!(s.as_str(), "failed" | "error"))
+    }
+    pub fn interrupted(&self) -> bool {
+        matches!(self.state.as_str(), "interrupted" | "stopped" | "cancelled")
+    }
+    pub fn is_call(&self) -> bool {
+        self.category == "tool" || (self.category.is_empty() && !self.tool.is_empty())
+    }
+    pub fn successful_call(&self) -> bool {
+        self.is_call()
+            && matches!(self.state.as_str(), "completed" | "done" | "success")
+            && !self.failed()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -71,6 +94,8 @@ pub enum LineKind {
     Decision,
     Auto,
     Retry,
+    Interrupted,
+    Question,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -87,8 +112,11 @@ pub enum Item {
         job: Option<i64>,
         peer: bool,
         role: String,
+        turn: Option<i64>,
+        /// A final reply keeps the first delta as its layout key; this is the actual journal receipt.
+        committed: Option<i64>,
         /// Parsed body, shared with [`ParseCache`].
-        blocks: Arc<Vec<Block>>,
+        blocks: Blocks,
         /// Markdown body without control lines (for copying).
         text: String,
         controls: Vec<Control>,
@@ -367,9 +395,14 @@ fn control(tag: &str, raw: &str) -> Control {
 
 /// Split a reply into its visible markdown and folded control lines.
 pub fn split_reply(text: &str) -> (String, Vec<Control>) {
+    let (body, controls) = split_stream(text);
+    (body.trim().to_owned(), controls)
+}
+
+fn split_stream(text: &str) -> (String, Vec<Control>) {
     let mut body = Vec::new();
     let mut controls = Vec::new();
-    let normalized = text.replace("\r\n", "\n");
+    let normalized = text.strip_prefix('\u{feff}').unwrap_or(text).replace("\r\n", "\n");
     for line in normalized.split('\n') {
         match control_tag(line) {
             Some((tag, raw)) => controls.push(control(tag, raw)),
@@ -378,7 +411,7 @@ pub fn split_reply(text: &str) -> (String, Vec<Control>) {
     }
     // The result is the last block of the reply, after other control lines.
     controls.sort_by_key(|c| matches!(c.kind, ControlKind::ReportDone | ControlKind::ReportPartial | ControlKind::ReportBlocked));
-    (body.join("\n").trim().to_string(), controls)
+    (body.join("\n"), controls)
 }
 
 fn progress_row(e: &EventView, jobs: &HashMap<i64, &JobView>) -> ProgressRow {
@@ -398,6 +431,7 @@ fn progress_row(e: &EventView, jobs: &HashMap<i64, &JobView>) -> ProgressRow {
     let label = s(p, "label");
     ProgressRow {
         seq: e.seq,
+        part: 0,
         ts: e.ts,
         label: if label.is_empty() {
             "执行事件".into()
@@ -408,6 +442,7 @@ fn progress_row(e: &EventView, jobs: &HashMap<i64, &JobView>) -> ProgressRow {
         job: e.job,
         turn: e.turn,
         state: s(p, "state"),
+        category: s(p, "category"),
         tool: s(p, "tool"),
         task_id: s(p, "taskId"),
         title: s(p, "title"),
@@ -441,12 +476,13 @@ pub fn group_summary(rows: &[ProgressRow]) -> String {
 pub struct ParseCache {
     /// Text hash -> (text length, blocks). The length guards against a
     /// colliding hash handing out another reply's blocks.
-    map: HashMap<u64, (usize, Arc<Vec<Block>>)>,
+    map: HashMap<u64, (usize, Blocks)>,
     used: std::collections::HashSet<u64>,
+    streams: HashMap<i64, markdown::Stream>,
 }
 
 impl ParseCache {
-    fn parse(&mut self, text: &str) -> Arc<Vec<Block>> {
+    fn parse(&mut self, text: &str) -> Blocks {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         text.hash(&mut h);
@@ -455,7 +491,7 @@ impl ParseCache {
         match self.map.get(&key) {
             Some((len, blocks)) if *len == text.len() => blocks.clone(),
             _ => {
-                let blocks = Arc::new(markdown::parse(text));
+                let blocks: Blocks = Arc::new(markdown::parse(text).into_iter().map(Arc::new).collect());
                 self.map.insert(key, (text.len(), blocks.clone()));
                 blocks
             }
@@ -471,7 +507,7 @@ impl ParseCache {
 
     #[cfg(test)]
     pub fn len(&self) -> usize {
-        self.map.len()
+        self.map.len() + self.streams.len()
     }
 }
 
@@ -524,7 +560,7 @@ pub fn build_with(
                     ts: e.ts,
                     agent: Some(row.agent.clone()).filter(|a| !a.is_empty()),
                 });
-                if s(p, "category") == "report" {
+                if row.category == "report" && !row.failed() && !row.interrupted() {
                     let owner = [
                         agent_name(&row.agent),
                         e.job.map(|j| format!("任务 #{j}")).unwrap_or_default(),
@@ -548,15 +584,32 @@ pub fn build_with(
                     });
                     continue;
                 }
-                if let Some(Item::Progress { rows, .. }) = items.last_mut()
-                    && rows.len() < GROUP_MAX
-                {
-                    rows.push(row);
+                // A native frame may contain several distinct tool results.
+                // Preserve the platform sequence and identify siblings by their
+                // position in the original frame (including repeated tool names).
+                let mut append = |row: ProgressRow| {
+                    if let Some(Item::Progress { rows, .. }) = items.last_mut()
+                        && rows.len() < GROUP_MAX
+                    {
+                        rows.push(row);
+                    } else {
+                        items.push(Item::Progress { key, rows: vec![row] });
+                    }
+                };
+                let mut row = row;
+                let parent_failure_only = matches!(row.state.as_str(), "failed" | "error")
+                    && !row.steps.iter().any(|(_, state)| matches!(state.as_str(), "failed" | "error"));
+                if row.category == "tool" && !row.steps.is_empty() && !parent_failure_only {
+                    for (part, (tool, state)) in std::mem::take(&mut row.steps).into_iter().enumerate() {
+                        append(ProgressRow {
+                            part,
+                            label: format!("{tool} · {}", activity_state(&state)),
+                            tool, state,
+                            ..row.clone()
+                        });
+                    }
                 } else {
-                    items.push(Item::Progress {
-                        key,
-                        rows: vec![row],
-                    });
+                    append(row);
                 }
             }
             "user" | "user.follow" => {
@@ -586,6 +639,8 @@ pub fn build_with(
                         job: Some(j),
                         peer: false,
                         role: String::new(),
+                        turn: e.turn,
+                        committed: None,
                         blocks: Arc::default(),
                         text: String::new(),
                         controls: Vec::new(),
@@ -612,6 +667,8 @@ pub fn build_with(
                     agent: agent.clone(),
                     job: e.job,
                     peer,
+                    turn: e.turn,
+                    committed: Some(e.seq),
                     role: job.map(|j| j.role.clone()).unwrap_or_default(),
                     blocks: cache.parse(&body),
                     text: body.clone(),
@@ -659,7 +716,18 @@ pub fn build_with(
             k @ ("ask" | "answer" | "ask.withdrawn" | "continued" | "skipped" | "check.started" | "check.result" | "check.bounced" | "auto.stalled") => {
                 if let Some(text) = crate::labels::collaboration_event(k, p) {
                     latest = Some(Latest { job: e.job, turn: e.turn, label: text.clone(), ts: e.ts, agent: Some(agent.clone()) });
-                    items.push(Item::Line { key, kind: LineKind::Auto, text, agent: None, to: None, ts: e.ts,
+                    let detail = match k {
+                        "ask" => p.get("question"),
+                        "answer" => p.get("answer"),
+                        _ => None,
+                    }.and_then(Value::as_str).filter(|s| !s.is_empty());
+                    let text = detail.map_or_else(|| text.clone(), |s| format!("{text}：{}", compact(s, 300)));
+                    let kind = match k {
+                        "ask" | "answer" | "ask.withdrawn" => LineKind::Question,
+                        "auto.stalled" | "skipped" => LineKind::Interrupted,
+                        _ => LineKind::Auto,
+                    };
+                    items.push(Item::Line { key, kind, text, agent: None, to: None, ts: e.ts,
                         tone: if k == "check.bounced" || (k == "check.result" && p.get("ok") == Some(&Value::Bool(false))) { Tone::Error } else { Tone::Normal } });
                 }
             }
@@ -816,7 +884,7 @@ pub fn build_with(
                     }
                     items.push(Item::Line {
                         key,
-                        kind: LineKind::Retry,
+                        kind: if e.kind == "turn.retry_scheduled" { LineKind::Interrupted } else { LineKind::Retry },
                         text,
                         agent: None,
                         to: None,
@@ -829,7 +897,7 @@ pub fn build_with(
             "auto.retry"
                 if matches!(
                     items.last(),
-                    Some(Item::Line { kind: LineKind::Retry, ts, .. }) if (*ts - e.ts).abs() < 0.001
+                    Some(Item::Line { kind: LineKind::Retry | LineKind::Interrupted, ts, .. }) if (*ts - e.ts).abs() < 0.001
                 ) => {}
             "auto.backoff" | "auto.retry" => items.push(Item::Line {
                 key,
@@ -845,19 +913,23 @@ pub fn build_with(
     }
 
     // Fill streaming replies with their accumulated text.
+    let mut previous_streams = std::mem::take(&mut cache.streams);
     for (_, (idx, body)) in streams {
-        let (clean, controls) = split_reply(&body);
-        if clean.is_empty() && controls.is_empty() {
+        let (clean, controls) = split_stream(&body);
+        if clean.trim().is_empty() && controls.is_empty() {
             removed.push(idx);
         } else if let Some(Item::Reply {
             blocks,
             text,
             controls: c,
+            key,
             ..
         }) = items.get_mut(idx)
         {
-            *blocks = cache.parse(&clean);
-            *text = clean;
+            let mut stream = previous_streams.remove(key).unwrap_or_default();
+            *blocks = stream.update(&clean);
+            cache.streams.insert(*key, stream);
+            *text = clean.trim().to_owned();
             *c = controls;
         }
     }
@@ -894,6 +966,8 @@ pub fn build_with(
                 job: Some(root.id),
                 peer: false,
                 role: String::new(),
+                turn: Some(root.turn),
+                committed: None,
                 blocks: cache.parse(&body),
                 text: body.clone(),
                 controls,

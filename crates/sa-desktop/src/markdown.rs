@@ -156,7 +156,12 @@ fn trim_spans(mut spans: Vec<Span>) -> Vec<Span> {
     spans
 }
 
+#[path = "stream_markdown.rs"]
+mod stream;
+pub use stream::{Blocks, Stream};
+
 pub fn parse(src: &str) -> Vec<Block> {
+    let src = src.strip_prefix('\u{feff}').unwrap_or(src);
     let mut opts = Options::empty();
     opts.insert(Options::ENABLE_TABLES);
     opts.insert(Options::ENABLE_STRIKETHROUGH);
@@ -428,9 +433,10 @@ pub fn plain_job(text: &str, look: &Look) -> LayoutJob {
     )
 }
 
-pub fn show(ui: &mut Ui, blocks: &[Block], look: &Look, salt: u64) {
+pub fn show<B: std::borrow::Borrow<Block>>(ui: &mut Ui, blocks: &[B], look: &Look, salt: u64) {
     ui.spacing_mut().item_spacing.y = 0.0;
     for (i, block) in blocks.iter().enumerate() {
+        let block = block.borrow();
         if i > 0 {
             ui.add_space(match block {
                 Block::Heading(..) => 12.0,
