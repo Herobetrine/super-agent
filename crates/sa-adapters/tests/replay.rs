@@ -411,8 +411,7 @@ fn adapters_declare_their_native_capabilities() {
                 route.options.insert("ultracode".into(), json!("true"));
                 assert_eq!(caps.validate_options(&route), Err(RouteOptionError::WrongType("ultracode".into())));
             }
-            "antigravity" => assert_eq!(keys, ["thought_level"]),
-            "deepseek" | "acp" => assert!(keys.is_empty()),
+            "antigravity" | "deepseek" | "acp" => assert!(keys.is_empty()),
             _ => panic!("unexamined adapter {agent}"),
         }
         route.mode = "desktop".into();
@@ -426,7 +425,6 @@ async fn native_route_options_reach_the_turn_peer() {
         (Harness::Codex, "serviceTier", json!("priority"), "options", "Codex fixture result.\n", "command-1"),
         (Harness::Claude, "ultracode", json!(true), "options", "Claude fixture result.\n", "tool-1"),
         (Harness::Claude, "ultracode", json!(false), "normal", "Claude fixture result.\n", "tool-1"),
-        (Harness::Antigravity, "thought_level", json!("high"), "options", "Gemini fixture result.\n", "tool-1"),
     ] {
         let fixture = replay_fixture(harness, false).await;
         let mut route = harness.route();

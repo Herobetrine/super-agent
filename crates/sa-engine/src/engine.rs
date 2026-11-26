@@ -1348,7 +1348,7 @@ impl Engine {
         let health = inner.opts.runner.health();
         let health_of = |agent: &str, route: Option<&Route>| {
             route
-                .and_then(|r| health.iter().find(|(a, hr, _)| a == agent && hr == r))
+                .and_then(|r| health.iter().find(|(a, hr, _)| a == agent && same_breaker(hr, r)))
                 .map_or(Health::Healthy, |(_, _, h)| *h)
         };
         let at = now();
@@ -4815,3 +4815,32 @@ mod keepalive_tests {
 #[cfg(test)]
 #[path = "engine/scheduler_tests.rs"]
 mod scheduler_tests;
+
+/// Breakers are keyed by provider, model and mode; a route's effort and
+/// options do not change which breaker it trips.
+fn same_breaker(a: &Route, b: &Route) -> bool {
+    a.provider == b.provider && a.model == b.model && a.mode == b.mode
+}
+
+#[cfg(test)]
+mod breaker_identity_tests {
+    use super::*;
+
+    #[test]
+    fn effort_and_options_do_not_change_the_breaker() {
+        let base = Route {
+            provider: "p".into(),
+            model: "m".into(),
+            mode: "cli".into(),
+            options: Default::default(),
+            reasoning_effort: None,
+        };
+        let mut tuned = base.clone();
+        tuned.reasoning_effort = Some("high".into());
+        tuned.options.insert("serviceTier".into(), serde_json::json!("priority"));
+        assert!(same_breaker(&base, &tuned));
+        let mut other = base.clone();
+        other.model = "n".into();
+        assert!(!same_breaker(&base, &other));
+    }
+}

@@ -1038,16 +1038,22 @@ impl Adapter for Claude {
 }
 
 fn add_turn_options(args: &mut Vec<String>, route: &Route, mut settings: Value) {
-    let ultracode = route.options.get("ultracode").and_then(Value::as_bool) == Some(true);
-    if let Some(effort) = &route.reasoning_effort {
-        args.extend(["--effort".into(), effort.clone()]);
-        if ultracode {
-            // --effort ultracode also sets xhigh. The independent setting
-            // keeps an explicitly selected effort and shares the gateway override.
-            settings["ultracode"] = json!(true);
+    let ultracode = route.options.get("ultracode").and_then(Value::as_bool);
+    match (&route.reasoning_effort, ultracode) {
+        // --effort ultracode also sets xhigh, so it is used only without an
+        // explicitly selected effort.
+        (None, Some(true)) => args.extend(["--effort".into(), "ultracode".into()]),
+        (effort, choice) => {
+            if let Some(effort) = effort {
+                args.extend(["--effort".into(), effort.clone()]);
+            }
+            // Flag settings outrank user and project settings: true keeps a
+            // selected effort, and false turns off an ultracode that the
+            // user's own settings would otherwise enable.
+            if let Some(on) = choice {
+                settings["ultracode"] = json!(on);
+            }
         }
-    } else if ultracode {
-        args.extend(["--effort".into(), "ultracode".into()]);
     }
     if settings.as_object().is_some_and(|fields| !fields.is_empty()) {
         args.extend(["--settings".into(), settings.to_string()]);
@@ -1615,6 +1621,44 @@ fn track_tools(e: &Value, emit: &Emit, open: &mut HashSet<String>) {
 #[cfg(test)]
 #[path = "claude_discovery.rs"]
 mod discovery_tests;
+
+#[cfg(test)]
+mod option_tests {
+    use super::*;
+
+    fn turn_args(effort: Option<&str>, ultracode: Option<bool>) -> Vec<String> {
+        let mut route = Route {
+            provider: "p".into(),
+            model: "m".into(),
+            mode: "cli".into(),
+            options: Default::default(),
+            reasoning_effort: effort.map(str::to_string),
+        };
+        if let Some(on) = ultracode {
+            route.options.insert("ultracode".into(), json!(on));
+        }
+        let mut args = Vec::new();
+        add_turn_options(&mut args, &route, json!({}));
+        args
+    }
+
+    #[test]
+    fn ultracode_choices_reach_the_cli_flags_and_settings() {
+        assert_eq!(turn_args(None, Some(true)), ["--effort", "ultracode"]);
+        assert_eq!(
+            turn_args(Some("high"), Some(true)),
+            ["--effort", "high", "--settings", r#"{"ultracode":true}"#]
+        );
+        // An explicit false must override ultracode enabled in user or project settings.
+        assert_eq!(turn_args(None, Some(false)), ["--settings", r#"{"ultracode":false}"#]);
+        assert_eq!(
+            turn_args(Some("low"), Some(false)),
+            ["--effort", "low", "--settings", r#"{"ultracode":false}"#]
+        );
+        assert_eq!(turn_args(Some("low"), None), ["--effort", "low"]);
+        assert!(turn_args(None, None).is_empty());
+    }
+}
 
 #[cfg(test)]
 mod terminal_tests {
