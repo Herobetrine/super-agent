@@ -625,8 +625,10 @@ impl Turn {
         let mut cancelling = false;
         let mut poll = tokio::time::interval(STEER_POLL);
         poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // The granular policy is rejected without experimentalApi (codex-cli 0.172.0). Interactive
+        // (on-request) turns have declared it since the port; keep that.
         let mut capabilities = json!({});
-        if self.perm.uses_granular() {
+        if self.perm.uses_granular() || self.perm.review == "on-request" {
             capabilities["experimentalApi"] = json!(true);
         }
         if self.perm.opt_out_diff {
@@ -1095,7 +1097,9 @@ mod tests {
 const lines = require('node:readline').createInterface({ input: process.stdin, crlfDelay: Infinity })[Symbol.asyncIterator]();
 const recv = async () => JSON.parse((await lines.next()).value), send = (o) => process.stdout.write(JSON.stringify(o) + '\n');
 (async () => {
-  await recv(); send({ id: 1, result: {} });
+  const init = await recv();
+  if (init.params.capabilities.experimentalApi !== true) process.exit(11);
+  send({ id: 1, result: {} });
   await recv();
   const thread = await recv();
   if (thread.params.sandbox !== 'workspace-write' || thread.params.approvalPolicy !== 'on-request') process.exit(3);
