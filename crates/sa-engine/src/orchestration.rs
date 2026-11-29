@@ -377,16 +377,19 @@ fn tool_activity(data: &Value) -> Option<Value> {
     Some(json!({"state":state,"tool":name}))
 }
 
-// The partial index seeks to this child's cursor before applying the SQL shape checks.
+// Count every ticket event against the page budget, including other jobs' events.
 const ACTIVITY_SCAN: i64 = 128;
+const ACTIVITY_PAGE_SQL: &str = "SELECT seq,kind,CASE
+    WHEN job IS NOT ?2 THEN NULL
+    WHEN kind IN ('job.progress','tool.started','tool.result') THEN payload
+    WHEN kind='native' AND (json_extract(payload,'$.method') IN ('item/started','item/completed','session/update')
+      OR json_extract(payload,'$.type') IN ('tool_call','tool_result')
+      OR json_extract(payload,'$.event')='step_update' OR json_type(payload,'$.message.content')='array')
+    THEN payload END FROM events
+    WHERE ticket=?1 AND seq>?3 ORDER BY seq LIMIT ?4";
+
 fn activity_page(q: &Q, who: Who, job: i64, cursor: i64, limit: u64, terminal: bool) -> Result<Value> {
-    let mut stmt = q.conn().prepare_cached("SELECT seq,kind,CASE
-        WHEN kind!='native' OR json_extract(payload,'$.method') IN ('item/started','item/completed','session/update')
-          OR json_extract(payload,'$.type') IN ('tool_call','tool_result')
-          OR json_extract(payload,'$.event')='step_update' OR json_type(payload,'$.message.content')='array'
-        THEN payload END FROM events
-        WHERE ticket=? AND job=? AND seq>? AND kind IN ('native','job.progress','tool.started','tool.result')
-        ORDER BY seq LIMIT ?")?;
+    let mut stmt = q.conn().prepare_cached(ACTIVITY_PAGE_SQL)?;
     let mut rows = stmt.query(rusqlite::params![who.ticket, job, cursor, ACTIVITY_SCAN])?;
     let mut items = Vec::new();
     let mut used = 0;
@@ -523,10 +526,12 @@ mod tests {
         db.tx(|q| {
             q.conn().execute_batch("INSERT INTO tickets(id,goal,cwd,writes,lead,created) VALUES(1,'g','.',0,'codex',0);
                 INSERT INTO jobs(id,ticket,parent,agent,body,writing,depth,turn,state) VALUES
-                (1,1,NULL,'claude','lead',0,0,1,'running'),(2,1,1,'codex','child',0,1,1,'running');
-                WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<4096)
+                (1,1,NULL,'claude','lead',0,0,1,'running'),(2,1,1,'codex','child',0,1,1,'running'),
+                (3,1,1,'codex','sibling',0,1,1,'running');
+                WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<4100)
                 INSERT INTO events(seq,ts,ticket,job,turn,kind,payload,sha256)
-                SELECT i,0,1,2,1,'native',CASE WHEN i IN (127,128,129,4096)
+                SELECT i,0,1,CASE WHEN i%2=1 THEN 2 ELSE 3 END,1,'native',
+                    CASE WHEN i IN (129,131,2049,4099) OR i%16=0
                     THEN '{\"method\":\"item/started\",\"params\":{\"item\":{\"type\":\"commandExecution\"}}}'
                     ELSE '{\"method\":\"item/agentMessage/delta\",\"params\":{\"delta\":\"text\"}}' END,'' FROM n;")?;
             let mut cursor = 0;
@@ -538,12 +543,34 @@ mod tests {
                 assert!(items.len() <= 1);
                 empty_pages += usize::from(items.is_empty());
                 found.extend(items.iter().map(|item| item["seq"].as_i64().unwrap()));
-                let Some(next) = page["next_cursor"].as_i64() else { break };
+                if cursor == 0 {
+                    assert!(items.is_empty());
+                    assert_eq!(page["next_cursor"], 128);
+                }
+                let Some(next) = page["next_cursor"].as_i64() else {
+                    assert!(4100 - cursor <= ACTIVITY_SCAN);
+                    break;
+                };
                 assert!(next > cursor && next - cursor <= ACTIVITY_SCAN);
                 cursor = next;
             }
             assert!(empty_pages >= 30);
-            assert_eq!(found, [127,128,129,4096]);
+            assert_eq!(found, [129,131,2049,4099]);
+            Ok(())
+        }).unwrap();
+    }
+
+    #[test]
+    fn activity_page_seeks_by_ticket_and_sequence() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::Db::open(dir.path()).unwrap();
+        db.with(|q| {
+            let mut stmt = q.conn().prepare(&format!("EXPLAIN QUERY PLAN {ACTIVITY_PAGE_SQL}"))?;
+            let plan = stmt.query_map(rusqlite::params![1, 2, 1024, ACTIVITY_SCAN], |r| r.get::<_, String>(3))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            assert!(plan.iter().any(|s| s.contains("SEARCH events USING INDEX events_ticket (ticket=? AND seq>?)")), "{plan:?}");
+            assert!(!plan.iter().any(|s| s.contains("TEMP B-TREE")), "{plan:?}");
+            assert!(!q.exists("SELECT 1 FROM sqlite_schema WHERE name='events_bus_activity'", &[])?);
             Ok(())
         }).unwrap();
     }

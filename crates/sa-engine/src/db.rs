@@ -44,8 +44,6 @@ CREATE TABLE IF NOT EXISTS bus_output_staging(job INTEGER NOT NULL,turn INTEGER 
 CREATE TABLE IF NOT EXISTS bus_waits(owner INTEGER NOT NULL,job INTEGER NOT NULL,delivered_turn INTEGER,PRIMARY KEY(owner,job)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS bus_observations(owner INTEGER NOT NULL,receipt INTEGER NOT NULL,delivered_turn INTEGER,
   committed INTEGER,PRIMARY KEY(owner,receipt)) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS events_bus_activity ON events(ticket,job,seq)
-  WHERE kind IN ('native','job.progress','tool.started','tool.result');
 CREATE VIEW IF NOT EXISTS bus_grouped_jobs AS
   WITH RECURSIVE members(owner,job) AS (
     SELECT owner,job FROM bus_waits WHERE delivered_turn IS NULL
