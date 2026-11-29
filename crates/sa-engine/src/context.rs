@@ -203,6 +203,22 @@ pub fn compact(
         let minimal: Vec<_> = rows.iter().map(|r| json!({"id":r["id"],"state":r["state"],"new":r["new"]})).collect();
         out.insert("reports".into(), json!(minimal));
     }
+    if let Some(rows) = packet.get("new_receipts").and_then(Value::as_array) {
+        let refs: Vec<_> = rows.iter().enumerate().map(|(i,r)| {
+            let mut item = json!({"id":r["id"],"job":r["job"],"turn":r["turn"],"state":r["state"]});
+            if let Some(job) = r.get("report_job") {
+                item["report_job"] = job.clone();
+                if let Some(index) = reports.and_then(|rows| rows.binary_search_by_key(&job.as_i64(),
+                    |row| row["id"].as_i64()).ok()) {
+                    item["full_context_pointer"] = json!(format!("/reports/{index}"));
+                }
+            } else {
+                item["full_context_pointer"] = json!(format!("/new_receipts/{i}"));
+            }
+            item
+        }).collect();
+        out.insert("new_receipts".into(), json!(refs));
+    }
     let reserved_history = |key: &str| key == "reports" && reports.is_some();
     let note_bytes: usize = question_notes.iter().map(|n| bytes(n) + 1).sum();
     let used = serde_json::to_vec(&out)?.len() + note_bytes;

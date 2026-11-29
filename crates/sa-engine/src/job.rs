@@ -224,9 +224,9 @@ pub fn envelope(q: &Q, j: &JobCtx, harness_health: Value, native_images: impl Fn
     let mut reports = vec![];
     for r in q.all(
         "SELECT j.id,j.agent AS sender,j.role,j.body AS assignment,j.state,j.result,f.replacement,o.payload AS outcome,k.payload AS checks,
-        EXISTS(SELECT 1 FROM receipts r WHERE r.parent=?1 AND r.delivered_turn=?3 AND r.committed IS NULL AND r.job=j.id) AS fresh
+        EXISTS(SELECT 1 FROM receipts r WHERE r.parent=?1 AND r.delivered_turn IS NULL AND r.disposed IS NULL AND r.job=j.id) AS fresh
       FROM jobs j LEFT JOIN job_failovers f ON f.original=j.id LEFT JOIN job_outcomes o ON o.job=j.id LEFT JOIN job_checks k ON k.job=j.id WHERE j.parent=?1 AND (j.id>?2 OR fresh) ORDER BY j.id",
-        &[&j.id, &floor, &j.turn],
+        &[&j.id, &floor],
     )? {
         let failure = failure_of(q, j.ticket, int_of(&r, "id"), str_of(&r, "state"))?;
         let mut r = r;
@@ -329,6 +329,30 @@ pub fn envelope(q: &Q, j: &JobCtx, harness_health: Value, native_images: impl Fn
     m.insert("assignment".into(), json!(j.body));
     m.insert("objective".into(), objective);
     m.insert("previous_reply".into(), json!(j.result));
+    // A job row is the current projection. A receipt is one immutable
+    // transition, including multiple attempts at the same logical turn.
+    let mut receipts = Vec::new();
+    for row in q.all("SELECT r.id,r.job,r.turn,r.state,r.outcome,r.reply_seq,
+            CASE WHEN r.reply_seq IS NULL THEN r.result ELSE json_extract(e.payload,'$.text') END AS result
+        FROM receipts r LEFT JOIN events e ON e.seq=r.reply_seq
+        WHERE r.parent=? AND r.delivered_turn IS NULL AND r.disposed IS NULL ORDER BY r.job,r.id", &[&j.id])? {
+        anyhow::ensure!(row["reply_seq"].is_null() || row["result"].is_string(), "missing receipt reply {}", row["id"]);
+        let job = int_of(&row, "job");
+        let outcome = row["outcome"].as_str().map(serde_json::from_str::<Value>).transpose()?.unwrap_or(Value::Null);
+        let mut receipt = json!({"id":row["id"],"job":job,"turn":row["turn"],"state":row["state"]});
+        let current = reports.binary_search_by_key(&job, |r| r["id"].as_i64().expect("job id"))
+            .ok().map(|i| &reports[i]);
+        if current.is_some_and(|r| r["state"] == row["state"] && r["result"] == row["result"] && r["outcome"] == outcome) {
+            receipt["report_job"] = json!(job);
+        } else {
+            receipt["result"] = row["result"].clone();
+            receipt["outcome"] = outcome;
+        }
+        receipts.push(receipt);
+    }
+    if !receipts.is_empty() {
+        m.insert("new_receipts".into(), Value::Array(receipts));
+    }
     m.insert("reports".into(), Value::Array(reports));
     if let Some(question) = q.one(
         "SELECT msgkey AS key,question,asked FROM questions WHERE job=? AND state='pending' ORDER BY id LIMIT 1",

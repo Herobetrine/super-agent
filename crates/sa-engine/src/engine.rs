@@ -2138,9 +2138,12 @@ impl Inner {
                     q.run("UPDATE tickets SET auto_cycles=auto_cycles+1 WHERE id=?", &[&job.ticket])?;
                 }
                 q.run("UPDATE questions SET parked=0 WHERE job=? AND state='pending'", &[&job.id])?;
-                q.run("UPDATE receipts SET delivered_turn=? WHERE parent=? AND delivered_turn IS NULL AND disposed IS NULL",
-                    &[&job.turn, &job.id])?;
                 let mut packet = envelope(q, &job, health.clone(), |agent| self.capabilities(agent, None).native_images)?;
+                for receipt in packet.get("new_receipts").and_then(Value::as_array).into_iter().flatten() {
+                    let id = receipt["id"].as_i64().expect("journal receipt id");
+                    ensure!(q.run("UPDATE receipts SET delivered_turn=? WHERE id=? AND parent=? AND disposed IS NULL AND delivered_turn IS NULL",
+                        &[&job.turn, &id, &job.id])? == 1, "receipt admission lost its pending row");
+                }
                 // Keep the ordinary fresh-session envelope (previous reply,
                 // reports and outstanding work), including progress reported
                 // during the oversized attempt which never produced a reply.
@@ -3379,13 +3382,7 @@ impl Inner {
         // A bounced completion claim has no accepted agent outcome yet.
         let outcome = if bounce { None } else { p::last_final_control(text, "SA_REPORT") };
         let ask = p::last_final_control(text, "SA_ASK");
-        if let Some(outcome) = &outcome {
-            let payload = stringify(outcome);
-            q.run("INSERT OR REPLACE INTO job_outcomes(job,turn,payload) VALUES(?,?,?)", &[&job.id, &job.turn, &payload])?;
-            q.log(job.who(), "report", outcome)?;
-        } else {
-            q.run("DELETE FROM job_outcomes WHERE job=?", &[&job.id])?;
-        }
+        q.record_outcome(job.who(), outcome.as_ref())?;
         let reports = &turn.reports;
         let seen: HashMap<i64, &Value> = reports
             .iter()
@@ -3519,9 +3516,8 @@ impl Inner {
             q.escalate_held(job.id, "holder_ended", None)?;
             q.withdraw_question(job.who())?;
         }
-        q.log(
+        q.log_reply(
             job.who(),
-            "reply",
             &json!({"text": text, "sha256": digest(text), "session": session, "state": state}),
         )?;
         let ids:Vec<i64>=turn.packet().get("scm_feedback").and_then(Value::as_array).into_iter().flatten().filter_map(|v|v["id"].as_i64()).collect();
@@ -3793,7 +3789,7 @@ impl Inner {
         let narrowed = original.get("permission_override").and_then(Value::as_str);
         let sibling = q.insert(
             "INSERT INTO jobs(ticket,parent,sender,agent,body,writing,depth,source_turn,
-      msgkey,state,role,assigned_role,route_override,permission_override) VALUES(?,?,?,?,?,0,?,?,?,'queued',?,?,NULL,?)",
+      msgkey,state,role,assigned_role,route_override,permission_override,wake_on) VALUES(?,?,?,?,?,0,?,?,?,'queued',?,?,NULL,?,?)",
             &[
                 &job.ticket,
                 &parent,
@@ -3806,6 +3802,7 @@ impl Inner {
                 &role,
                 &role,
                 &narrowed,
+                &original.get("wake_on").and_then(Value::as_str),
             ],
         )?;
         q.run(

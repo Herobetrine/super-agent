@@ -277,6 +277,30 @@ impl Q<'_> {
         )
     }
 
+    pub(crate) fn record_outcome(&self, who: Who, outcome: Option<&Value>) -> Result<()> {
+        if let Some(outcome) = outcome {
+            self.run("INSERT OR REPLACE INTO job_outcomes(job,turn,payload) VALUES(?,?,?)",
+                &[&who.id, &who.turn, &stringify(outcome)])?;
+            self.log(who, "report", outcome)?;
+        } else {
+            self.run("DELETE FROM job_outcomes WHERE job=?", &[&who.id])?;
+        }
+        Ok(())
+    }
+
+    /// Bind the terminal transition to this attempt's immutable reply and
+    /// outcome before a continuation can replace the per-job outcome row.
+    pub(crate) fn log_reply(&self, who: Who, reply: &Value) -> Result<()> {
+        let seq = self.log(who, "reply", reply)?;
+        if reply["state"].as_str().is_some_and(p::is_terminal) {
+            self.run("UPDATE receipts SET reply_seq=?1,result=NULL,outcome=(
+                SELECT payload FROM job_outcomes WHERE job=?2 AND turn=?3)
+                WHERE id=(SELECT max(id) FROM receipts WHERE job=?2 AND turn=?3) AND reply_seq IS NULL",
+                &[&seq, &who.id, &who.turn])?;
+        }
+        Ok(())
+    }
+
     /// `live(job)` (S:50-57).
     pub fn live(&self, who: Who) -> Result<bool> {
         self.exists(
@@ -397,8 +421,8 @@ impl Q<'_> {
             let session = record["session_id"].as_str();
             self.run("UPDATE jobs SET state='cancelled',result=?,session=? WHERE id=?", &[&text,&session,&who.id])?;
             self.run("DELETE FROM job_checks WHERE job=? AND turn<?", &[&who.id,&who.turn])?;
-            self.run("DELETE FROM job_outcomes WHERE job=? AND turn<?", &[&who.id,&who.turn])?;
-            self.log(who, "reply", &json!({"text":text,"sha256":digest(text),"session":session,"state":"cancelled"}))?;
+            self.record_outcome(who, p::last_final_control(text, "SA_REPORT").as_ref())?;
+            self.log_reply(who, &json!({"text":text,"sha256":digest(text),"session":session,"state":"cancelled"}))?;
             self.end_turn(who, "completed", false)?;
         } else {
             if running { self.end_turn(who, "cancelled", false)?; }
@@ -680,7 +704,11 @@ impl Q<'_> {
             if row.get("msgkey") == ask.get("id") && row.get("question") == ask.get("question")
                 && options == ask["options"]
             {
-                self.run("UPDATE questions SET parked=? WHERE id=?", &[&i64::from(parked), &int_of(row, "id")])?;
+                let id = int_of(row, "id");
+                self.run("UPDATE questions SET parked=? WHERE id=?", &[&i64::from(parked), &id])?;
+                if let Some(holder) = row["holder"].as_i64() {
+                    self.forward_if_holder_parked(id, holder)?;
+                }
                 return Ok(());
             }
         }
@@ -709,8 +737,13 @@ impl Q<'_> {
                 event["holder_root"] = json!(parent["parent"].is_null());
             }
             self.log(who, "ask", &event)?;
-            if let Some(parent) = parent && (p::is_terminal(str_of(&parent,"state")) || str_of(&parent,"state") == "interrupted") {
-                self.escalate_held(int_of(&parent,"id"), "holder_ended", None)?;
+            if let Some(parent) = parent {
+                let holder = int_of(&parent,"id");
+                if p::is_terminal(str_of(&parent,"state")) || str_of(&parent,"state") == "interrupted" {
+                    self.escalate_held(holder, "holder_ended", None)?;
+                } else {
+                    self.forward_if_holder_parked(id, holder)?;
+                }
             }
         }
         Ok(())
@@ -752,7 +785,7 @@ impl Q<'_> {
                     WHERE r.parent=p.id AND r.delivered_turn IS NULL AND r.disposed IS NULL AND c.wake_on='complete' AND r.created<=?)) AND NOT EXISTS(SELECT 1 FROM questions a WHERE a.job=p.id AND a.state='pending' AND a.parked=1
                     AND (a.origin='platform' OR NOT EXISTS(SELECT 1 FROM follow_queue_status s WHERE s.job=p.id AND s.delivery_turn=p.turn+1)))) OR EXISTS(SELECT 1 FROM mailbox m JOIN events e ON e.seq=m.seq WHERE m.target=p.id AND m.consumed_turn IS NULL
             AND (NOT EXISTS(SELECT 1 FROM questions a WHERE a.job=p.id AND a.state='pending' AND a.origin='platform' AND a.parked=1)
-              OR (m.source IS NULL AND (json_extract(e.payload,'$.sender')='user' OR json_extract(e.payload,'$.question') IS NOT NULL)))))"
+              OR (m.source IS NULL AND json_extract(e.payload,'$.sender')='user'))))"
             ),
             &[&(now() - window.as_secs_f64())],
         )?;

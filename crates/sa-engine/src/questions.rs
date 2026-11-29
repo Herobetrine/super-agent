@@ -112,6 +112,13 @@ impl Q<'_> {
         Ok(())
     }
 
+    pub(crate) fn forward_if_holder_parked(&self, question: i64, holder: i64) -> Result<()> {
+        if self.exists("SELECT 1 FROM questions WHERE job=? AND state='pending' AND origin='platform' AND parked=1", &[&holder])? {
+            self.escalate(question, holder, None, Some("holder_parked"), None)?;
+        }
+        Ok(())
+    }
+
     fn escalate(
         &self,
         id: i64,

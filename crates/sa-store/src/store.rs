@@ -131,6 +131,20 @@ fn job_view(raw: RawJob) -> Result<JobView> {
     Ok(view)
 }
 
+/// Durable details used alongside the pending-question projection.
+pub struct CollaboratorQuestion {
+    pub id: i64,
+    pub job: i64,
+    pub question: String,
+    pub state: String,
+    pub held: bool,
+    pub asker: String,
+    pub holder_agent: String,
+    pub holder_root: bool,
+    pub answer: Option<String>,
+    pub resolution: Value,
+}
+
 pub struct Store {
     feed_indexes: feed::Indexes,
     conn: Connection,
@@ -308,9 +322,35 @@ impl Store {
             .exists([name])?)
     }
 
+    fn routed_questions(&self) -> Result<bool> {
+        Ok(self.conn.prepare_cached("SELECT 1 FROM pragma_table_info('questions') WHERE name='holder'")?.exists([])?)
+    }
+
+    pub fn collaborator_questions(&self, ticket: i64) -> Result<Vec<CollaboratorQuestion>> {
+        if !self.routed_questions()? { return Ok(Vec::new()); }
+        let mut stmt = self.conn.prepare_cached("SELECT a.id,a.job,a.question,a.state,a.holder IS NOT NULL,j.agent,p.agent,p.parent IS NULL,
+            a.answer,e.payload FROM questions a JOIN jobs j ON j.id=a.job JOIN jobs p ON p.id=j.parent
+            LEFT JOIN events e ON e.seq=a.resolution_event
+            WHERE a.ticket=?1 AND a.holder_note IS NOT NULL AND (a.state='pending' OR a.id IN (
+                SELECT max(id) FROM questions WHERE ticket=?1 AND holder_note IS NOT NULL AND state!='pending' GROUP BY job))
+            ORDER BY a.id")?;
+        let mut rows = stmt.query([id(ticket)?])?;
+        let mut questions = Vec::new();
+        while let Some(r) = rows.next()? {
+            questions.push(CollaboratorQuestion {
+                id:r.get(0)?, job:r.get(1)?, question:r.get(2)?, state:r.get(3)?, held:r.get(4)?,
+                asker:r.get(5)?, holder_agent:r.get(6)?, holder_root:r.get(7)?, answer:r.get(8)?,
+                resolution:r.get::<_,Option<String>>(9)?.as_deref().map(json).transpose()?.unwrap_or(Value::Null),
+            });
+        }
+        Ok(questions)
+    }
+
     /// Keep history and snapshot priority identical without per-ticket queries.
     fn attention_sql(&self) -> Result<String> {
-        let question = if self.has_table("questions")? {
+        let question = if self.routed_questions()? {
+            "WHEN EXISTS(SELECT 1 FROM questions q WHERE q.ticket=t.id AND q.state='pending' AND q.holder IS NULL) THEN 'question'"
+        } else if self.has_table("questions")? {
             "WHEN EXISTS(SELECT 1 FROM questions q WHERE q.ticket=t.id AND q.state='pending') THEN 'question'"
         } else {
             ""

@@ -213,27 +213,28 @@ impl App {
         }
         let pal = self.pal.clone();
         let writable = self.writable() && !self.opts.demo;
-        let mut questions: Vec<_> = snap.questions.iter().collect();
-        questions.sort_by(|a, b| a.asked.total_cmp(&b.asked).then(a.id.cmp(&b.id)));
         let mut action = None;
         egui::ScrollArea::vertical()
             .id_salt(("questions", snap.ticket.id))
             .max_height((ui.available_height() * 0.45).clamp(140.0, 260.0))
             .show(ui, |ui| {
-                for (id, card) in routes.into_iter().flatten().filter(|(_, c)| c.closed) {
-                    widgets::callout(pal.neutral).show(ui, |ui| {
-                        ui.label(&card.status);
-                        ui.label(&card.question);
-                        if !card.line.is_empty() { ui.label(&card.line); }
-                        let draft = ui.ctx().data(|data| data.get_temp::<QuestionDraft>(egui::Id::new(("question-answer", id))));
-                        if card.answered_by_holder && draft.is_some_and(|d| d.failed_submit) {
-                            ui.label(format!("{}已先回答，你的回答未发送", card.holder));
+                for row in question_cards::ordered(&snap.questions, routes) {
+                    let q = match row {
+                        question_cards::Row::Pending(q) => q,
+                        question_cards::Row::Closed(id, card) => {
+                            widgets::callout(pal.neutral).show(ui, |ui| {
+                                ui.label(&card.status);
+                                ui.label(&card.question);
+                                if !card.line.is_empty() { ui.label(&card.line); }
+                                let draft = ui.ctx().data(|data| data.get_temp::<QuestionDraft>(egui::Id::new(("question-answer", id))));
+                                if card.answered_by_holder && draft.is_some_and(|d| d.failed_submit) {
+                                    ui.label(format!("{}已先回答，你的回答未发送", card.holder));
+                                }
+                            });
+                            continue;
                         }
-                    });
-                }
-                for q in questions {
+                    };
                     let card = routes.and_then(|r| r.get(&q.id));
-                    if card.is_some_and(|c| c.closed) { continue; }
                     let held = card.is_some_and(|c| c.held);
                     let id = egui::Id::new(("question-answer", q.id));
                     let mut draft = ui.ctx().data_mut(|data| data.get_temp::<QuestionDraft>(id).unwrap_or_default());

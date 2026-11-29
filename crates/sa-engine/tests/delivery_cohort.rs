@@ -12,15 +12,27 @@ use tokio::sync::{mpsc, oneshot};
 struct Call {
     ctx: Ctx,
     packet: Value,
-    reply: oneshot::Sender<String>,
+    reply: oneshot::Sender<Result<String, AdapterError>>,
 }
 
 impl Call {
     fn finish(self, text: &str) {
-        self.reply.send(text.to_owned()).unwrap();
+        self.reply.send(Ok(text.to_owned())).unwrap();
     }
 
     fn fresh(&self) -> Vec<i64> {
+        if self.ctx.packet["context_delivery"]["mode"] == "delta" {
+            let fresh: Vec<_> = self.ctx.packet["new_receipts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|r| r["job"].as_i64().unwrap())
+                .collect();
+            for r in self.ctx.packet["reports"].as_array().into_iter().flatten() {
+                assert_eq!(r["new"], fresh.contains(&r["id"].as_i64().unwrap()));
+            }
+            return fresh;
+        }
         self.ctx.packet["reports"]
             .as_array()
             .unwrap()
@@ -49,7 +61,7 @@ impl Harness {
                     tx.send(Call { ctx, packet, reply })
                         .unwrap_or_else(|_| panic!("fixture closed"));
                     tokio::select! {
-                        result = result => Ok(result.expect("turn dropped without reply")),
+                        result = result => result.expect("turn dropped without reply"),
                         () = cancel.cancelled() => Err(AdapterError::new(ErrorClass::Cancelled, "cancelled")),
                     }
                 }
@@ -483,6 +495,192 @@ async fn cancel_job_cancels_the_subtree_and_tells_the_parent() {
     assert_eq!(lead.packet["reports"][0]["state"], "cancelled");
     lead.finish("reviewed");
     h.await_count("SELECT count(*) FROM jobs WHERE state='partial'", 1)
+        .await;
+    h.fx.engine.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn platform_park_escalates_a_child_question_without_waking_the_holder() {
+    let mut h = Harness::new("readonly").await;
+    let child = h.dispatch(1, false).await.pop().unwrap();
+    h.sql("INSERT INTO questions(id,ticket,job,turn,msgkey,question,asked,parked,origin)
+        SELECT 1,ticket,id,turn,'platform','operator decision',0,1,'platform' FROM jobs WHERE parent IS NULL");
+    child.finish(&wire("SA_ASK", json!({"id":"child","question":"scope?"})));
+    h.await_count("SELECT count(*) FROM events WHERE kind='question.escalated' AND json_extract(payload,'$.auto')=1 AND json_extract(payload,'$.cause')='holder_parked'",1).await;
+    assert_eq!(h.fx.engine.step(), 0);
+    assert_eq!(
+        h.fx.int("SELECT count(*) FROM questions WHERE holder IS NULL AND state='pending'"),
+        2
+    );
+    assert_eq!(
+        h.fx.int("SELECT parked FROM questions WHERE origin='platform'"),
+        1
+    );
+    assert_eq!(
+        h.fx.int("SELECT count(*) FROM mailbox WHERE consumed_turn IS NULL"),
+        0
+    );
+    // A previously queued platform question note is not operator input either.
+    h.sql(
+        "INSERT INTO mailbox(seq,target) SELECT seq,json_extract(payload,'$.job') FROM events
+        WHERE kind='note' AND json_extract(payload,'$.question') IS NOT NULL",
+    );
+    assert_eq!(
+        h.fx.int("SELECT count(*) FROM mailbox WHERE consumed_turn IS NULL"),
+        1
+    );
+    assert_eq!(h.fx.engine.step(), 0);
+    assert_eq!(
+        h.fx.int("SELECT parked FROM questions WHERE origin='platform'"),
+        1
+    );
+    h.fx.engine.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_terminal_turns_of_one_child_arrive_in_the_same_cohort() {
+    let mut h = Harness::new("readonly").await;
+    let child = h.dispatch(1, false).await.pop().unwrap();
+    let id = child.ctx.job();
+    let ticket = h.fx.int("SELECT id FROM tickets");
+    let root = h.fx.int("SELECT id FROM jobs WHERE parent IS NULL");
+    h.fx.engine.note(ticket, root, "inspect").unwrap();
+    let holding = h.next().await;
+    let report = |summary: &str| wire("SA_REPORT", json!({"status":"done","summary":summary}));
+    child.finish(&report("first"));
+    h.await_count("SELECT count(*) FROM receipts", 1).await;
+    let command = wire(
+        "SA_SEND",
+        json!({"id":"again","continue":id,"body":"second pass"}),
+    );
+    holding.ctx.emit("delta", json!(format!("{command}\n")));
+    let again = h.next().await;
+    assert_eq!(again.ctx.job(), id);
+    again.finish(&report("second"));
+    h.await_count("SELECT count(*) FROM receipts", 2).await;
+    holding.finish(&command);
+    let reviewing = h.next().await;
+    let packet = &reviewing.ctx.packet;
+    let receipts = packet["new_receipts"].as_array().unwrap();
+    assert_eq!(receipts.len(), 2);
+    assert_eq!(receipts[0]["turn"], 1);
+    assert_eq!(receipts[0]["result"], report("first"));
+    assert_eq!(receipts[0]["outcome"]["summary"], "first");
+    assert_eq!(receipts[1]["turn"], 2);
+    assert_eq!(receipts[1]["report_job"], id);
+    let body = packet["reports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == id)
+        .unwrap();
+    assert_eq!(body["result"], report("second"));
+    assert_eq!(body["outcome"]["summary"], "second");
+    assert_eq!(
+        h.fx.int(
+            "SELECT count(*) FROM receipts WHERE delivered_turn IS NOT NULL AND committed IS NULL"
+        ),
+        2
+    );
+    reviewing.finish("received both");
+    h.await_count("SELECT count(*) FROM receipts WHERE committed=1", 2)
+        .await;
+    h.fx.engine.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn manual_retry_in_the_same_turn_delivers_a_distinct_success() {
+    let mut h = Harness::new("readonly").await;
+    let mut children = h.dispatch(2, true).await;
+    let failed = children.pop().unwrap();
+    let id = failed.ctx.job();
+    failed
+        .reply
+        .send(Err(AdapterError::new(ErrorClass::Permission, "denied")))
+        .unwrap();
+    h.await_count("SELECT count(*) FROM receipts WHERE state='failed'", 1)
+        .await;
+    h.sql("UPDATE receipts SET created=0");
+    let review = h.next().await;
+    assert_eq!(review.fresh(), [id]);
+    let first = review.ctx.packet["new_receipts"][0].clone();
+    review.finish("failure received");
+    h.await_count("SELECT count(*) FROM receipts WHERE committed=1", 1)
+        .await;
+    h.fx.engine.retry(id).unwrap();
+    h.next().await.finish("success");
+    h.await_count("SELECT count(*) FROM receipts WHERE state='done'", 1)
+        .await;
+    h.sql("UPDATE receipts SET created=0");
+    let review = h.next().await;
+    assert_eq!(review.fresh(), [id]);
+    let second = &review.ctx.packet["new_receipts"][0];
+    assert_ne!(first["id"], second["id"]);
+    assert_eq!(first["turn"], second["turn"]);
+    assert_eq!(second["state"], "done");
+    review.finish("success received");
+    h.await_count("SELECT count(*) FROM receipts WHERE committed=1", 2)
+        .await;
+    h.fx.engine.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_complete_failover_replacement_wakes_the_parent_while_a_sibling_runs() {
+    let mut h = Harness::new("readonly").await;
+    let ticket = h.fx.int("SELECT id FROM tickets");
+    h.fx.engine.set_failover(ticket, true).unwrap();
+    let mut children = h.dispatch(2, true).await;
+    let original = children.pop().unwrap();
+    let original_id = original.ctx.job();
+    let mut err = AdapterError::new(ErrorClass::RouteUnavailable, "route unavailable");
+    err.code = Some(sa_engine::resilience::CODE_ROUTE_NOT_CONFIGURED.into());
+    original.reply.send(Err(err)).unwrap();
+    let replacement = h.next().await;
+    let replacement_id = replacement.ctx.job();
+    assert_ne!(original_id, replacement_id);
+    h.sql("UPDATE receipts SET created=0");
+    let review = h.next().await;
+    assert_eq!(review.fresh(), [original_id]);
+    review.finish("waiting for replacement");
+    h.await_count("SELECT count(*) FROM receipts WHERE committed=1", 1)
+        .await;
+    replacement.finish("replacement result");
+    h.await_count("SELECT count(*) FROM receipts WHERE state='done'", 1)
+        .await;
+    h.sql("UPDATE receipts SET created=0");
+    let review = h.next().await;
+    assert_eq!(review.fresh(), [replacement_id]);
+    assert_eq!(
+        h.fx.int("SELECT count(*) FROM jobs WHERE parent IS NOT NULL AND state='running'"),
+        1
+    );
+    review.finish("received replacement");
+    h.await_count("SELECT count(*) FROM receipts WHERE committed=1", 2)
+        .await;
+    h.fx.engine.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn follow_up_delta_omits_unchanged_report_bodies() {
+    let mut h = Harness::new("full").await;
+    let child = h.dispatch(1, false).await.pop().unwrap();
+    let id = child.ctx.job();
+    child.finish("immutable report body");
+    let review = h.next().await;
+    assert_eq!(review.ctx.packet["new_receipts"][0]["job"], id);
+    review.finish("received");
+    h.await_count("SELECT count(*) FROM jobs WHERE state='done'", 2)
+        .await;
+    let ticket = h.fx.int("SELECT id FROM tickets");
+    h.fx.engine
+        .follow(ticket, "one more question", true)
+        .unwrap();
+    let follow = h.next().await;
+    assert_eq!(follow.ctx.packet["context_delivery"]["mode"], "delta");
+    assert!(follow.ctx.packet.get("reports").is_none());
+    assert!(follow.ctx.packet.get("new_receipts").is_none());
+    follow.finish("follow-up complete");
+    h.await_count("SELECT count(*) FROM jobs WHERE state='done'", 2)
         .await;
     h.fx.engine.close().await;
 }

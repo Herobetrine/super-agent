@@ -181,7 +181,7 @@ pub enum Item {
     },
 }
 
-/// Apply [`sa_store::folded_from_feed`] to events accumulated across
+/// Apply [`EventView::folded_from_feed`] to events accumulated across
 /// incremental loads, and drop the lead's text deltas once its turn is no
 /// longer streaming (the reply replaces them).
 pub fn fold_settled_rounds(events: &mut Vec<EventView>, jobs: &[JobView], lead_resumed: i64) {
@@ -190,14 +190,11 @@ pub fn fold_settled_rounds(events: &mut Vec<EventView>, jobs: &[JobView], lead_r
     let streaming = root.filter(|j| j.state == "running").map(|j| (j.id, j.turn));
     let rounds: HashMap<i64, (&str, i64)> = jobs.iter().map(|j| (j.id, (j.state.as_str(), j.turn))).collect();
     events.retain(|e| {
-        if matches!(e.kind.as_str(), "question.escalated" | "answer.rejected" | "job.cancelled") {
-            return true;
-        }
         if e.kind == "delta" && e.job.is_some() && e.job == root_id {
             return streaming == e.job.zip(e.turn);
         }
         let round = e.job.and_then(|j| rounds.get(&j).copied());
-        !sa_store::folded_from_feed(&e.kind, e.seq, e.job, e.turn, root_id, lead_resumed, round)
+        !e.folded_from_feed(root_id, lead_resumed, round)
     });
 }
 

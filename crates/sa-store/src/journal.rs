@@ -208,17 +208,20 @@ fn migrate_receipts(conn: &Connection) -> Result<()> {
         ALTER TABLE jobs ADD COLUMN wake_on TEXT;
         CREATE TABLE receipts(id INTEGER PRIMARY KEY, ticket INTEGER NOT NULL, parent INTEGER NOT NULL,
           job INTEGER NOT NULL, turn INTEGER NOT NULL, state TEXT NOT NULL, created REAL NOT NULL,
-          delivered_turn INTEGER, disposed TEXT, committed INTEGER, UNIQUE(job,turn));
+          delivered_turn INTEGER, disposed TEXT, committed INTEGER, result TEXT, reply_seq INTEGER, outcome TEXT);
         CREATE INDEX receipts_pending ON receipts(parent) WHERE delivered_turn IS NULL AND disposed IS NULL;
+        CREATE INDEX receipts_job_turn ON receipts(job,turn,id);
         CREATE INDEX receipts_delivery ON receipts(parent,delivered_turn) WHERE delivered_turn IS NOT NULL;
         CREATE TRIGGER job_terminal_receipt AFTER UPDATE OF state ON jobs
         WHEN NEW.state IN ('done','partial','failed','cancelled')
          AND OLD.state NOT IN ('done','partial','failed','cancelled')
         BEGIN
-          INSERT INTO receipts(ticket,parent,job,turn,state,created,disposed)
-            SELECT NEW.ticket,p.id,NEW.id,NEW.turn,NEW.state,unixepoch('subsec'),
+          INSERT INTO receipts(ticket,parent,job,turn,state,result,created,disposed)
+            SELECT NEW.ticket,p.id,NEW.id,NEW.turn,NEW.state,
+              CASE WHEN NEW.state='cancelled' AND NEW.result IS OLD.result THEN NULL ELSE NEW.result END,
+              unixepoch('subsec'),
               CASE WHEN p.state IN ('done','partial','failed','cancelled') THEN 'parent_ended' END
-            FROM jobs p WHERE p.id=NEW.parent ON CONFLICT(job,turn) DO NOTHING;
+            FROM jobs p WHERE p.id=NEW.parent;
           UPDATE receipts SET disposed='parent_ended'
             WHERE parent=NEW.id AND delivered_turn IS NULL AND disposed IS NULL;
         END;")?;

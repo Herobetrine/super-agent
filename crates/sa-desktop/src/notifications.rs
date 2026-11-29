@@ -950,7 +950,7 @@ mod tests {
             (3,1,2,'deepseek','nested',0,2,'waiting');
             INSERT INTO questions(id,ticket,job,turn,msgkey,question,asked,holder,holder_note)
             VALUES(7,1,2,1,'q','scope?',1,1,11),(8,1,3,1,'q','target?',2,2,12);").unwrap();
-        let cards = question_cards::read(&db,1).unwrap();
+        let cards = question_cards::read(&sa_store::Store::open_read_only(dir.path()).unwrap(),1).unwrap();
         assert!(cards[&7].held);
         assert_eq!(cards[&7].status,"待主控回答");
         assert_eq!(cards[&7].line,"Claude Code 向主控提问，你也可直接回答");
