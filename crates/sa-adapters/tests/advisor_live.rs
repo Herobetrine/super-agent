@@ -49,6 +49,7 @@ async fn advisor_returns_advice_and_accounted_usage() -> Result<()> {
         provider: provider.into(),
         model: model.into(),
         mode: "cli".into(),
+        options: Default::default(),
         reasoning_effort: None,
     };
     sa_adapters::common::select(&catalog, &route)?;

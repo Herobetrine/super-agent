@@ -4,16 +4,16 @@
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use sa_engine::{
-    adapter::{AdapterError, ErrorClass, RunRequest},
+    adapter::{Adapter, AdapterError, ErrorClass, RunRequest},
     images,
 };
 use serde_json::{Value, json};
 
-pub fn check(req: &RunRequest) -> Result<(), AdapterError> {
+pub fn check(adapter: &dyn Adapter, req: &RunRequest) -> Result<(), AdapterError> {
     if req.images.is_empty() {
         return Ok(());
     }
-    if !images::supports_native_images(&req.agent) {
+    if !adapter.capabilities(Some(&req.route)).native_images {
         return Err(AdapterError::new(ErrorClass::Protocol, images::UNSUPPORTED));
     }
     if req.images.len() > images::MAX_IMAGES
@@ -68,15 +68,18 @@ mod tests {
             route: Route {
                 provider: "fixture".into(),
                 model: "vision".into(),
-                mode: "cli".into(), reasoning_effort: None },
+                mode: "cli".into(), options: Default::default(), reasoning_effort: None },
             profile: "readonly".into(),
             writable: false,
             session_id: None,
             bus: None,
         };
+        let sys = crate::sys::Sys::new(vec![], ".".into(), ".".into());
+        let codex_adapter = crate::codex::Codex::new(sys.clone());
+        let deepseek_adapter = crate::deepseek::DeepSeek::new(sys);
         for session in [None, Some("resumed-session".to_string())] {
             req.session_id = session;
-            assert!(check(&req).is_ok());
+            assert!(check(&codex_adapter, &req).is_ok());
             let cx = codex(&req);
             let url = cx[1]["url"].as_str().unwrap();
             assert_eq!(
@@ -96,13 +99,13 @@ mod tests {
         }
         req.agent = "deepseek".into();
         assert!(
-            check(&req)
+            check(&deepseek_adapter, &req)
                 .unwrap_err()
                 .message
                 .contains("Codex、Claude Code 或 Antigravity")
         );
         req.images.clear();
-        assert!(check(&req).is_ok());
+        assert!(check(&deepseek_adapter, &req).is_ok());
         assert_eq!(claude(&req), json!("看图"));
     }
 }

@@ -16,7 +16,7 @@ use futures::FutureExt;
 use futures::future::{BoxFuture, Shared, join_all};
 use regex::Regex;
 use sa_engine::adapter::{
-    Adapter, AdapterError, Catalog, ErrorClass, EventSink, Route, RunOutcome, RunRequest, TurnHost,
+    Adapter, AdapterCapabilities, AdapterError, OptionDescriptor, OptionKind, Catalog, ErrorClass, EventSink, Route, RunOutcome, RunRequest, TurnHost,
 };
 use sa_engine::resilience::classify::{
     MAX_QUOTA_RESET, classified, classify_text, claude_api_retry, from_http_status, quota,
@@ -61,6 +61,48 @@ impl Claude {
         let probes = ProbeCache::new(sys.data_dir.as_deref());
         Self { sys, registry, efficiency, probes }
     }
+
+    fn cached_xhigh(&self, route: &Route) -> Option<bool> {
+        let customs = custom::snapshot(&self.registry, "claude");
+        let exe = executable(&self.sys);
+        let key = probe_key(&self.sys, exe.as_deref(), &customs);
+        let probes = Probes::new(&self.probes, &key, true);
+        // Resolve aliases and gateway members exactly as in the published catalog.
+        // Offline discovery only reads local configuration and completed probes.
+        let cached = async {
+            let mut d = discover_with(
+                &self.sys, exe, &CancellationToken::new(), false, Some(&probes), Some(route),
+            ).await.ok()?;
+            if customs.iter().any(|provider| provider.route_id() == route.provider) {
+                let _ = custom::refresh_with(&mut d.catalog, &customs, &self.sys, Some(route), |provider| {
+                    std::future::ready(probes.read(&custom_probe_slot(&provider.route_id()))
+                        .map(|models| (models, None)).ok_or_else(|| anyhow::anyhow!(CACHED_FAILURE)))
+                }).await;
+            }
+            let provider = d.catalog["providers"].as_array()?.iter().find(|p| p["id"] == route.provider)?;
+            let model = provider["models"].as_array()?.iter().find(|m| m["id"] == route.model)?;
+            model_xhigh(model)
+        };
+        cached.now_or_never().flatten()
+    }
+
+    fn ultracode_options(&self, xhigh: impl FnOnce() -> Option<bool>) -> Vec<OptionDescriptor> {
+        let disabled = self.sys.get("CLAUDE_CODE_DISABLE_WORKFLOWS").is_some_and(|value| {
+            ["1", "true", "yes", "on"].iter().any(|flag| value.trim().eq_ignore_ascii_case(flag))
+        });
+        vec![OptionDescriptor {
+            key: "ultracode".into(),
+            label: "Ultracode".into(),
+            kind: OptionKind::Bool {
+                default: false,
+                can_enable: if disabled { Some(false) } else { xhigh() },
+            },
+        }]
+    }
+}
+
+fn model_xhigh(model: &Value) -> Option<bool> {
+    Some(model["reasoningEfforts"].as_array()?.iter().any(|level| level == "xhigh"))
 }
 
 pub(crate) fn native_file(sys: &Sys) -> PathBuf {
@@ -311,7 +353,7 @@ async fn discover_official(
     sys: &Sys, exe: Option<&PathBuf>, cancel: &CancellationToken, probes: Option<&Probes<'_>>,
     optional: bool,
 ) -> Record {
-    let Some(probes) = probes.filter(|_| exe.is_some()) else {
+    let Some(probes) = probes else {
         return first_party(sys, exe, cancel).await;
     };
     if let Some(models) = probes.read::<OfficialModels>(OFFICIAL_SLOT) {
@@ -322,6 +364,9 @@ async fn discover_official(
         record.models = models.models;
         record.model_info = models.model_info;
         return record;
+    }
+    if exe.is_none() {
+        return official_record();
     }
     if probes.failure_is_fresh(OFFICIAL_SLOT, optional) {
         let mut record = official_record();
@@ -346,6 +391,7 @@ type ModelCache = AsyncMutex<HashMap<(String, String, String), ModelProbe>>;
 
 struct DiscoveryProbes<'a> {
     http: ModelCache,
+    online: bool,
     reusable: Option<&'a Probes<'a>>,
     selected: Option<&'a Route>,
     routed_member: Option<&'a str>,
@@ -359,7 +405,7 @@ impl DiscoveryProbes<'_> {
         if let Some(models) = self.reusable.and_then(|cache| cache.read(slot)) {
             return Ok((models, None));
         }
-        if self.reusable.is_some_and(|cache| cache.failure_is_fresh(slot, optional)) {
+        if !self.online || self.reusable.is_some_and(|cache| cache.failure_is_fresh(slot, optional)) {
             return Err(CACHED_FAILURE.into());
         }
         let auth = auth.to_string();
@@ -757,10 +803,11 @@ async fn discover_with(
         sys, exe.as_ref().filter(|_| online), cancel, reusable, optional_official,
     ).shared();
     let cache = DiscoveryProbes {
-        http: AsyncMutex::default(), reusable, selected, routed_member,
+        http: AsyncMutex::default(), online, reusable, selected, routed_member,
     };
+    let cache = (online || reusable.is_some()).then_some(&cache);
     let records = join_all(sources.into_iter().map(|(record, config, uses_official)| {
-        let (cache, official) = (online.then_some(&cache), official_probe.clone());
+        let official = official_probe.clone();
         async move {
             let Some((cfg, meta)) = config else {
                 return record;
@@ -778,7 +825,7 @@ async fn discover_with(
         }
     }));
     let meta = json!({});
-    let native = make_record(native_record, &cfg, &meta, online.then_some(&cache), cancel);
+    let native = make_record(native_record, &cfg, &meta, cache, cancel);
     let (official, mut records, mut native) =
         tokio::join!(official_probe.clone(), records, native,);
     drop(official_probe);
@@ -796,7 +843,7 @@ async fn discover_with(
             }
         };
         if let Some((record, cfg)) = gateway_source {
-            let mut rec = make_record(record, &cfg, &meta, online.then_some(&cache), cancel).await;
+            let mut rec = make_record(record, &cfg, &meta, cache, cancel).await;
             enrich(&mut rec);
             records.push(rec);
         } else {
@@ -934,6 +981,24 @@ async fn discover_with(
 }
 
 impl Adapter for Claude {
+    fn capabilities(&self, route: Option<&Route>) -> AdapterCapabilities {
+        let mut caps = AdapterCapabilities {
+            mid_turn_input: true,
+            native_fork: true, // --fork-session during keepalive
+            native_images: true,
+            ..Default::default()
+        };
+        if route.is_none_or(|r| r.mode == "cli") {
+            caps.options = self.ultracode_options(|| route.and_then(|r| self.cached_xhigh(r)));
+        }
+        caps
+    }
+
+    fn catalog_options(&self, route: &Route, model: &Value) -> Vec<OptionDescriptor> {
+        if route.mode != "cli" { return Vec::new(); }
+        self.ultracode_options(|| model_xhigh(model))
+    }
+
     fn agent(&self) -> &'static str {
         "claude"
     }
@@ -985,7 +1050,11 @@ impl Adapter for Claude {
         crate::cache_policy::select_fallback(&mut sys, ttl);
         let customs = custom::snapshot(&self.registry, "claude");
         let cache = self.probes.clone();
-        Box::pin(async move { run(sys, customs, request, host, Emit(events), cancel, false, cache).await })
+        let images = crate::images::check(self, &request);
+        Box::pin(async move {
+            images?;
+            run(sys, customs, request, host, Emit(events), cancel, false, cache).await
+        })
     }
 
     /// A forked, unpersisted one-line turn on the same session. Claude Code
@@ -1008,7 +1077,23 @@ impl Adapter for Claude {
         crate::cache_policy::select_fallback(&mut sys, ttl);
         let customs = custom::snapshot(&self.registry, "claude");
         let cache = self.probes.clone();
-        Some(Box::pin(async move { run(sys, customs, request, host, Emit(events), cancel, true, cache).await }))
+        let images = crate::images::check(self, &request);
+        Some(Box::pin(async move {
+            images?;
+            run(sys, customs, request, host, Emit(events), cancel, true, cache).await
+        }))
+    }
+}
+
+fn add_turn_options(args: &mut Vec<String>, route: &Route, mut settings: Value) {
+    if let Some(effort) = &route.reasoning_effort {
+        args.extend(["--effort".into(), effort.clone()]);
+    }
+    if let Some(on) = route.options.get("ultracode").and_then(Value::as_bool) {
+        settings["ultracode"] = json!(on);
+    }
+    if settings.as_object().is_some_and(|fields| !fields.is_empty()) {
+        args.extend(["--settings".into(), settings.to_string()]);
     }
 }
 
@@ -1072,7 +1157,6 @@ async fn run(
     fork: bool,
     cache: ProbeCache,
 ) -> Result<RunOutcome, AdapterError> {
-    crate::images::check(&req)?;
     let boundary = scope("claude", &req, &host, &cancel, false).await?;
     let started = Instant::now();
     let exe = executable(&sys);
@@ -1239,15 +1323,15 @@ async fn run_selected(
         None if sdk => String::new(),
         None => r.base.clone(),
     };
+    let mut turn_settings = json!({});
     if endpoint(&gateway_base).is_ok_and(|u| local_host(u.host_str().unwrap_or_default())) {
-        let settings = local_gateway_settings(&env, &req.cwd, high)?;
-        let capabilities = settings["env"][MODEL_CAPABILITIES]
+        turn_settings = local_gateway_settings(&env, &req.cwd, high)?;
+        let capabilities = turn_settings["env"][MODEL_CAPABILITIES]
             .as_str()
             .unwrap_or_default();
+        // Claude applies settings.env after inherited shell variables. Carry
+        // the same narrow gateway override into the per-session --settings.
         env.set(MODEL_CAPABILITIES, capabilities);
-        // Claude applies settings.env after inherited shell variables. A narrow
-        // per-session override keeps this local gateway compatibility setting effective.
-        args.extend(["--settings".into(), settings.to_string()]);
     }
     if high {
         env.set("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST", "1");
@@ -1283,9 +1367,7 @@ async fn run_selected(
     .await?;
     args.push("--model".into());
     args.push(s.model.clone());
-    if let Some(effort) = &s.reasoning_effort {
-        args.extend(["--effort".into(), effort.clone()]);
-    }
+    add_turn_options(&mut args, &s, turn_settings);
     if let Some(sid) = &req.session_id {
         args.push("--resume".into());
         args.push(sid.clone());
@@ -1578,6 +1660,44 @@ fn track_tools(e: &Value, emit: &Emit, open: &mut HashSet<String>) {
 mod discovery_tests;
 
 #[cfg(test)]
+mod option_tests {
+    use super::*;
+
+    fn turn_args(effort: Option<&str>, ultracode: Option<bool>) -> Vec<String> {
+        let mut route = Route {
+            provider: "p".into(),
+            model: "m".into(),
+            mode: "cli".into(),
+            options: Default::default(),
+            reasoning_effort: effort.map(str::to_string),
+        };
+        if let Some(on) = ultracode {
+            route.options.insert("ultracode".into(), json!(on));
+        }
+        let mut args = Vec::new();
+        add_turn_options(&mut args, &route, json!({}));
+        args
+    }
+
+    #[test]
+    fn ultracode_choices_reach_the_cli_flags_and_settings() {
+        assert_eq!(turn_args(None, Some(true)), ["--settings", r#"{"ultracode":true}"#]);
+        assert_eq!(
+            turn_args(Some("high"), Some(true)),
+            ["--effort", "high", "--settings", r#"{"ultracode":true}"#]
+        );
+        // An explicit false must override ultracode enabled in user or project settings.
+        assert_eq!(turn_args(None, Some(false)), ["--settings", r#"{"ultracode":false}"#]);
+        assert_eq!(
+            turn_args(Some("low"), Some(false)),
+            ["--effort", "low", "--settings", r#"{"ultracode":false}"#]
+        );
+        assert_eq!(turn_args(Some("low"), None), ["--effort", "low"]);
+        assert!(turn_args(None, None).is_empty());
+    }
+}
+
+#[cfg(test)]
 mod terminal_tests {
     use super::*;
     use sa_engine::resilience::classify::is_retryable;
@@ -1761,6 +1881,19 @@ mod terminal_tests {
         let error = quota_failure(classified(ErrorClass::Cancelled, "cancelled"), None, true);
         assert_eq!(error.class, ErrorClass::Cancelled);
         assert!(!error.quota_exhausted());
+    }
+
+    #[test]
+    fn ultracode_preserves_explicit_effort_and_gateway_settings() {
+        let route: Route = serde_json::from_value(json!({"provider":"p","model":"m","mode":"cli",
+            "reasoning_effort":"high","options":{"ultracode":true}})).unwrap();
+        let mut args = Vec::new();
+        let settings = json!({"env":{"gateway":"override"}});
+        add_turn_options(&mut args, &route, settings.clone());
+        assert_eq!(&args[..3], ["--effort", "high", "--settings"]);
+        assert_eq!(args.len(), 4);
+        assert_eq!(serde_json::from_str::<Value>(&args[3]).unwrap(),
+            json!({"env":settings["env"], "ultracode":true}));
     }
 
     #[test]

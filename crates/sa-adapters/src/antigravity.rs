@@ -17,7 +17,7 @@ use futures::future::BoxFuture;
 use futures::stream::{self, StreamExt};
 use regex::Regex;
 use sa_engine::adapter::{
-    Adapter, AdapterError, Catalog, ErrorClass, EventSink, Route, RunOutcome, RunRequest, TurnHost,
+    Adapter, AdapterCapabilities, AdapterError, Catalog, ErrorClass, EventSink, Route, RunOutcome, RunRequest, TurnHost,
 };
 use sa_engine::resilience::classify::{classified, classify_text, from_http_status};
 use serde::{Deserialize, Serialize};
@@ -625,6 +625,17 @@ async fn discover_sources(
 }
 
 impl Adapter for Antigravity {
+    fn capabilities(&self, _route: Option<&Route>) -> AdapterCapabilities {
+        // agy's thinking level is the same native setting as reasoning_effort,
+        // which the catalog already validates per model and maps to --effort
+        // or the ACP thought_level option. A separate generic option would
+        // duplicate it and could forward values a model or API-key row rejects.
+        AdapterCapabilities {
+            native_images: true,
+            ..Default::default()
+        }
+    }
+
     fn agent(&self) -> &'static str {
         "antigravity"
     }
@@ -730,7 +741,7 @@ async fn run(
     eviction: &mut Option<(ProbeKey, Stamp)>,
 ) -> Result<RunOutcome, AdapterError> {
     let sys = &adapter.sys;
-    crate::images::check(&req)?;
+    crate::images::check(adapter, &req)?;
     let boundary = scope("antigravity", &req, &host, &cancel, false).await?;
     let started = Instant::now();
     let inputs = DiscoveryInputs::read(sys);
@@ -1208,6 +1219,7 @@ int main(int argc, char **argv) {
             provider: provider.into(),
             model: model.into(),
             mode: "cli".into(),
+            options: Default::default(),
             reasoning_effort: effort.map(str::to_string),
         }
     }

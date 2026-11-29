@@ -40,7 +40,7 @@ async fn broken_steering_pipe_leaves_the_follow_available_for_the_next_turn() {
         }
     }
     let dir = tempfile::tempdir().unwrap();
-    let engine = Engine::open(dir.path(), vec![], Default::default()).unwrap();
+    let engine = Engine::open(dir.path(), vec![Arc::new(crate::claude::Claude::new(crate::sys::Sys::from_process())) as Arc<dyn sa_engine::adapter::Adapter>], Default::default()).unwrap();
     engine
         .db()
         .tx(|q| {
@@ -117,7 +117,7 @@ async fn broken_steering_pipe_leaves_the_follow_available_for_the_next_turn() {
         })
         .unwrap();
     host.engine.close().await;
-    let reopened = Engine::open(dir.path(), vec![], Default::default()).unwrap();
+    let reopened = Engine::open(dir.path(), vec![Arc::new(crate::claude::Claude::new(crate::sys::Sys::from_process())) as Arc<dyn sa_engine::adapter::Adapter>], Default::default()).unwrap();
     reopened
         .db()
         .with(|q| {
@@ -628,6 +628,7 @@ async fn failed_stack_member_is_only_retried_when_the_gateway_route_needs_it() {
             provider: provider.clone(),
             model: model.into(),
             mode: "cli".into(),
+            options: Default::default(),
             reasoning_effort: None,
         };
         let probes = Probes::new(&cache, &key, true);

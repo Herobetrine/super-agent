@@ -240,6 +240,41 @@ async fn custom_models(sys: &Sys, cfg: &Value, cancel: &CancellationToken) -> Re
 pub(crate) const NATIVE_SELECTED: &str = "native:selected";
 const NATIVE_OPENAI: &str = "native:openai";
 
+/// Read only the source that discovery uses for this provider. Native effort
+/// enrichment can cross providers, but service tiers belong to the endpoint.
+pub(crate) fn cached_service_tiers(
+    sys: &Sys, cache: &ProbeCache, customs: &[crate::custom::CustomProvider], route: &Route,
+) -> Option<Vec<String>> {
+    let settings = settings(sys).ok()?;
+    let config = &settings.config;
+    let provider = route.provider.as_str();
+    let default = config["model_provider"].as_str().unwrap_or("openai");
+    let models = if provider == default && let Some(path) = config["model_catalog_json"].as_str() {
+        file_models(&resolve(&settings.dir, path)).ok()
+    } else {
+        let slot = if config["model_providers"][provider]["base_url"].is_string()
+            || (provider == "openai" && config["openai_base_url"].is_string())
+        {
+            format!("provider:{provider}")
+        } else if provider == default {
+            NATIVE_SELECTED.into()
+        } else if provider == "openai" {
+            NATIVE_OPENAI.into()
+        } else if config["model_providers"].get(provider).is_none()
+            && customs.iter().any(|p| p.route_id() == provider)
+        {
+            crate::probe_cache::custom_probe_slot(provider)
+        } else {
+            return None;
+        };
+        let key = probe_key(sys, executable(sys).as_deref(), customs);
+        cache.read(&key, &slot)
+    };
+    models?.iter()
+        .find(|m| m["id"] == route.model)
+        .map(crate::catalog::service_tiers)
+}
+
 struct ProviderProbes {
     primary: Option<String>,
     inferred_efforts: HashSet<String>,

@@ -45,6 +45,7 @@ mod tests {
             provider: p.into(),
             model: m.into(),
             mode: "cli".into(),
+            options: Default::default(),
             reasoning_effort: None,
         }
     }

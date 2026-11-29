@@ -128,6 +128,7 @@ impl Fixture {
                 provider,
                 model: MODEL.into(),
                 mode: "cli".into(),
+                options: Default::default(),
                 reasoning_effort: Some("low".into()),
             },
             profile: "full".into(),
@@ -712,6 +713,7 @@ async fn cached_custom_models_are_enriched_from_current_native_efforts() {
             provider: provider.route_id(),
             model: MODEL.into(),
             mode: "cli".into(),
+            options: Default::default(),
             reasoning_effort: Some("high".into()),
         };
         let key = ProbeKey::new(agent, &sys, None, Value::Null);
