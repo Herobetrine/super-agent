@@ -377,7 +377,7 @@ async fn changed_revision_failed_refresh_preserves_menu_and_saved_entry() {
     fx.engine.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn new_ticket_binds_changed_local_default_while_existing_ticket_keeps_binding() {
     let _fixture = FIXTURES.write().await;
     let mut fx = fixture();
@@ -393,7 +393,21 @@ async fn new_ticket_binds_changed_local_default_while_existing_ticket_keeps_bind
     let new = fx.create(fx.params()).await;
     packet(&fx, new).await;
     fx.finish(new, "done").await;
+    fx.until(|| slow.full_polls.load(SeqCst) == 1).await;
     fx.engine.follow(old, "continue", false).unwrap();
+    // The previous revision can no longer validate the binding. Keep the
+    // refresh gated until the resumed turn has joined it, then check that
+    // validation preserves the old model even though the default changed.
+    fx.until(|| slow.full_polls.load(SeqCst) > 1 || slow.selected.load(SeqCst) > 0)
+        .await;
+    assert_eq!(slow.selected.load(SeqCst), 0);
+    assert_eq!(
+        fx.int(&format!(
+            "SELECT count(*) FROM events WHERE ticket={old} AND turn=2 AND kind='route.requested'"
+        )),
+        0
+    );
+    slow.gate.open();
     fx.finish(old, "done").await;
     assert_eq!(
         fx.shared.calls(|c| Some(c.req.route.model.clone())),
@@ -408,7 +422,6 @@ async fn new_ticket_binds_changed_local_default_while_existing_ticket_keeps_bind
     let binding: Value = serde_json::from_str(row["route"].as_str().unwrap()).unwrap();
     assert_eq!(binding["model"], "review");
     assert_eq!(slow.full.load(SeqCst), 1);
-    slow.gate.open();
     fx.engine.close().await;
 }
 
