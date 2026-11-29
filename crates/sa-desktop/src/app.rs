@@ -81,6 +81,7 @@ pub struct TicketView {
     /// Markdown parsed by earlier feed builds.
     pub parsed: feed::ParseCache,
     pub error: Option<String>,
+    pub history_error: bool,
     /// More events exist before the first loaded one.
     pub partial_history: bool,
     #[cfg(test)]
@@ -338,6 +339,7 @@ impl App {
             feed: Arc::default(),
             parsed: Default::default(),
             error: None,
+            history_error: false,
             partial_history: false,
             #[cfg(test)]
             open_groups: HashSet::new(),
@@ -435,7 +437,6 @@ impl App {
                         }
                         v.open_jobs.extend(snap.jobs.iter().map(|j| j.id));
                     }
-                    v.error = None;
                     v.snap = Some(Arc::new(snap));
                 }
                 Msg::SnapshotError {
@@ -446,6 +447,7 @@ impl App {
                     if epoch == self.epoch
                         && let Some(v) = self.view.as_mut().filter(|v| v.id == ticket)
                     {
+                        v.history_error |= v.snap.as_ref().is_some_and(|snap| snap.loading);
                         v.error = Some(error);
                     }
                 }

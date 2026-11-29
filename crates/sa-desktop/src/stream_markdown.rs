@@ -1,11 +1,18 @@
 //! Incremental cache for one live reply. A closed prefix is immutable until
 //! the journal replaces or truncates the text (e.g. the 60 KB delta window).
+//!
+//! A segment is closed by a fenced code block that has been closed, or by a
+//! blank line outside a fence. A blank line only closes the segment once the
+//! next line has started and cannot continue an earlier block: it begins in
+//! the first column and is not a list item, so a loose list, an indented code
+//! block or a list item's continuation is never split.
 use super::{Block, parse};
 use std::sync::Arc;
 
 pub type Blocks = Arc<Vec<Arc<Block>>>;
 
 #[derive(Default)]
+#[cfg_attr(test, derive(Clone))]
 pub struct Stream {
     source: String,
     boundary: usize,
@@ -29,9 +36,19 @@ impl Stream {
                 next.starts_with('\n') || next.starts_with("\r\n")
             })
         {
+            // The closing fence at the old end is complete: everything
+            // rendered so far ends with that fence.
             self.closed.clone_from(self.rendered.as_ref());
             self.boundary = self.source.len();
-        } else if !src.starts_with(&self.source[..self.boundary]) {
+        } else if !src.starts_with(&self.source)
+            && !self.source.strip_suffix('\r').is_some_and(|prefix| {
+                // The feed normalizes CRLF once both bytes have arrived.
+                src.strip_prefix(prefix)
+                    .is_some_and(|rest| rest.starts_with('\n'))
+            })
+        {
+            // Replacement can change the first line after a former boundary
+            // into a list continuation. Re-evaluate the entire replacement.
             self.closed.clear();
             self.boundary = 0;
         }
@@ -52,7 +69,10 @@ impl Stream {
     }
 
     fn parse_segment(&mut self, segment: &str) -> Vec<Arc<Block>> {
-        if segment.trim().is_empty() {
+        if segment
+            .bytes()
+            .all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+        {
             return Vec::new();
         }
         #[cfg(test)]
@@ -61,51 +81,104 @@ impl Stream {
     }
 }
 
-/// Only complete lines can seal a segment: another delta could still append
-/// text to a fence-looking line. A closer must match the opener's marker and
-/// length and may only be followed by whitespace.
+/// Only the parser knows whether a fence/blank line belongs to a nested
+/// container. Inspect the offsets of top-level blocks in the still-open tail.
+/// A possible reference use or definition keeps the rest together: later
+/// definitions can change the rendering of text *before* the definition.
 fn closed_prefix(src: &str) -> (usize, bool) {
-    let mut fence: Option<(u8, usize)> = None;
+    use pulldown_cmark::{CodeBlockKind, Event, Tag};
+    if !src.contains('\n') {
+        return (0, false);
+    }
+    let mut checked = 0;
     let mut cut = 0;
-    let mut end = 0;
-    for line in src.split_inclusive('\n') {
-        let complete = line.ends_with('\n');
-        end += line.len();
-        let line = line.trim_end_matches(['\n', '\r']);
-        let trimmed = line.trim_start_matches(' ');
-        if complete && fence.is_none() && trimmed.trim().is_empty() {
-            cut = end;
+    let mut depth = 0;
+    for (event, range) in super::parser(src).into_offset_iter() {
+        let top = depth == 0;
+        match &event {
+            Event::Start(_) => depth += 1,
+            Event::End(_) => depth -= 1,
+            _ => {}
+        }
+        if !top {
             continue;
         }
-        if line.len() - trimmed.len() > 3 {
+        let start = range.start;
+        if start < checked {
             continue;
         }
-        let Some(&marker @ (b'`' | b'~')) = trimmed.as_bytes().first() else {
+        // A definition may emit no events. Check source gaps as well
+        // as ordinary blocks, but brackets inside fenced code are literal.
+        if src[checked..start].contains('[') {
+            break;
+        }
+        checked = start;
+        // A partial next line can still turn into an ordered or unordered
+        // list marker. Leave those prefixes open as well.
+        let column_zero = src[..start].strip_suffix('\n');
+        if column_zero.is_some_and(|s| {
+            s.rsplit('\n')
+                .next()
+                .is_some_and(|l| l.trim_matches([' ', '\t', '\r']).is_empty())
+        }) && !matches!(
+            event,
+            Event::Start(
+                Tag::List(_) | Tag::BlockQuote(_) | Tag::CodeBlock(CodeBlockKind::Indented)
+            )
+        ) && src[start..].chars().next().is_some_and(|c| {
+            !c.is_whitespace()
+                && !c.is_ascii_digit()
+                && !matches!(c, '-' | '+' | '*' | '>' | '\u{feff}')
+        }) {
+            cut = start;
+        }
+        if !matches!(
+            event,
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(_)))
+        ) {
+            continue;
+        }
+        // The offset starts at the opener's marker. An unclosed block also
+        // produces an End event, hence check the actual last source line.
+        let raw = &src[range.clone()];
+        let Some((_, last)) = raw.rsplit_once('\n') else {
             continue;
         };
-        let n = trimmed.bytes().take_while(|c| *c == marker).count();
-        if n < 3 {
+        let marker = raw.as_bytes()[0];
+        let width = raw.bytes().take_while(|b| *b == marker).count();
+        let line = last.trim_start_matches(' ');
+        let n = line.bytes().take_while(|b| *b == marker).count();
+        if last.len() - line.len() > 3
+            || n < width
+            || !line[n..].trim_matches([' ', '\r']).is_empty()
+        {
             continue;
         }
-        let rest = &trimmed[n..];
-        match fence {
-            Some((m, len)) if m == marker && n >= len && rest.trim().is_empty() => {
-                if !complete {
-                    return (cut, true);
-                }
-                fence = None;
-                cut = end;
-            }
-            None if marker == b'~' || !rest.contains('`') => fence = Some((marker, n)),
-            _ => {}
+        let rest = &src[range.end..];
+        if let Some(after) = rest
+            .strip_prefix("\r\n")
+            .or_else(|| rest.strip_prefix('\n'))
+        {
+            cut = src.len() - after.len();
+            checked = cut;
+        } else if rest.is_empty() || rest == "\r" {
+            return (cut, true);
         }
     }
     (cut, false)
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn full(src: &str) -> Vec<Block> {
+        parse(src)
+    }
+
+    fn blocks(b: &Blocks) -> Vec<Block> {
+        b.iter().map(|b| b.as_ref().clone()).collect()
+    }
+
     #[test]
     fn parses_only_the_tail_after_blank_lines_and_matching_fences() {
         let mut stream = Stream::default();
@@ -142,6 +215,7 @@ mod tests {
             matches!(changed[0].as_ref(), Block::Code {text,..} if text.contains("```literal"))
         );
     }
+
     #[test]
     fn keeps_blank_lines_and_shorter_closers_inside_an_open_fence() {
         let mut stream = Stream::default();
@@ -157,5 +231,94 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn a_blank_line_waits_for_a_line_that_cannot_continue_the_block_before() {
+        // Each text is streamed byte range by byte range; the incremental
+        // result must equal a full parse at every step.
+        let texts = [
+            "1. 第一项\n\n2. 第二项\n\n段落\n",
+            "- 项目\n\n  续段\n\n    缩进代码\n\n结尾\n",
+            "    代码一\n\n    代码二\n\n正文\n",
+            "- 列表\n  ```rust\n  let a = 1;\n\n  let b = 2;\n  ```\n\n结束\n",
+            "> 引用\n\n正文 **粗体**\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n---\n\n尾\n",
+        ];
+        for text in texts {
+            let mut stream = Stream::default();
+            let mut at = 0;
+            while at < text.len() {
+                at = (at + 3).min(text.len());
+                while !text.is_char_boundary(at) {
+                    at += 1;
+                }
+                let got = blocks(&stream.update(&text[..at]));
+                assert_eq!(got, full(&text[..at]), "{:?}", &text[..at]);
+            }
+        }
+        // A blank line followed by a list item or indented text stays open.
+        assert_eq!(closed_prefix("1. a\n\n2"), (0, false));
+        assert_eq!(closed_prefix("- a\n\n  b"), (0, false));
+        assert_eq!(closed_prefix("a\n\n"), (0, false));
+        assert_eq!(closed_prefix("a\n\nb"), ("a\n\n".len(), false));
+        // An indented fence inside a list item does not close a segment.
+        assert_eq!(closed_prefix("- x\n  ```\n  y\n  ```\n"), (0, false));
+    }
+
+    #[test]
+    fn every_chunking_agrees_with_a_full_parse_at_every_character_boundary() {
+        // Explore the DAG of all chunkings. At a given source prefix, two
+        // histories with equal closed blocks, boundary and pending closer
+        // have exactly the same possible next transitions.
+        for nested in [
+            "> quote\n> ~~~\n> x\n> ~~~\n",
+            "    ```\n    code\n    ```\n",
+            "[ref]: /url\n\nuses [ref]\n\nlast",
+        ] {
+            assert_eq!(closed_prefix(nested), (0, false), "{nested:?}");
+        }
+        let samples = [
+            "头\n\n1. a\n\n2. b\n   - c\n\n     续段\n\n尾",
+            "a\n\n    one\n\n    two\n\n正文",
+            "- 列表\n  ```rs\n  a\n\n  b\n  ```\n\n  后续\n\n尾",
+            "> 引用\n> ~~~\n> a\n>\n> b\n> ~~~\n> 尾\n\n后",
+            "   ~~~~rs\r\na\r\n~~~\r\n  ~~~~\r\n尾",
+            "\u{feff}## 标题\r\n\r\n正文\r\n\r\n表\n---\n",
+            "甲\n\n```rs\na[i]\n```\n\n未完\n\n尾",
+            "见 [甲][k]。\n\n```\nx\n```\n\n[k]: /one\n\n尾",
+            "[k]: /one\n\n[甲][k]\n\n[k]: /two\n",
+            "段落\n\n<!-- a\n\nb -->\n\n|a|b|\n|-|-|\n|1|2|",
+        ];
+        for src in samples {
+            let ends: Vec<_> = src
+                .char_indices()
+                .map(|(i, _)| i)
+                .chain([src.len()])
+                .collect();
+            let expected: Vec<_> = ends.iter().map(|&end| full(&src[..end])).collect();
+            let mut states = vec![Vec::new(); ends.len()];
+            states[0].push(Stream::default());
+            for i in 0..ends.len() - 1 {
+                for prev in std::mem::take(&mut states[i]) {
+                    for j in i + 1..ends.len() {
+                        let mut next = prev.clone();
+                        let text = &src[..ends[j]];
+                        assert_eq!(
+                            blocks(&next.update(text)),
+                            expected[j],
+                            "from {} to {text:?}",
+                            ends[i]
+                        );
+                        if !states[j].iter().any(|s| {
+                            s.boundary == next.boundary
+                                && s.pending_closer == next.pending_closer
+                                && s.closed == next.closed
+                        }) {
+                            states[j].push(next);
+                        }
+                    }
+                }
+            }
+        }
     }
 }

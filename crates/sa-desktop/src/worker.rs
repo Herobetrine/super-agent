@@ -319,10 +319,12 @@ impl Reader {
                 Ok(s) => s,
                 Err(e) => {
                     let error = message(&e);
-                    // Back off after a replay error. A successful loading
-                    // snapshot on retry must replace the inline error.
+                    // Retry at the normal cadence, not every few milliseconds.
+                    // An interrupted replay is not shown again: the error stays
+                    // until the full snapshot arrives or `重试` clears it, so
+                    // the view does not alternate between the two. The next
+                    // successful load is sent even if nothing changed.
                     self.busy = false;
-                    self.loading_sent = false;
                     self.last_meta = None;
                     // A missing ticket is not a connection failure.
                     return self.send(Msg::SnapshotError {

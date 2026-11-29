@@ -49,7 +49,7 @@ impl App {
                         if let Item::Progress { key, rows } = item {
                             progress_group(ui, *key, rows, snap, &pal, &mut open_groups);
                         } else {
-                            show_item(ui, item, snap, &pal, &pending, writable, Level::All, true);
+                            show_item(ui, item, &pal, &pending, writable, Level::All, true);
                         }
                         prev = Some(item);
                     }

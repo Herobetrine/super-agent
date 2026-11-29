@@ -51,13 +51,13 @@ pub struct Control {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProgressRow {
     pub seq: i64,
-    pub part: usize,
     pub ts: f64,
     pub label: String,
     pub agent: String,
     pub job: Option<i64>,
     pub turn: Option<i64>,
     pub state: String,
+    /// `tool`, `run`, `task`, `approval` … as projected by the store.
     pub category: String,
     pub tool: String,
     pub task_id: String,
@@ -65,24 +65,32 @@ pub struct ProgressRow {
     pub steps: Vec<(String, String)>,
 }
 
+/// A failed call or step.
+pub fn failed_state(state: &str) -> bool {
+    matches!(state, "failed" | "error")
+}
+
+pub fn interrupted_state(state: &str) -> bool {
+    matches!(state, "interrupted" | "stopped" | "cancelled")
+}
+
+/// A receipt that explicitly confirms success.
+pub fn completed_state(state: &str) -> bool {
+    matches!(state, "completed" | "done" | "success")
+}
+
 impl ProgressRow {
+    /// The row or one of its steps failed.
     pub fn failed(&self) -> bool {
-        matches!(self.state.as_str(), "failed" | "error")
-            || self
-                .steps
-                .iter()
-                .any(|(_, s)| matches!(s.as_str(), "failed" | "error"))
+        failed_state(&self.state) || self.steps.iter().any(|(_, s)| failed_state(s))
     }
     pub fn interrupted(&self) -> bool {
-        matches!(self.state.as_str(), "interrupted" | "stopped" | "cancelled")
+        interrupted_state(&self.state) || self.steps.iter().any(|(_, s)| interrupted_state(s))
     }
+    /// A tool call (its start, progress or result), as opposed to run, task
+    /// and approval progress.
     pub fn is_call(&self) -> bool {
         self.category == "tool" || (self.category.is_empty() && !self.tool.is_empty())
-    }
-    pub fn successful_call(&self) -> bool {
-        self.is_call()
-            && matches!(self.state.as_str(), "completed" | "done" | "success")
-            && !self.failed()
     }
 }
 
@@ -94,7 +102,11 @@ pub enum LineKind {
     Decision,
     Auto,
     Retry,
+    /// A turn interrupted and scheduled for retry.
     Interrupted,
+    /// Work that stopped short and waits (a skipped dependency, a stalled loop).
+    Stalled,
+    /// A question to you, its answer or its withdrawal.
     Question,
 }
 
@@ -212,7 +224,8 @@ fn resolved_reply(text: &str, owner: Option<i64>, keys: &HashMap<(i64, String), 
         }
         format!("SA_SEND {value}")
     }).collect::<Vec<_>>().join("\n");
-    split_reply(&text)
+    // Keep leading indentation for the final Markdown parse, just as for deltas.
+    split_stream(&text)
 }
 
 /// Latest operator-facing activity for the live line.
@@ -227,6 +240,7 @@ pub struct Latest {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Feed {
+    pub calls: crate::timeline_calls::Calls,
     pub items: Vec<Item>,
     pub latest: Option<Latest>,
 }
@@ -431,7 +445,6 @@ fn progress_row(e: &EventView, jobs: &HashMap<i64, &JobView>) -> ProgressRow {
     let label = s(p, "label");
     ProgressRow {
         seq: e.seq,
-        part: 0,
         ts: e.ts,
         label: if label.is_empty() {
             "执行事件".into()
@@ -560,7 +573,7 @@ pub fn build_with(
                     ts: e.ts,
                     agent: Some(row.agent.clone()).filter(|a| !a.is_empty()),
                 });
-                if row.category == "report" && !row.failed() && !row.interrupted() {
+                if row.category == "report" {
                     let owner = [
                         agent_name(&row.agent),
                         e.job.map(|j| format!("任务 #{j}")).unwrap_or_default(),
@@ -584,32 +597,15 @@ pub fn build_with(
                     });
                     continue;
                 }
-                // A native frame may contain several distinct tool results.
-                // Preserve the platform sequence and identify siblings by their
-                // position in the original frame (including repeated tool names).
-                let mut append = |row: ProgressRow| {
-                    if let Some(Item::Progress { rows, .. }) = items.last_mut()
-                        && rows.len() < GROUP_MAX
-                    {
-                        rows.push(row);
-                    } else {
-                        items.push(Item::Progress { key, rows: vec![row] });
-                    }
-                };
-                let mut row = row;
-                let parent_failure_only = matches!(row.state.as_str(), "failed" | "error")
-                    && !row.steps.iter().any(|(_, state)| matches!(state.as_str(), "failed" | "error"));
-                if row.category == "tool" && !row.steps.is_empty() && !parent_failure_only {
-                    for (part, (tool, state)) in std::mem::take(&mut row.steps).into_iter().enumerate() {
-                        append(ProgressRow {
-                            part,
-                            label: format!("{tool} · {}", activity_state(&state)),
-                            tool, state,
-                            ..row.clone()
-                        });
-                    }
+                if let Some(Item::Progress { rows, .. }) = items.last_mut()
+                    && rows.len() < GROUP_MAX
+                {
+                    rows.push(row);
                 } else {
-                    append(row);
+                    items.push(Item::Progress {
+                        key,
+                        rows: vec![row],
+                    });
                 }
             }
             "user" | "user.follow" => {
@@ -671,13 +667,13 @@ pub fn build_with(
                     committed: Some(e.seq),
                     role: job.map(|j| j.role.clone()).unwrap_or_default(),
                     blocks: cache.parse(&body),
-                    text: body.clone(),
+                    text: body.trim().to_owned(),
                     controls,
                     ts: e.ts,
                     streaming: false,
                     latest_result: false,
                 };
-                let empty = body.is_empty()
+                let empty = body.trim().is_empty()
                     && matches!(&reply, Item::Reply { controls, .. } if controls.is_empty());
                 match e.job.and_then(|j| streams.remove(&j)) {
                     Some((idx, _)) if empty => removed.push(idx),
@@ -716,15 +712,11 @@ pub fn build_with(
             k @ ("ask" | "answer" | "ask.withdrawn" | "continued" | "skipped" | "check.started" | "check.result" | "check.bounced" | "auto.stalled") => {
                 if let Some(text) = crate::labels::collaboration_event(k, p) {
                     latest = Some(Latest { job: e.job, turn: e.turn, label: text.clone(), ts: e.ts, agent: Some(agent.clone()) });
-                    let detail = match k {
-                        "ask" => p.get("question"),
-                        "answer" => p.get("answer"),
-                        _ => None,
-                    }.and_then(Value::as_str).filter(|s| !s.is_empty());
-                    let text = detail.map_or_else(|| text.clone(), |s| format!("{text}：{}", compact(s, 300)));
+                    // The kind only classifies the line for the timeline levels;
+                    // all of them keep the icon of collaboration events.
                     let kind = match k {
                         "ask" | "answer" | "ask.withdrawn" => LineKind::Question,
-                        "auto.stalled" | "skipped" => LineKind::Interrupted,
+                        "auto.stalled" | "skipped" => LineKind::Stalled,
                         _ => LineKind::Auto,
                     };
                     items.push(Item::Line { key, kind, text, agent: None, to: None, ts: e.ts,
@@ -912,7 +904,8 @@ pub fn build_with(
         }
     }
 
-    // Fill streaming replies with their accumulated text.
+    // Fill streaming replies with their accumulated text. Each keeps the
+    // blocks of its closed segments, so a new delta re-parses only the tail.
     let mut previous_streams = std::mem::take(&mut cache.streams);
     for (_, (idx, body)) in streams {
         let (clean, controls) = split_stream(&body);
@@ -927,6 +920,7 @@ pub fn build_with(
         }) = items.get_mut(idx)
         {
             let mut stream = previous_streams.remove(key).unwrap_or_default();
+            // Trailing blank lines stay: they tell the stream a segment closed.
             *blocks = stream.update(&clean);
             cache.streams.insert(*key, stream);
             *text = clean.trim().to_owned();
@@ -959,7 +953,7 @@ pub fn build_with(
         && let Some(result) = &root.result
     {
         let (body, controls) = resolved_reply(result, Some(root.id), &dispatches);
-        if !body.is_empty() || !controls.is_empty() {
+        if !body.trim().is_empty() || !controls.is_empty() {
             items.push(Item::Reply {
                 key: i64::MAX,
                 agent: root.agent.clone(),
@@ -969,7 +963,7 @@ pub fn build_with(
                 turn: Some(root.turn),
                 committed: None,
                 blocks: cache.parse(&body),
-                text: body.clone(),
+                text: body.trim().to_owned(),
                 controls,
                 ts: 0.0,
                 streaming: false,
@@ -997,7 +991,8 @@ pub fn build_with(
         }
     }
     cache.sweep();
-    Feed { items, latest }
+    let calls = crate::timeline_calls::Calls::collect(&items);
+    Feed { items, latest, calls }
 }
 
 /// Alert title such as "Codex · 失败".
@@ -1197,6 +1192,49 @@ mod tests {
         jobs[0].state = "waiting".into();
         fold_settled_rounds(&mut events, &jobs, 8);
         assert!(!events.iter().any(|e| e.kind == "delta"));
+    }
+
+    #[test]
+    fn streamed_feed_rebuild_parses_only_the_unsealed_text() {
+        let jobs = [job(1, "codex", None)];
+        let mut cache = ParseCache::default();
+        let prefix = "## 开头\n\n```rust\nlet n = 1;\n```\n";
+        let mut events = vec![ev(1, "delta", 1, json!(format!("{prefix}尾")))];
+        let first = build_with(&ticket(), &jobs, &events, &mut cache);
+        let before = markdown::PARSED_BYTES.with(|n| n.get());
+        events.push(ev(2, "delta", 1, json!("部")));
+        let next = build_with(&ticket(), &jobs, &events, &mut cache);
+        assert_eq!(
+            markdown::PARSED_BYTES.with(|n| n.get()) - before,
+            "尾部".len()
+        );
+        let (Some(Item::Reply { blocks: a, .. }), Some(Item::Reply { blocks: b, .. })) =
+            (first.items.last(), next.items.last())
+        else {
+            panic!("missing stream")
+        };
+        assert_eq!(a.len(), 3);
+        assert!(Arc::ptr_eq(&a[0], &b[0]) && Arc::ptr_eq(&a[1], &b[1]));
+    }
+
+    #[test]
+    fn indented_code_survives_finalizing_the_stream() {
+        let jobs = [job(1, "codex", None)];
+        let mut cache = ParseCache::default();
+        let src = "\u{feff}    let n = 3;\r\n\r\n完成";
+        let mut events = vec![ev(1, "delta", 1, json!(src))];
+        for kind in ["delta", "reply"] {
+            if kind == "reply" {
+                events.push(ev(2, "reply", 1, json!({"text":src})));
+            }
+            let feed = build_with(&ticket(), &jobs, &events, &mut cache);
+            let Some(Item::Reply { blocks, .. }) = feed.items.last() else {
+                panic!("missing {kind}");
+            };
+            assert!(matches!(blocks[0].as_ref(), markdown::Block::Code { .. }));
+            let expected = markdown::parse(src);
+            assert!(blocks.iter().map(AsRef::as_ref).eq(&expected), "{kind}");
+        }
     }
 
     #[test]

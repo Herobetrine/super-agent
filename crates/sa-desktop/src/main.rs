@@ -41,6 +41,7 @@ mod t3_import_ui;
 mod t3_import_ui_tests;
 mod theme;
 mod timeline;
+mod timeline_calls;
 mod virtual_list;
 #[cfg(test)]
 mod timeline_tests;

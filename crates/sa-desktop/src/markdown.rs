@@ -160,12 +160,24 @@ fn trim_spans(mut spans: Vec<Span>) -> Vec<Span> {
 mod stream;
 pub use stream::{Blocks, Stream};
 
+#[cfg(test)]
+thread_local! {
+    /// Bytes handed to pulldown-cmark on this thread, so tests can check what a
+    /// feed rebuild parses again.
+    pub static PARSED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn parser(src: &str) -> Parser<'_> {
+    #[cfg(test)]
+    PARSED_BYTES.with(|n| n.set(n.get() + src.len()));
+    Parser::new_ext(
+        src,
+        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS,
+    )
+}
+
 pub fn parse(src: &str) -> Vec<Block> {
     let src = src.strip_prefix('\u{feff}').unwrap_or(src);
-    let mut opts = Options::empty();
-    opts.insert(Options::ENABLE_TABLES);
-    opts.insert(Options::ENABLE_STRIKETHROUGH);
-    opts.insert(Options::ENABLE_TASKLISTS);
     let mut b = Builder {
         stack: vec![Container::Root(Vec::new())],
         inline: None,
@@ -177,7 +189,7 @@ pub fn parse(src: &str) -> Vec<Block> {
         code: None,
         table: None,
     };
-    for ev in Parser::new_ext(src, opts) {
+    for ev in parser(src) {
         match ev {
             Event::Start(tag) => match tag {
                 Tag::Paragraph => {
