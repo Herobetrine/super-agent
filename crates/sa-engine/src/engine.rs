@@ -2101,6 +2101,16 @@ impl Inner {
                 }
                 q.run("UPDATE questions SET parked=0 WHERE job=? AND state='pending'", &[&job.id])?;
                 let mut packet = envelope(q, &job, health.clone(), |agent| self.capabilities(agent, None).native_images)?;
+                // Keep the ordinary fresh-session envelope (previous reply,
+                // reports and outstanding work), including progress reported
+                // during the oversized attempt which never produced a reply.
+                if packet.get("recovery").is_some_and(|r| r["class"] == "input_too_large")
+                    && let Some(progress) = q.one("SELECT json_extract(payload,'$.summary') AS summary
+                        FROM events WHERE ticket=? AND job=? AND turn>=? AND kind='job.progress' ORDER BY seq DESC LIMIT 1",
+                        &[&job.ticket,&job.id,&job.logical()])?
+                    && let Some(recovery) = packet.get_mut("recovery") {
+                    recovery["last_progress"] = progress["summary"].clone();
+                }
                 if crate::integration_queue::enabled(q,job.ticket)? {
                     packet.insert("integration_queue".into(),json!({"enabled":true,"publication":"operator_confirmation"}));
                 }
@@ -2440,12 +2450,6 @@ impl Inner {
             Err(err) => self.db.tx(|q| self.fail(q, turn, &err)),
         };
         self.flush_aborts();
-        let expire = self.db.with(|q| {
-            q.run(
-                "UPDATE approvals SET decision='expired' WHERE job=? AND turn=? AND decision='pending'",
-                &[&job.id, &job.turn],
-            )
-        });
         // A failed write for one job should not halt every ticket (spec §9.2
         // H): fall back to the restart semantics before giving up.
         if let Err(e) = saved {
@@ -2459,7 +2463,7 @@ impl Inner {
                 return Err(e);
             }
         }
-        expire.map(|_| ())
+        Ok(())
     }
 
     /// Route selection, prompt assembly, the supervised native turn and the
@@ -3318,6 +3322,7 @@ impl Inner {
             return Ok(());
         }
         let check_failed = checked.is_some_and(checks::Outcome::failed);
+        q.end_turn(job.who(), "completed", false)?;
         if job.is_root() { follow_queue::restore_steering(q, job.id)?; }
         // P2 repair gate: in apply mode an exhausted ticket budget ends the
         // repair loop through the existing limit-reached branch below.
@@ -3484,6 +3489,16 @@ impl Inner {
             return Ok(());
         }
         let timed_out = turn.timed_out.load(Ordering::SeqCst);
+        let broken = matches!(err, TurnError::Adapter(error) if error.class.breaks_thread());
+        let outcome = if self.stopping.load(Ordering::SeqCst) {
+            "interrupted"
+        } else if !timed_out && !turn.loop_detected.load(Ordering::SeqCst)
+            && matches!(err, TurnError::Adapter(error) if error.class == ErrorClass::Cancelled) {
+            "cancelled"
+        } else {
+            "failed"
+        };
+        q.end_turn(who, outcome, broken)?;
         let reason = if timed_out { TIMEOUT_REASON.to_string() } else { err.message() };
         if job.is_root() { follow_queue::restore_steering(q, job.id)?; }
         if self.stopping.load(Ordering::SeqCst) {
@@ -3548,8 +3563,18 @@ impl Inner {
                 Some(record_quota_failure(q, job, &route, e, now())?)
             } else { None };
             let mut ledger = ledger(q, job.id)?;
+            if e.class == ErrorClass::InputTooLarge {
+                ledger.size_retries = u32::from(q.exists("SELECT 1 FROM events WHERE ticket=?1 AND job=?2 AND turn>=?3
+                    AND kind='turn.retry_scheduled' AND json_extract(payload,'$.class')='input_too_large'
+                    AND seq>coalesce((SELECT max(seq) FROM events WHERE ticket=?1 AND job=?2 AND kind IN ('reply','retry')),0)",
+                    &[&job.ticket,&job.id,&job.logical()])?);
+            }
             let rotation = self.opts.rotation.candidates(&job.agent);
-            let decision = self.opts.runner.decide(&mut ledger, &job.agent, &route, e, &rotation, now());
+            let decision = self.opts.runner.decide(&mut ledger, &job.agent, &route, e, &rotation, now())
+                .or_else(|| (e.class == ErrorClass::InputTooLarge).then(|| {
+                    ledger.failures += 1;
+                    ledger.size_recovery()
+                }));
             self.log_transitions(q, who)?;
             // Optional automatic failover of read-only children (spec §9.2 F):
             // an unavailable route, or a breaker that is now open, moves the
@@ -3571,7 +3596,7 @@ impl Inner {
                 Some("quota_exhausted")
             } else if e.class == ErrorClass::RouteUnavailable {
                 Some("route_unavailable")
-            } else if open {
+            } else if open && !e.class.breaks_thread() {
                 Some("circuit_open")
             } else {
                 None
@@ -3802,7 +3827,7 @@ impl Inner {
         }
         match decision {
             Recovery::Retry { delay, attempt, max, resume_session } => {
-                let session = if err.class == ErrorClass::SessionMismatch {
+                let session = if err.class.breaks_thread() {
                     Some(None)
                 } else {
                     resume_session.as_deref().map(Some)
@@ -3870,7 +3895,7 @@ impl Inner {
                 }
                 // A continuous project keeps retrying transient failures,
                 // bounded per hour (spec §9.2 A).
-                if job.primary() && classify::is_retryable(class) && !err.native_retry_exhausted()
+                if job.primary() && classify::is_retryable(class) && !class.breaks_thread() && !err.native_retry_exhausted()
                     && pause::status(q, job.ticket)? == PauseStatus::Running {
                     let recent = q.int(
                         "SELECT count(*) FROM events WHERE ticket=? AND kind IN ('turn.retry_scheduled','route.rotated') AND job=? AND ts>?",
@@ -3899,7 +3924,10 @@ impl Inner {
                     "attempts": attempts,
                     "code": err.code,
                 }))?;
-                self.give_up(q, job, &err.message)
+                let reason = if class == ErrorClass::InputTooLarge {
+                    "新会话的交接上下文仍超过上限，请拆分任务后重试"
+                } else { &err.message };
+                self.give_up(q, job, reason)
             }
         }
     }
@@ -4070,9 +4098,7 @@ fn cancel_ticket(q: &Q, ticket: i64) -> Result<()> {
     follow_queue::hold(q, int_of(&root, "id"), sa_store::HoldReason::Stopped)?;
     q.run("UPDATE approvals SET decision='expired' WHERE ticket=? AND decision='pending'", &[&ticket])?;
     for job in q.all(&format!("SELECT * FROM jobs WHERE ticket=? AND state NOT IN {END_SQL}"), &[&ticket])? {
-        q.run("UPDATE jobs SET state='cancelled' WHERE id=?", &[&int_of(&job, "id")])?;
-        q.withdraw_question(who_of(&job))?;
-        q.log(who_of(&job), "cancelled", &json!("用户停止了工单"))?;
+        q.stop_job(who_of(&job), "用户停止了工单")?;
     }
     Ok(())
 }
@@ -4580,6 +4606,21 @@ impl Drop for BusLease {
 struct Host(Arc<Turn>);
 
 impl TurnHost for Host {
+    fn claude_result(&self, record: Option<&Value>) -> Result<(), AdapterError> {
+        let turn = &self.0;
+        let who = turn.job.who();
+        turn.inner().db.with(|q| {
+            if !q.live(who)? { return Ok(()); }
+            if let Some(record) = record {
+                q.run("INSERT OR REPLACE INTO claude_final_records VALUES(?,?,?)",
+                    &[&who.id,&who.turn,&stringify(record)])?;
+            } else {
+                q.run("DELETE FROM claude_final_records WHERE job=? AND turn=?", &[&who.id,&who.turn])?;
+            }
+            Ok(())
+        }).map_err(|_| AdapterError::new(ErrorClass::Other, "无法记录原生轮次结果"))
+    }
+
     fn approve(&self, action: Value) -> BoxFuture<'static, bool> {
         Box::pin(approve(self.0.clone(), action))
     }

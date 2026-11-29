@@ -85,6 +85,7 @@ impl Db {
                 // Additive Rust-port tables; the Node engine ignores them.
                 tx.execute_batch(sa_store::knowledge::SCHEMA)?;
                 tx.execute_batch(SCHEMA)?;
+                tx.execute_batch("CREATE TEMP TABLE claude_final_records(job INTEGER PRIMARY KEY,turn INTEGER NOT NULL,payload TEXT NOT NULL)")?;
                 tx.execute_batch(crate::pause::SCHEMA)?;
                 tx.execute_batch(crate::advice::SCHEMA)?;
                 tx.execute_batch(crate::workspaces::SCHEMA)?;
@@ -321,6 +322,7 @@ impl Q<'_> {
 
     /// `interrupt(job)` (S:63-76).
     pub fn interrupt(&self, who: Who, ticket_profile: &str) -> Result<()> {
+        self.end_turn(who, "interrupted", false)?;
         let root = self.exists("SELECT 1 FROM jobs WHERE id=? AND parent IS NULL", &[&who.id])?;
         if ticket_profile == "auto" {
             if root {
@@ -343,6 +345,51 @@ impl Q<'_> {
         Ok(())
     }
 
+    /// Close the admission in the same transaction as its state transition.
+    pub(crate) fn end_turn(&self, who: Who, outcome: &str, broken: bool) -> Result<()> {
+        self.run("UPDATE approvals SET decision='expired' WHERE job=? AND turn=? AND decision='pending'",
+            &[&who.id, &who.turn])?;
+        self.run("DELETE FROM claude_final_records WHERE job=? AND turn=?", &[&who.id,&who.turn])?;
+        if broken {
+            self.run("UPDATE jobs SET session=NULL WHERE id=? AND turn=?", &[&who.id, &who.turn])?;
+        }
+        if !self.exists("SELECT 1 FROM events WHERE ticket=?1 AND job=?2 AND turn=?3 AND kind='turn.ended'
+            AND seq>coalesce((SELECT max(seq) FROM events WHERE ticket=?1 AND job=?2 AND turn=?3 AND kind='turn.admitted'),0)",
+            &[&who.ticket, &who.id, &who.turn])? {
+            self.log(who, "turn.ended", &json!({"outcome":outcome,
+                "thread_disposition":if broken { "broken" } else { "reusable" }}))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn stop_job(&self, who: Who, reason: &str) -> Result<()> {
+        let running = self.live(who)?;
+        let received = if running {
+            self.one("SELECT payload FROM claude_final_records WHERE job=? AND turn=?", &[&who.id, &who.turn])?
+        } else { None };
+        if let Some(row) = received {
+            // The native reply won the race. Stop the job (including any
+            // remaining checks or follow-up work) without losing that reply.
+            let record: Value = serde_json::from_str(str_of(&row, "payload"))?;
+            let text = record["result"].as_str().unwrap_or_default();
+            let session = record["session_id"].as_str();
+            // A stop can also beat the event receiver to the native frame.
+            let sha = digest(str_of(&row, "payload"));
+            if !self.exists("SELECT 1 FROM events WHERE ticket=? AND job=? AND turn=? AND kind='native' AND sha256=?",
+                &[&who.ticket,&who.id,&who.turn,&sha])? {
+                self.log(who, "native", &record)?;
+            }
+            self.run("UPDATE jobs SET state='cancelled',result=?,session=? WHERE id=?", &[&text,&session,&who.id])?;
+            self.log(who, "reply", &json!({"text":text,"sha256":digest(text),"session":session,"state":"cancelled"}))?;
+            self.end_turn(who, "completed", false)?;
+        } else {
+            if running { self.end_turn(who, "cancelled", false)?; }
+            self.run("UPDATE jobs SET state='cancelled' WHERE id=?", &[&who.id])?;
+            self.log(who, "cancelled", &json!(reason))?;
+        }
+        self.withdraw_question(who)
+    }
+
     /// Cancel `root` and every non-terminal descendant the way the
     /// operator's cancel treats a ticket (E:63-73): expire their pending
     /// approvals, set `cancelled` and log `cancelled` with `reason` on each.
@@ -363,9 +410,7 @@ impl Q<'_> {
                 "UPDATE approvals SET decision='expired' WHERE job=? AND decision='pending'",
                 &[&id],
             )?;
-            self.run("UPDATE jobs SET state='cancelled' WHERE id=?", &[&id])?;
-            self.withdraw_question(who_of(&job))?;
-            self.log(who_of(&job), "cancelled", &json!(reason))?;
+            self.stop_job(who_of(&job), reason)?;
             ids.push(id);
         }
         Ok(ids)

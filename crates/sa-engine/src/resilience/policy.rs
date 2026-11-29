@@ -61,6 +61,7 @@ impl RetryLimits {
             }
             ErrorClass::RouteUnavailable => self.route_unavailable,
             ErrorClass::SessionMismatch => self.session_mismatch,
+            ErrorClass::InputTooLarge => 1,
             _ => 0,
         }
     }
@@ -131,6 +132,9 @@ pub struct TurnLedger {
     pub failures: u32,
     /// Failures on `current` since it was selected.
     pub route_failures: u32,
+    /// A fresh-session size retry is shared across routes of one logical turn.
+    #[serde(default)]
+    pub size_retries: u32,
     /// Rotations performed in this logical turn.
     pub rotations: u32,
     /// Route of the most recent attempt.
@@ -138,6 +142,14 @@ pub struct TurnLedger {
 }
 
 impl TurnLedger {
+    pub(crate) fn size_recovery(&mut self) -> Recovery {
+        if self.size_retries != 0 {
+            return Recovery::GiveUp { class: ErrorClass::InputTooLarge, attempts: self.failures };
+        }
+        self.size_retries += 1;
+        Recovery::Retry { delay: Duration::ZERO, attempt: 1, max: 1, resume_session: None }
+    }
+
     fn note_failure(&mut self, route: &Route) {
         if !self.current.as_ref().is_some_and(|c| same_route(c, route)) {
             self.current = Some(route.clone());
@@ -248,6 +260,7 @@ impl Policy {
         let mut ledger = TurnLedger {
             failures: prior,
             route_failures: prior,
+            size_retries: if error.class == ErrorClass::InputTooLarge { prior } else { 0 },
             rotations: prior.saturating_sub(limit),
             current: Some(route.clone()),
         };
@@ -265,6 +278,9 @@ impl Policy {
     ) -> Recovery {
         ledger.note_failure(route);
         let class = error.class;
+        if class == ErrorClass::InputTooLarge {
+            return ledger.size_recovery();
+        }
         if class == ErrorClass::Cancelled {
             return Recovery::GiveUp {
                 class,

@@ -1428,6 +1428,20 @@ async fn collect_turn(
     // result); a note written between turns would start another turn.
     let open_tools: std::sync::Mutex<HashSet<String>> = std::sync::Mutex::default();
     let mut on_event = |e: Value| {
+        if cancel.is_cancelled() { return Err(cancelled()); }
+        let main_loop = e["parent_tool_use_id"].is_null();
+        let new_segment = main_loop && terminal.is_some()
+            && matches!(e["type"].as_str(), Some("assistant" | "stream_event" | "result" | "user"));
+        if new_segment {
+            terminal = None;
+        }
+        if let Some(host) = &steer {
+            if main_loop && e["type"] == "result" && successful_result(&e, expected_session) {
+                host.claude_result(Some(&e))?;
+            } else if new_segment {
+                host.claude_result(None)?;
+            }
+        }
         emit.journal("native", e.clone());
         if e["rate_limit_info"].is_object() {
             last_rate_limit = Some(e["rate_limit_info"].clone());
@@ -1478,7 +1492,7 @@ async fn collect_turn(
                 .map(classify_claude_text)
                 .find(|error| error.class != ErrorClass::Other);
         }
-        if e["type"] == json!("result") {
+        if main_loop && e["type"] == "result" {
             terminal = Some(e);
             return Ok(crate::proc::Feed::Close);
         }
@@ -1518,9 +1532,10 @@ async fn collect_turn(
         }
     };
     let t = terminal.unwrap_or(Value::Null);
-    if let Err(mut err) = streamed {
+    if let Err(mut err) = streamed
+        && !(err.class == ErrorClass::Cancelled && successful_result(&t, expected_session)) {
         // Only a generic process crash may be refined by a completed native error.
-        // Cancellation, transport, protocol and callback failures keep their precedence.
+        // A stop wins until a matching successful result has been received.
         if err.class == ErrorClass::ProcessCrashed && terminal_reports_error(&t) {
             let native_error = terminal_error(&t, assistant_error, last_retry.as_ref());
             if native_error.class != ErrorClass::Other {
@@ -1539,11 +1554,7 @@ async fn collect_turn(
     if resumed_other {
         return Err(session_mismatch("Claude 未返回匹配会话的成功终态"));
     }
-    let ok = t["is_error"] != json!(true)
-        && t["subtype"] == json!("success")
-        && t["result"].is_string()
-        && t["session_id"].as_str().is_some_and(|s| !s.is_empty());
-    if !ok {
+    if !successful_result(&t, expected_session) {
         let mut err = terminal_error(&t, assistant_error, last_retry.as_ref());
         err = quota_failure(err, last_rate_limit.as_ref(), usage_limit_reached);
         if !err.quota_exhausted() {
@@ -1556,6 +1567,11 @@ async fn collect_turn(
         text: t["result"].as_str().unwrap_or_default().to_string(),
         session_id: t["session_id"].as_str().map(str::to_string),
     })
+}
+
+fn successful_result(record: &Value, expected_session: Option<&str>) -> bool {
+    record["is_error"] != true && record["subtype"] == "success" && record["result"].is_string()
+        && record["session_id"].as_str().is_some_and(|id| !id.is_empty() && expected_session.is_none_or(|s| s == id))
 }
 
 fn quota_failure(error: AdapterError, info: Option<&Value>, usage_limit_reached: bool) -> AdapterError {
@@ -1599,7 +1615,7 @@ fn classify_claude_text(text: &str) -> AdapterError {
         .and_then(|word| word.parse::<u16>().ok())
         .filter(|status| (400..=599).contains(status))
     {
-        return from_http_status(status, None);
+        return from_http_status(status, error.retry_after);
     }
     error
 }
@@ -1745,6 +1761,30 @@ mod terminal_tests {
 
     fn result(is_error: bool) -> Value {
         json!({"type":"result","subtype":"success","is_error":is_error,"session_id":"fixture-session","result":"","usage":{"input_tokens":0,"output_tokens":0}})
+    }
+
+    #[tokio::test]
+    async fn stop_after_result_preserves_final_text_while_the_process_is_exiting() {
+        let sys = Sys::from_process();
+        let node = sys.which(if cfg!(windows) { "node.exe" } else { "node" }).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut final_record = result(false);
+        final_record["result"] = json!("already finished");
+        let code = format!("console.log(JSON.stringify({final_record})); setInterval(()=>{{}},1000);");
+        let mut proc = start(&node, &["-e".into(), code], dir.path(), &sys).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        let stop = async {
+            while let Some(ev) = rx.recv().await {
+                if matches!(ev, sa_engine::adapter::AdapterEvent::Journal { kind, data } if kind == "native" && data["type"] == "result") {
+                    cancel.cancel();
+                    break;
+                }
+            }
+        };
+        let run = collect_turn(&mut proc, "{}\n", None, None, Emit(tx), &cancel, None, None);
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(run, stop) }).await.unwrap();
+        assert_eq!(result.unwrap().text, "already finished");
     }
 
     #[tokio::test]

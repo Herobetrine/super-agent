@@ -40,7 +40,10 @@ fn probe(
     input: &mut impl BufRead,
     output: &mut impl Write,
 ) -> Result<Option<&'static str>> {
-    let kind = if args == ["debug", "models"] {
+    let kind = if args == ["--version"] {
+        writeln!(output, "codex-cli {}", env::var("SA_REPLAY_CODEX_VERSION").unwrap_or_else(|_| "0.172.0".into()))?;
+        "codex-version"
+    } else if args == ["debug", "models"] {
         send(output, &json!({"models":[
             {"slug":"codex-fixture","service_tiers":[{"id":"priority"}]},
             {"slug":"codex-plain"}

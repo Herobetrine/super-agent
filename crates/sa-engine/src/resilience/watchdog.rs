@@ -91,6 +91,9 @@ impl TurnHost for WatchedHost {
     fn accept_notes(&self, seqs: &[i64]) {
         self.inner.accept_notes(seqs)
     }
+    fn claude_result(&self, record: Option<&Value>) -> Result<(), AdapterError> {
+        self.inner.claude_result(record)
+    }
 }
 
 struct Watch<'a> {

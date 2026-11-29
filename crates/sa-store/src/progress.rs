@@ -219,12 +219,36 @@ pub(crate) struct Entry {
     pub seq: i64,
     pub native: NativeState,
     pub rows: BTreeMap<i64, ProgressRow>,
+    open_tools: HashMap<(Option<i64>, Option<i64>), OpenTools>,
     // Absorbed in seq order by PROGRESS_SCAN. Only supplemental activity
     // belongs in the feed; visible originals already have an SQL row.
     feed_seqs: Vec<i64>,
     feed_by_job: HashMap<Option<i64>, Vec<i64>>,
     #[cfg(test)]
     pub(crate) feed_turn_checks: std::cell::Cell<usize>,
+}
+
+// A call may have a start and several progress rows, or share a batched
+// Claude start with other calls. Keep only positions in the projection.
+type OpenTools = HashMap<String, Vec<(i64, usize)>>;
+
+fn tool_ids(row: &ScanRow) -> Vec<Option<String>> {
+    let v: serde_json::Value = row.payload.as_deref().and_then(|p| serde_json::from_str(p).ok()).unwrap_or_default();
+    if row.kind.starts_with("mcp.") {
+        return vec![v["id"].as_str().map(|id| format!("mcp:{id}"))];
+    }
+    if let Some(blocks) = v["message"]["content"].as_array() {
+        let ids: Vec<_> = blocks.iter().filter_map(|b| {
+            let key = match b["type"].as_str()? { "tool_use" => "id", "tool_result" => "tool_use_id", _ => return None };
+            Some(b[key].as_str().map(str::to_owned))
+        }).collect();
+        if !ids.is_empty() { return ids; }
+    }
+    let step = &v["step_update"];
+    let id = [&v["params"]["item"]["id"], &v["callId"], &v["tool_use_id"],
+        &step["step_id"], &step["id"], &step["tool_call_id"], &step["tool_name"]]
+        .into_iter().find_map(serde_json::Value::as_str);
+    vec![id.map(str::to_owned)]
 }
 
 /// Raw row fetched by the progress scan.
@@ -241,8 +265,52 @@ pub(crate) struct ScanRow {
 }
 
 impl Entry {
+    fn settle_tool(&mut self, seq: i64, index: usize, state: &'static str) {
+        let Some(row) = self.rows.get_mut(&seq) else { return };
+        let item = &mut row.item;
+        let mut state = state;
+        if let Some(steps) = &mut item.steps {
+            if let Some(step) = steps.get_mut(index) { step.state = state; }
+            if steps.iter().any(|s| s.state == "running") { return; }
+            state = ["failed","stopped","unknown"].into_iter().find(|s| steps.iter().any(|step| step.state == *s))
+                .unwrap_or("completed");
+        }
+        item.state = state;
+        let label = match state { "failed" => "失败", "stopped" => "已停止", "completed" => "已结束", _ => "状态待确认" };
+        item.label = format!("{} · {label}", item.tool.as_deref().unwrap_or("工具"));
+        self.native.update_tool_label(seq, &item.label);
+    }
+
+    fn track_tools(&mut self, row: &ScanRow, item: &Activity) {
+        let scope = (row.job, row.turn);
+        for (index, id) in tool_ids(row).into_iter().enumerate() {
+            if item.state == "running" {
+                let key = id.map_or_else(|| format!("row:{}:{index}", row.seq), |id| format!("call:{id}"));
+                self.open_tools.entry(scope).or_default().entry(key).or_default().push((row.seq,index));
+            } else if let Some(positions) = id.and_then(|id| self.open_tools.get_mut(&scope)?.remove(&format!("call:{id}"))) {
+                let state = item.steps.as_ref().and_then(|s| s.get(index)).map_or(item.state, |s| s.state);
+                for (seq, i) in positions { self.settle_tool(seq, i, state); }
+            }
+        }
+    }
+
     /// Project one scanned row (`build` loop body).
     pub fn absorb(&mut self, row: ScanRow) {
+        // Also project journals written before turn.ended existed.
+        let end = match row.kind.as_str() {
+            "turn.ended" => match row.status.as_deref() {
+                Some("completed") => Some("completed"), Some("failed") => Some("failed"), _ => Some("stopped"),
+            },
+            "failed" | "draining" | "turn.gave_up" | "turn.retry_scheduled" | "route.rotated"
+                | "turn.quota_wait" | "turn.route_wait" => Some("failed"),
+            "cancelled" | "interrupted" | "auto.recover" => Some("stopped"),
+            "reply" => Some("completed"),
+            _ => None,
+        };
+        if let Some(state) = end
+            && let Some(open) = self.open_tools.remove(&(row.job, row.turn)) {
+            for (seq, index) in open.into_values().flatten() { self.settle_tool(seq, index, state); }
+        }
         let item = if row.kind == "native" {
             self.native.apply(&NativeRow {
                 seq: row.seq,
@@ -262,6 +330,7 @@ impl Entry {
             })
         };
         if let Some(item) = item {
+            if item.category == "tool" { self.track_tools(&row, &item); }
             let visible_original = VISIBLE.contains(&row.kind.as_str());
             if !visible_original {
                 self.feed_seqs.push(row.seq);
