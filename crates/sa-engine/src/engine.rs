@@ -4605,20 +4605,30 @@ impl Drop for BusLease {
 /// Engine services handed to the adapter for one turn.
 struct Host(Arc<Turn>);
 
-impl TurnHost for Host {
-    fn claude_result(&self, record: Option<&Value>) -> Result<(), AdapterError> {
+impl Host {
+    fn stage_claude_result(&self, record: Option<&Value>, final_reply: bool) -> Result<(), AdapterError> {
         let turn = &self.0;
         let who = turn.job.who();
-        turn.inner().db.with(|q| {
+        turn.inner().db.tx(|q| {
             if !q.live(who)? { return Ok(()); }
+            q.run("UPDATE claude_result_records SET final_reply=0 WHERE job=? AND turn=? AND final_reply=1",
+                &[&who.id, &who.turn])?;
             if let Some(record) = record {
-                q.run("INSERT OR REPLACE INTO claude_final_records VALUES(?,?,?)",
-                    &[&who.id,&who.turn,&stringify(record)])?;
-            } else {
-                q.run("DELETE FROM claude_final_records WHERE job=? AND turn=?", &[&who.id,&who.turn])?;
+                q.run("INSERT INTO claude_result_records(job,turn,payload,final_reply) VALUES(?,?,?,?)",
+                    &[&who.id,&who.turn,&stringify(record),&final_reply])?;
             }
             Ok(())
         }).map_err(|_| AdapterError::new(ErrorClass::Other, "无法记录原生轮次结果"))
+    }
+}
+
+impl TurnHost for Host {
+    fn claude_result(&self, record: Option<&Value>) -> Result<(), AdapterError> {
+        self.stage_claude_result(record, true)
+    }
+
+    fn claude_intermediate_result(&self, record: &Value) -> Result<(), AdapterError> {
+        self.stage_claude_result(Some(record), false)
     }
 
     fn approve(&self, action: Value) -> BoxFuture<'static, bool> {

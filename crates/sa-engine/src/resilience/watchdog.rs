@@ -94,6 +94,9 @@ impl TurnHost for WatchedHost {
     fn claude_result(&self, record: Option<&Value>) -> Result<(), AdapterError> {
         self.inner.claude_result(record)
     }
+    fn claude_intermediate_result(&self, record: &Value) -> Result<(), AdapterError> {
+        self.inner.claude_intermediate_result(record)
+    }
 }
 
 struct Watch<'a> {

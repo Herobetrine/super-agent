@@ -85,7 +85,9 @@ impl Db {
                 // Additive Rust-port tables; the Node engine ignores them.
                 tx.execute_batch(sa_store::knowledge::SCHEMA)?;
                 tx.execute_batch(SCHEMA)?;
-                tx.execute_batch("CREATE TEMP TABLE claude_final_records(job INTEGER PRIMARY KEY,turn INTEGER NOT NULL,payload TEXT NOT NULL)")?;
+                tx.execute_batch("CREATE TEMP TABLE claude_result_records(job INTEGER NOT NULL,turn INTEGER NOT NULL,
+                    payload TEXT NOT NULL,final_reply INTEGER NOT NULL);
+                    CREATE INDEX temp.claude_result_turn ON claude_result_records(job,turn)")?;
                 tx.execute_batch(crate::pause::SCHEMA)?;
                 tx.execute_batch(crate::advice::SCHEMA)?;
                 tx.execute_batch(crate::workspaces::SCHEMA)?;
@@ -349,7 +351,7 @@ impl Q<'_> {
     pub(crate) fn end_turn(&self, who: Who, outcome: &str, broken: bool) -> Result<()> {
         self.run("UPDATE approvals SET decision='expired' WHERE job=? AND turn=? AND decision='pending'",
             &[&who.id, &who.turn])?;
-        self.run("DELETE FROM claude_final_records WHERE job=? AND turn=?", &[&who.id,&who.turn])?;
+        self.run("DELETE FROM claude_result_records WHERE job=? AND turn=?", &[&who.id,&who.turn])?;
         if broken {
             self.run("UPDATE jobs SET session=NULL WHERE id=? AND turn=?", &[&who.id, &who.turn])?;
         }
@@ -364,22 +366,30 @@ impl Q<'_> {
 
     pub(crate) fn stop_job(&self, who: Who, reason: &str) -> Result<()> {
         let running = self.live(who)?;
-        let received = if running {
-            self.one("SELECT payload FROM claude_final_records WHERE job=? AND turn=?", &[&who.id, &who.turn])?
-        } else { None };
-        if let Some(row) = received {
+        let mut final_record = None;
+        if running {
+            // A stop can beat the event receiver to one or more native frames.
+            // Keep their original usage even when none can finish the turn.
+            for row in self.all("SELECT payload,final_reply FROM claude_result_records WHERE job=? AND turn=? ORDER BY rowid",
+                &[&who.id, &who.turn])? {
+                let payload = str_of(&row, "payload");
+                let record: Value = serde_json::from_str(payload)?;
+                if !self.exists("SELECT 1 FROM events WHERE ticket=?1 AND job=?2 AND turn=?3 AND kind='native' AND sha256=?4
+                    AND seq>coalesce((SELECT max(seq) FROM events WHERE job=?2 AND turn=?3 AND kind='turn.admitted'),0)",
+                    &[&who.ticket,&who.id,&who.turn,&digest(payload)])? {
+                    self.log(who, "native", &record)?;
+                }
+                if int_of(&row, "final_reply") == 1 { final_record = Some(record); }
+            }
+        }
+        if let Some(record) = final_record
+            && let Some(text) = record["result"].as_str().filter(|s| p::valid_str(s, usize::MAX)) {
             // The native reply won the race. Stop the job (including any
             // remaining checks or follow-up work) without losing that reply.
-            let record: Value = serde_json::from_str(str_of(&row, "payload"))?;
-            let text = record["result"].as_str().unwrap_or_default();
             let session = record["session_id"].as_str();
-            // A stop can also beat the event receiver to the native frame.
-            let sha = digest(str_of(&row, "payload"));
-            if !self.exists("SELECT 1 FROM events WHERE ticket=? AND job=? AND turn=? AND kind='native' AND sha256=?",
-                &[&who.ticket,&who.id,&who.turn,&sha])? {
-                self.log(who, "native", &record)?;
-            }
             self.run("UPDATE jobs SET state='cancelled',result=?,session=? WHERE id=?", &[&text,&session,&who.id])?;
+            self.run("DELETE FROM job_checks WHERE job=? AND turn<?", &[&who.id,&who.turn])?;
+            self.run("DELETE FROM job_outcomes WHERE job=? AND turn<?", &[&who.id,&who.turn])?;
             self.log(who, "reply", &json!({"text":text,"sha256":digest(text),"session":session,"state":"cancelled"}))?;
             self.end_turn(who, "completed", false)?;
         } else {

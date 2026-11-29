@@ -26,6 +26,7 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
@@ -1427,17 +1428,40 @@ async fn collect_turn(
     // the same turn (Claude Code adds it to the request after the tool
     // result); a note written between turns would start another turn.
     let open_tools: std::sync::Mutex<HashSet<String>> = std::sync::Mutex::default();
+    // Count a new input only after stdin has flushed it. stdout and the
+    // steering callback are driven serially by stream_live.
+    let unsettled_inputs = AtomicUsize::new(1);
+    let mut result_ids = HashSet::new();
+    let mut preserve_on_stop = false;
     let mut on_event = |e: Value| {
         if cancel.is_cancelled() { return Err(cancelled()); }
         let main_loop = e["parent_tool_use_id"].is_null();
+        let main_result = main_loop && e["type"] == "result";
+        if main_result {
+            let id = e["uuid"].as_str().filter(|id| !id.is_empty()).map(str::to_owned)
+                .unwrap_or_else(|| sa_engine::protocol::digest(&e.to_string()));
+            if !result_ids.insert(id) {
+                emit.journal("native", e);
+                return Ok(crate::proc::Feed::Continue);
+            }
+        }
         let new_segment = main_loop && terminal.is_some()
             && matches!(e["type"].as_str(), Some("assistant" | "stream_event" | "result" | "user"));
         if new_segment {
             terminal = None;
+            preserve_on_stop = false;
+        }
+        if main_result {
+            let remaining = unsettled_inputs.load(Ordering::Relaxed).saturating_sub(1);
+            unsettled_inputs.store(remaining, Ordering::Relaxed);
+            preserve_on_stop = remaining == 0 && successful_result(&e, expected_session)
+                && sa_engine::protocol::valid_text(e.get("result"), usize::MAX);
         }
         if let Some(host) = &steer {
-            if main_loop && e["type"] == "result" && successful_result(&e, expected_session) {
+            if main_result && preserve_on_stop {
                 host.claude_result(Some(&e))?;
+            } else if main_result {
+                host.claude_intermediate_result(&e)?;
             } else if new_segment {
                 host.claude_result(None)?;
             }
@@ -1492,7 +1516,7 @@ async fn collect_turn(
                 .map(classify_claude_text)
                 .find(|error| error.class != ErrorClass::Other);
         }
-        if main_loop && e["type"] == "result" {
+        if main_result {
             terminal = Some(e);
             return Ok(crate::proc::Feed::Close);
         }
@@ -1526,14 +1550,18 @@ async fn collect_turn(
                     "{}\n",
                     json!({"type": "user", "message": {"role": "user", "content": text}})
                 );
-                Some((line, move || host.accept_notes(&[seq])))
+                let unsettled = &unsettled_inputs;
+                Some((line, move || {
+                    unsettled.fetch_add(1, Ordering::Relaxed);
+                    host.accept_notes(&[seq]);
+                }))
             };
             crate::proc::stream_live(proc, input, cancel, &mut on_event, on_tick).await
         }
     };
     let t = terminal.unwrap_or(Value::Null);
     if let Err(mut err) = streamed
-        && !(err.class == ErrorClass::Cancelled && successful_result(&t, expected_session)) {
+        && !(err.class == ErrorClass::Cancelled && preserve_on_stop) {
         // Only a generic process crash may be refined by a completed native error.
         // A stop wins until a matching successful result has been received.
         if err.class == ErrorClass::ProcessCrashed && terminal_reports_error(&t) {
@@ -1761,6 +1789,60 @@ mod terminal_tests {
 
     fn result(is_error: bool) -> Value {
         json!({"type":"result","subtype":"success","is_error":is_error,"session_id":"fixture-session","result":"","usage":{"input_tokens":0,"output_tokens":0}})
+    }
+
+    #[tokio::test]
+    async fn stop_after_intermediate_result_keeps_usage_without_preserving_a_reply() {
+        #[derive(Default)]
+        struct SteerHost(std::sync::Mutex<Option<Value>>);
+
+        impl TurnHost for SteerHost {
+            fn approve(&self, _: Value) -> BoxFuture<'static, bool> { Box::pin(async { false }) }
+            fn pending_notes(&self) -> Vec<Value> { vec![json!({"seq":1,"body":"second input"})] }
+            fn accept_notes(&self, seqs: &[i64]) { assert_eq!(seqs, &[1]); }
+            fn claude_result(&self, record: Option<&Value>) -> Result<(), AdapterError> {
+                *self.0.lock().unwrap() = record.cloned();
+                Ok(())
+            }
+        }
+
+        let sys = Sys::from_process();
+        let node = sys.which(if cfg!(windows) { "node.exe" } else { "node" }).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let code = r#"
+            const lines = require('node:readline').createInterface({input: process.stdin});
+            let first = true;
+            lines.on('line', line => {
+                if (first) {
+                    first = false;
+                    console.log(JSON.stringify({type:'assistant',message:{content:[
+                        {type:'tool_use',id:'tool-1',name:'Read',input:{}}]}}));
+                } else if (JSON.parse(line).message.content.includes('second input')) {
+                    console.log(JSON.stringify({type:'result',subtype:'success',session_id:'session',
+                        result:'only the first segment',usage:{output_tokens:4}}));
+                }
+            });
+            setInterval(()=>{}, 1000);
+        "#;
+        let mut proc = start(&node, &["-e".into(), code.into()], dir.path(), &sys).unwrap();
+        let host = Arc::new(SteerHost::default());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        let stop = async {
+            while let Some(event) = rx.recv().await {
+                if let sa_engine::adapter::AdapterEvent::Journal { kind, data } = event
+                    && kind == "native" && data["type"] == "result" {
+                    assert_eq!(data["usage"]["output_tokens"], 4);
+                    assert!(host.0.lock().unwrap().is_none());
+                    cancel.cancel();
+                    return;
+                }
+            }
+            panic!("missing native result from the first segment");
+        };
+        let run = collect_turn(&mut proc, "{}\n", None, None, Emit(tx), &cancel, Some(host.clone()), None);
+        let (outcome, ()) = tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(run, stop) }).await.unwrap();
+        assert_eq!(outcome.unwrap_err().class, ErrorClass::Cancelled);
     }
 
     #[tokio::test]

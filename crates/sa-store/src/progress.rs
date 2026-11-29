@@ -220,6 +220,7 @@ pub(crate) struct Entry {
     pub native: NativeState,
     pub rows: BTreeMap<i64, ProgressRow>,
     open_tools: HashMap<(Option<i64>, Option<i64>), OpenTools>,
+    unconfirmed_tools: HashMap<(Option<i64>, Option<i64>), OpenTools>,
     // Absorbed in seq order by PROGRESS_SCAN. Only supplemental activity
     // belongs in the feed; visible originals already have an SQL row.
     feed_seqs: Vec<i64>,
@@ -287,29 +288,43 @@ impl Entry {
             if item.state == "running" {
                 let key = id.map_or_else(|| format!("row:{}:{index}", row.seq), |id| format!("call:{id}"));
                 self.open_tools.entry(scope).or_default().entry(key).or_default().push((row.seq,index));
-            } else if let Some(positions) = id.and_then(|id| self.open_tools.get_mut(&scope)?.remove(&format!("call:{id}"))) {
+            } else if let Some(id) = id {
+                let key = format!("call:{id}");
+                let open = self.open_tools.get_mut(&scope).and_then(|calls| calls.remove(&key));
+                let unconfirmed = self.unconfirmed_tools.get_mut(&scope).and_then(|calls| calls.remove(&key));
                 let state = item.steps.as_ref().and_then(|s| s.get(index)).map_or(item.state, |s| s.state);
-                for (seq, i) in positions { self.settle_tool(seq, i, state); }
+                for (seq, i) in open.into_iter().chain(unconfirmed).flatten() { self.settle_tool(seq, i, state); }
             }
         }
     }
 
     /// Project one scanned row (`build` loop body).
     pub fn absorb(&mut self, row: ScanRow) {
+        let scope = (row.job, row.turn);
+        if row.kind == "turn.admitted" {
+            // A manual retry can reuse the turn and the native call IDs.
+            self.unconfirmed_tools.remove(&scope);
+        }
         // Also project journals written before turn.ended existed.
         let end = match row.kind.as_str() {
             "turn.ended" => match row.status.as_deref() {
-                Some("completed") => Some("completed"), Some("failed") => Some("failed"), _ => Some("stopped"),
+                Some("completed") => Some("unknown"), Some("failed") => Some("failed"), _ => Some("stopped"),
             },
             "failed" | "draining" | "turn.gave_up" | "turn.retry_scheduled" | "route.rotated"
                 | "turn.quota_wait" | "turn.route_wait" => Some("failed"),
             "cancelled" | "interrupted" | "auto.recover" => Some("stopped"),
-            "reply" => Some("completed"),
+            "reply" => Some("unknown"),
             _ => None,
         };
         if let Some(state) = end
-            && let Some(open) = self.open_tools.remove(&(row.job, row.turn)) {
-            for (seq, index) in open.into_values().flatten() { self.settle_tool(seq, index, state); }
+            && let Some(open) = self.open_tools.remove(&scope) {
+            for (key, positions) in open {
+                for &(seq, index) in &positions { self.settle_tool(seq, index, state); }
+                if state == "unknown" && key.starts_with("call:") {
+                    // Only a real result may resolve this call now.
+                    self.unconfirmed_tools.entry(scope).or_default().entry(key).or_default().extend(positions);
+                }
+            }
         }
         let item = if row.kind == "native" {
             self.native.apply(&NativeRow {

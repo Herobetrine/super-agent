@@ -13,6 +13,28 @@ fn tool(n: usize) -> Value {
 }
 
 #[test]
+fn successful_turn_leaves_tool_unconfirmed_until_its_late_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut reader = Store::open(dir.path()).unwrap();
+    let conn = writer(dir.path());
+    let job = create_ticket(&conn, &dir.path().to_string_lossy(), "fixture", "claude");
+    let start = log(&conn, job, "native", &tool(1));
+    log(&conn, job, "reply", &json!({"text":"done"}));
+    log(&conn, job, "turn.ended", &json!({"outcome":"completed","thread_disposition":"reusable"}));
+    let snapshot = reader.snapshot(job.ticket, 0).unwrap();
+    let pending = snapshot.events.iter().find(|row| row.seq == start).unwrap();
+    assert_eq!(pending.payload["state"], "unknown");
+    assert!(pending.payload["label"].as_str().unwrap().contains("待确认"));
+
+    log(&conn, job, "native", &json!({"type":"user","message":{"content":[
+        {"type":"tool_result","tool_use_id":"u-1","is_error":true,"content":"failed"}
+    ]}}));
+    let snapshot = reader.snapshot(job.ticket, 0).unwrap();
+    let resolved = snapshot.events.iter().find(|row| row.seq == start).unwrap();
+    assert_eq!(resolved.payload["state"], "failed");
+}
+
+#[test]
 fn activity_pages_backfill_prior_turns_and_merge_live_receipts_without_gaps() {
     let dir = tempfile::tempdir().unwrap();
     let _studio = Store::open(dir.path()).unwrap();

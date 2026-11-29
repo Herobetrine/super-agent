@@ -397,6 +397,57 @@ async fn claude_result_and_ticket_stop_have_one_ordered_turn_outcome() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stop_preserves_only_a_valid_continued_reply_and_its_own_evidence() {
+    for (body, final_reply) in [("first segment", false), ("", true), (" \u{feff}\u{3000}", true), ("new reply", true)] {
+        let ready = Gate::new();
+        let barrier = ready.clone();
+        let fx = Fx::new(script(move |c| {
+            let barrier = barrier.clone();
+            async move {
+                if c.turn() == 1 { return Ok("verified reply".into()); }
+                let record = json!({"type":"result","subtype":"success",
+                    "session_id":"native-session","result":body,"usage":{"output_tokens":4}});
+                if final_reply {
+                    c.host.claude_result(Some(&record))?;
+                } else {
+                    c.host.claude_intermediate_result(&record)?;
+                }
+                barrier.open();
+                c.cancel.cancelled().await;
+                Ok(body.into())
+            }
+        }), t1_catalog());
+        let ticket = fx.begin(fx.params().lead("claude")).await;
+        fx.finish(ticket, "done").await;
+        let root = fx.engine.root(ticket).unwrap()["id"].as_i64().unwrap();
+        fx.engine.db().tx(|q| {
+            q.run("INSERT OR REPLACE INTO job_checks(job,turn,attempt,payload) VALUES(?,1,1,'{\"passed\":true}')", &[&root])?;
+            q.run("INSERT OR REPLACE INTO job_outcomes(job,turn,payload) VALUES(?,1,'{\"status\":\"done\"}')", &[&root])?;
+            Ok(())
+        }).unwrap();
+        fx.engine.follow(ticket, "continue", false).unwrap();
+        fx.until(|| ready.is_open()).await;
+        fx.engine.cancel(ticket).unwrap();
+        fx.engine.quiesce().await;
+
+        let valid = body == "new reply";
+        let replies = payloads(&fx, "SELECT payload FROM events WHERE kind='reply' AND turn=2");
+        let ends = payloads(&fx, "SELECT payload FROM events WHERE kind='turn.ended' AND turn=2");
+        let native = payloads(&fx, "SELECT payload FROM events WHERE kind='native' AND turn=2");
+        assert_eq!(native.len(), 1);
+        assert_eq!(native[0]["usage"]["output_tokens"], 4);
+        assert_eq!(ends.len(), 1);
+        assert_eq!(ends[0]["outcome"], if valid { "completed" } else { "cancelled" });
+        assert_eq!(replies.len(), usize::from(valid));
+        if valid { assert_eq!(replies[0]["text"], body); }
+        assert_eq!(fx.engine.root(ticket).unwrap()["result"], if valid { body } else { "verified reply" });
+        assert_eq!(fx.int("SELECT count(*) FROM job_checks WHERE turn=1"), i64::from(!valid));
+        assert_eq!(fx.int("SELECT count(*) FROM job_outcomes WHERE turn=1"), i64::from(!valid));
+        fx.engine.close().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn native_retry_exhausted_stops_legacy_and_resilient_auto_roots() {
     for legacy in [true, false] {
         let options = if legacy {

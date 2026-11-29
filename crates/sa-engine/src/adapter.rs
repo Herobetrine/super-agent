@@ -180,6 +180,10 @@ pub trait TurnHost: Send + Sync {
     /// Publish a validated Claude result before waiting for process cleanup.
     /// A subsequent segment retracts the provisional result.
     fn claude_result(&self, _record: Option<&Value>) -> Result<(), AdapterError> { Ok(()) }
+    /// A main-loop result with usage but no final reply to preserve on stop.
+    fn claude_intermediate_result(&self, _record: &Value) -> Result<(), AdapterError> {
+        self.claude_result(None)
+    }
 }
 
 /// Successful terminal of a native turn.

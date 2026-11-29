@@ -86,7 +86,7 @@ fn retries_repairs_and_advisors_are_separate_and_sum_to_the_ticket_total() {
     log(&conn, retry, "advice.result", &json!({"attempt_id":id,"state":"done","usage_complete":true}));
 
     let ledger = ledger_of(&conn, lead.ticket);
-    assert_eq!((ledger.rules_version, ledger.usage_rules_version), (3, 3));
+    assert_eq!((ledger.rules_version, ledger.usage_rules_version), (3, 4));
     let first = find(&ledger, lead.id, 1);
     assert_eq!((first.role.as_str(), first.kind.as_str(), first.outcome.as_str()), ("lead", "initial", "retried"));
     assert_eq!(first.tokens.total_tokens, Some(100));
