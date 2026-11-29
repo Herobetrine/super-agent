@@ -49,6 +49,13 @@ pub struct Control {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct ToolStep {
+    pub tool: String,
+    pub state: String,
+    pub call_key: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct ProgressRow {
     pub seq: i64,
     pub ts: f64,
@@ -62,7 +69,8 @@ pub struct ProgressRow {
     pub tool: String,
     pub task_id: String,
     pub title: String,
-    pub steps: Vec<(String, String)>,
+    pub call_key: String,
+    pub steps: Vec<ToolStep>,
 }
 
 /// A failed call or step.
@@ -82,10 +90,10 @@ pub fn completed_state(state: &str) -> bool {
 impl ProgressRow {
     /// The row or one of its steps failed.
     pub fn failed(&self) -> bool {
-        failed_state(&self.state) || self.steps.iter().any(|(_, s)| failed_state(s))
+        failed_state(&self.state) || self.steps.iter().any(|s| failed_state(&s.state))
     }
     pub fn interrupted(&self) -> bool {
-        interrupted_state(&self.state) || self.steps.iter().any(|(_, s)| interrupted_state(s))
+        interrupted_state(&self.state) || self.steps.iter().any(|s| interrupted_state(&s.state))
     }
     /// A tool call (its start, progress or result), as opposed to run, task
     /// and approval progress.
@@ -210,22 +218,22 @@ fn dispatch_keys(jobs: &[JobView], events: &[EventView]) -> HashMap<(i64, String
 }
 
 fn resolved_reply(text: &str, owner: Option<i64>, keys: &HashMap<(i64, String), i64>) -> (String, Vec<Control>) {
-    let text = text.lines().map(|line| {
-        let Some(("SEND", raw)) = control_tag(line) else { return line.to_string() };
-        let Ok(mut value) = serde_json::from_str::<Value>(raw) else { return line.to_string() };
-        if let Some(after) = value.get_mut("after").and_then(Value::as_array_mut) {
+    split_controls(text, |tag, raw| {
+        if tag == "SEND"
+            && let Ok(mut value) = serde_json::from_str::<Value>(raw)
+            && let Some(after) = value.get_mut("after").and_then(Value::as_array_mut)
+        {
             for id in after {
                 if let Some(key) = id.as_str()
-                    && let Some(number) = owner.and_then(|owner| keys.get(&(owner, key.to_string())))
+                    && let Some(number) = owner.and_then(|owner| keys.get(&(owner, key.to_owned())))
                 {
                     *id = Value::from(*number);
                 }
             }
+            return control(tag, &value.to_string());
         }
-        format!("SA_SEND {value}")
-    }).collect::<Vec<_>>().join("\n");
-    // Keep leading indentation for the final Markdown parse, just as for deltas.
-    split_stream(&text)
+        control(tag, raw)
+    })
 }
 
 /// Latest operator-facing activity for the live line.
@@ -414,18 +422,21 @@ pub fn split_reply(text: &str) -> (String, Vec<Control>) {
 }
 
 fn split_stream(text: &str) -> (String, Vec<Control>) {
-    let mut body = Vec::new();
+    split_controls(text, control)
+}
+
+fn split_controls(text: &str, mut resolve: impl FnMut(&str, &str) -> Control) -> (String, Vec<Control>) {
+    let mut body = String::new();
     let mut controls = Vec::new();
-    let normalized = text.strip_prefix('\u{feff}').unwrap_or(text).replace("\r\n", "\n");
-    for line in normalized.split('\n') {
-        match control_tag(line) {
-            Some((tag, raw)) => controls.push(control(tag, raw)),
-            None => body.push(line),
+    for line in text.strip_prefix('\u{feff}').unwrap_or(text).split_inclusive('\n') {
+        match control_tag(line.trim_end_matches(['\r', '\n'])) {
+            Some((tag, raw)) => controls.push(resolve(tag, raw)),
+            None => body.push_str(line),
         }
     }
     // The result is the last block of the reply, after other control lines.
     controls.sort_by_key(|c| matches!(c.kind, ControlKind::ReportDone | ControlKind::ReportPartial | ControlKind::ReportBlocked));
-    (body.join("\n"), controls)
+    (body, controls)
 }
 
 fn progress_row(e: &EventView, jobs: &HashMap<i64, &JobView>) -> ProgressRow {
@@ -440,7 +451,7 @@ fn progress_row(e: &EventView, jobs: &HashMap<i64, &JobView>) -> ProgressRow {
     let steps = p
         .get("steps")
         .and_then(Value::as_array)
-        .map(|a| a.iter().map(|st| (s(st, "tool"), s(st, "state"))).collect())
+        .map(|a| a.iter().map(|st| ToolStep { tool: s(st, "tool"), state: s(st, "state"), call_key: s(st, "callKey") }).collect())
         .unwrap_or_default();
     let label = s(p, "label");
     ProgressRow {
@@ -457,6 +468,7 @@ fn progress_row(e: &EventView, jobs: &HashMap<i64, &JobView>) -> ProgressRow {
         state: s(p, "state"),
         category: s(p, "category"),
         tool: s(p, "tool"),
+        call_key: s(p, "callKey"),
         task_id: s(p, "taskId"),
         title: s(p, "title"),
         steps,
@@ -658,6 +670,7 @@ pub fn build_with(
             "reply" => {
                 let (body, controls) = resolved_reply(&s(p, "text"), e.job, &dispatches);
                 let peer = job.is_some_and(|j| j.parent.is_some());
+                let empty = body.trim().is_empty() && controls.is_empty();
                 let reply = Item::Reply {
                     key,
                     agent: agent.clone(),
@@ -667,14 +680,12 @@ pub fn build_with(
                     committed: Some(e.seq),
                     role: job.map(|j| j.role.clone()).unwrap_or_default(),
                     blocks: cache.parse(&body),
-                    text: body.trim().to_owned(),
+                    text: body,
                     controls,
                     ts: e.ts,
                     streaming: false,
                     latest_result: false,
                 };
-                let empty = body.trim().is_empty()
-                    && matches!(&reply, Item::Reply { controls, .. } if controls.is_empty());
                 match e.job.and_then(|j| streams.remove(&j)) {
                     Some((idx, _)) if empty => removed.push(idx),
                     Some((idx, _)) => {
@@ -923,7 +934,7 @@ pub fn build_with(
             // Trailing blank lines stay: they tell the stream a segment closed.
             *blocks = stream.update(&clean);
             cache.streams.insert(*key, stream);
-            *text = clean.trim().to_owned();
+            *text = clean;
             *c = controls;
         }
     }
@@ -963,7 +974,7 @@ pub fn build_with(
                 turn: Some(root.turn),
                 committed: None,
                 blocks: cache.parse(&body),
-                text: body.trim().to_owned(),
+                text: body,
                 controls,
                 ts: 0.0,
                 streaming: false,

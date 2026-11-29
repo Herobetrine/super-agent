@@ -908,3 +908,129 @@ fn follow_threshold_includes_exactly_48_pixels() {
     assert!(!Reading::near_bottom(951.75, 1000.0));
     assert!(Reading::near_bottom(0.0, 0.0));
 }
+
+#[test]
+fn keyed_receipts_match_across_labels_and_out_of_order() {
+    let keyed = |seq, state, label, tool, key| {
+        let mut e = act(seq, "tool", state, label);
+        e.payload["tool"] = json!(tool);
+        e.payload["callKey"] = json!(key);
+        e
+    };
+    for result_tool in ["工具", "读取文件"] {
+        let mut w = Window::new(false);
+        let mut s = snapshot();
+        s.events = vec![
+            keyed(1, "running", "第一笔读取", "读取文件", "a"),
+            keyed(2, "running", "第二笔读取", "读取文件", "b"),
+            keyed(3, "completed", "第二笔已返回", result_tool, "b"),
+        ];
+        w.show(s.clone(), true);
+        select_level(&mut w, Level::Collapse);
+        assert!(w.ui.query_by_label("第一笔读取").is_some());
+        assert!(w.ui.query_by_label("第二笔读取").is_none());
+        w.ui.get_by_label("已完成 1 次调用").click();
+        w.ui.run_steps(2);
+        assert!(w.ui.query_by_label("第二笔读取").is_some());
+        s.events = vec![keyed(4, "failed", "第一笔失败", result_tool, "a")];
+        w.show(s, false);
+        select_level(&mut w, Level::All);
+        assert!(w.ui.query_by_label("2 次调用，含 1 次失败").is_some());
+    }
+}
+
+#[test]
+fn expanded_success_group_lays_out_only_nearby_records() {
+    let mut w = Window::new(false);
+    let mut s = snapshot();
+    s.events = (1..=300)
+        .map(|i| tool(i, "completed", &format!("记录 {i}")))
+        .collect();
+    w.show(s, true);
+    select_level(&mut w, Level::Collapse);
+    w.ui.get_by_label("已完成 300 次调用").click();
+    w.ui.run_steps(3);
+    w.wheel(-4500.);
+    w.ui.run_steps(20);
+    crate::conversation::RECORD_LAYOUTS.with(|n| n.set(0));
+    w.ui.step();
+    let count = crate::conversation::RECORD_LAYOUTS.with(|n| n.get());
+    assert!((1..40).contains(&count), "laid out {count} of 300 records");
+    let (anchor, _) = w.reading().list.anchor().unwrap();
+    assert!((10..295).contains(&anchor.seq), "anchor {anchor:?}");
+}
+
+#[test]
+fn normal_read_errors_clear_when_a_snapshot_arrives() {
+    let mut w = Window::new(false);
+    let s = snapshot();
+    w.ui.state_mut().select(Some(s.ticket.id));
+    for full in [true, false] {
+        w.messages
+            .send(Msg::SnapshotError {
+                epoch: w.ui.state().epoch,
+                ticket: s.ticket.id,
+                error: "暂时不可用".into(),
+            })
+            .unwrap();
+        w.ui.run_steps(2);
+        assert!(w.ui.query_by_label("暂时不可用").is_some());
+        w.show(s.clone(), full);
+        w.ui.run_steps(2);
+        assert!(w.ui.state().view.as_ref().unwrap().error.is_none());
+        assert!(w.ui.query_by_label("暂时不可用").is_none());
+    }
+}
+
+#[test]
+fn at_top_stays_put_on_growth_and_allows_explicit_jump() {
+    let mut w = Window::new(false);
+    let mut s = snapshot();
+    s.events = vec![event(1, "user", json!("目标"))];
+    w.show(s.clone(), true);
+    w.ui.run_steps(3);
+    assert_eq!(w.reading().last_max, 0.);
+    s.events = vec![event(2, "reply", json!({"text": "长段落\n\n".repeat(120)}))];
+    w.show(s, false);
+    w.ui.run_steps(4);
+    assert!(w.reading().last_max > 100.);
+    assert!(w.reading().list.offset < 1.);
+    w.ui.get_by_label("↓ 1 条新消息").click();
+    w.ui.run_steps(4);
+    assert!((w.reading().list.offset - w.reading().last_max).abs() < 1.);
+}
+
+#[test]
+fn status_only_run_shows_its_original_rows() {
+    let mut w = Window::new(false);
+    let mut s = snapshot();
+    s.events = vec![
+        act(1, "run", "running", "已启动"),
+        act(2, "run", "waiting", "等待模型请求重试"),
+    ];
+    w.show(s, true);
+    select_level(&mut w, Level::Collapse);
+    assert!(w.ui.query_by_label("已完成 0 次调用").is_none());
+    for label in ["已启动", "等待模型请求重试"] {
+        assert!(w.ui.query_by_label(label).is_some(), "{label}");
+    }
+}
+
+#[test]
+fn copy_reply_preserves_whitespace_around_control_lines() {
+    let mut w = Window::new(false);
+    let mut s = snapshot();
+    s.events = vec![event(
+        1,
+        "reply",
+        json!({"text":
+        "    let x = 1;  \r\nSA_ASK {\"question\":\"继续？\"}\r\n\r\n尾段  \r\n"}),
+    )];
+    w.show(s, true);
+    w.ui.run_steps(2);
+    w.ui.get_by_label("复制回复").click_accesskit();
+    w.ui.step();
+    assert!(w.ui.output().platform_output.commands.iter().any(|cmd|
+        matches!(cmd, egui::OutputCommand::CopyText(text) if text == "    let x = 1;  \r\n\r\n尾段  \r\n")
+    ));
+}

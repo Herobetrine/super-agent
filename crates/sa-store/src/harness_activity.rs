@@ -4,7 +4,7 @@
 //! Only constants from these tables reach the UI. Tool arguments, results,
 //! private/custom tool names, paths and model-generated text stay in the ledger.
 
-use crate::activity::{Activity, get, get_str, is_true, truthy};
+use crate::activity::{Activity, call_key, get, get_str, is_true, truthy};
 use serde_json::Value;
 
 fn codex_tool(name: &str) -> Option<&'static str> {
@@ -193,13 +193,22 @@ pub(crate) fn harness_activity(event: &Value) -> Option<Activity> {
     if !event.is_object() {
         return None;
     }
-    if get_str(Some(event), "method").is_some() {
-        return codex(event);
+    let (mut item, id) = if get_str(Some(event), "method").is_some() {
+        (codex(event)?, event.pointer("/params/item/id"))
+    } else if get_str(Some(event), "event").is_some() {
+        (
+            antigravity(event)?,
+            ["step_id", "id", "tool_call_id"]
+                .into_iter()
+                .find_map(|k| event.get("step_update")?.get(k)),
+        )
+    } else {
+        (deepseek(event)?, event.get("callId"))
+    };
+    if item.category == "tool" {
+        item.call_key = call_key(id);
     }
-    if get_str(Some(event), "event").is_some() {
-        return antigravity(event);
-    }
-    deepseek(event)
+    Some(item)
 }
 
 #[cfg(test)]
@@ -220,12 +229,43 @@ mod tests {
         assert!(!json.to_string().contains(PRIVATE));
         let mut keys: Vec<_> = json.as_object().unwrap().keys().cloned().collect();
         keys.sort();
-        let expected: Vec<&str> = if tool.is_some() {
+        let expected: Vec<&str> = if tool.is_some() && event.get("callId").is_some() {
+            vec!["callKey", "category", "label", "state", "tool"]
+        } else if tool.is_some() {
             vec!["category", "label", "state", "tool"]
         } else {
             vec!["category", "label", "state"]
         };
         assert_eq!(keys, expected);
+    }
+
+    #[test]
+    fn deepseek_call_identity_survives_projection_and_out_of_order_results() {
+        let projected = |event| harness_activity(&event).unwrap().to_value();
+        let start = |id| {
+            projected(
+                json!({"type":"tool_call","callId":id,"tool":"read","input":{"path":PRIVATE}}),
+            )
+        };
+        let result = |id| {
+            projected(
+                json!({"type":"tool_result","callId":id,"status":"completed","result":PRIVATE}),
+            )
+        };
+        let first = start("private-a");
+        let second = start("private-b");
+        let second_done = result("private-b");
+        let first_done = result("private-a");
+        assert_eq!(first["tool"], "读取文件");
+        assert_eq!(first_done["tool"], "工具");
+        assert!(first["callKey"].is_string() && second["callKey"].is_string());
+        assert_eq!(first["callKey"], first_done["callKey"]);
+        assert_eq!(second["callKey"], second_done["callKey"]);
+        assert_ne!(first["callKey"], second["callKey"]);
+        for payload in [first, second, second_done, first_done] {
+            let serialized = payload.to_string();
+            assert!(!serialized.contains("private-") && !serialized.contains(PRIVATE));
+        }
     }
 
     #[test]

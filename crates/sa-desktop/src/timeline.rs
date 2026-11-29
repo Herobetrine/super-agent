@@ -135,14 +135,16 @@ pub enum Row<'a> {
     Body(&'a Item, bool),
     /// A process record shown on its own: a failure or an interruption.
     Activity(Part<'a>),
+    Detail(Part<'a>),
     /// `全部过程`: a feed group of consecutive process records. Failed rows
     /// stay visible when it is closed.
-    Group { rows: &'a [ProgressRow], open: bool },
+    Group {
+        rows: &'a [ProgressRow],
+        open: bool,
+    },
     /// `折叠成功调用`: consecutive records without a failure, as one line.
-    /// `parts` is a range of [`Projection::parts`].
     Folded {
         key: (i64, usize),
-        parts: (usize, usize),
         calls: usize,
         open: bool,
     },
@@ -171,7 +173,7 @@ impl Row<'_> {
     pub fn source(self) -> (i64, usize) {
         match self {
             Self::Body(item, _) => (item.key(), 0),
-            Self::Activity(part) => part.source(),
+            Self::Activity(part) | Self::Detail(part) => part.source(),
             Self::Group { rows, .. } => (rows[0].seq, 0),
             Self::Folded { key, .. } => key,
         }
@@ -193,7 +195,7 @@ impl Row<'_> {
                     _ => 86.0,
                 },
             ),
-            Self::Activity(_) => (RowKind::Activity, RECORD),
+            Self::Activity(_) | Self::Detail(_) => (RowKind::Activity, RECORD),
             Self::Group { rows, open } => {
                 let shown = if open {
                     rows.len()
@@ -204,10 +206,7 @@ impl Row<'_> {
                 };
                 (RowKind::Group, HEADER + nested(shown))
             }
-            Self::Folded { parts, open, .. } => (
-                RowKind::Folded,
-                HEADER + if open { nested(parts.1) } else { 0.0 },
-            ),
+            Self::Folded { .. } => (RowKind::Folded, HEADER),
         };
         let (seq, part) = self.source();
         Metric {
@@ -241,8 +240,6 @@ impl Row<'_> {
 #[derive(Default)]
 pub struct Projection<'a> {
     pub rows: Vec<Row<'a>>,
-    /// Records of the folded lines, in order.
-    pub parts: Vec<Part<'a>>,
     /// Feed records this level hides.
     pub hidden: usize,
     /// Highest journal sequence in the feed.
@@ -250,6 +247,47 @@ pub struct Projection<'a> {
 }
 
 type Open<'r> = dyn Fn((i64, usize), bool) -> bool + 'r;
+
+/// Collect consecutive non-exceptional records before deciding whether they
+/// have a completed call to summarize.
+#[derive(Default)]
+struct PendingFold<'a> {
+    parts: Vec<Part<'a>>,
+    calls: usize,
+}
+
+impl<'a> PendingFold<'a> {
+    fn push(&mut self, part: Part<'a>, calls: usize) {
+        self.parts.push(part);
+        self.calls += calls;
+    }
+
+    fn finish(&mut self, rows: &mut Vec<Row<'a>>, open: &Open<'_>) {
+        let Some(first) = self.parts.first() else {
+            return;
+        };
+        let calls = std::mem::take(&mut self.calls);
+        if calls == 0 {
+            // A paired start with its receipt in a later run is already
+            // complete. Do not resurrect it as a standalone running call.
+            rows.extend(
+                self.parts
+                    .drain(..)
+                    .filter(|part| matches!(part, Part::Row(row) if !row.is_call()))
+                    .map(Row::Activity),
+            );
+            return;
+        }
+        let key = first.source();
+        let open = open(key, false);
+        rows.push(Row::Folded { key, calls, open });
+        if open {
+            rows.extend(self.parts.drain(..).map(Row::Detail));
+        } else {
+            self.parts.clear();
+        }
+    }
+}
 
 impl<'a> Projection<'a> {
     pub fn new(feed: &'a Feed, level: Level, reading: &Reading, expand: bool) -> Self {
@@ -268,7 +306,7 @@ impl<'a> Projection<'a> {
             HashSet::new()
         };
         // The folded line that the next successful record joins.
-        let mut run = None;
+        let mut run = PendingFold::default();
         for item in items {
             p.note(item);
             match item {
@@ -291,13 +329,13 @@ impl<'a> Projection<'a> {
                     ..
                 } if level != Level::All => {
                     if level == Level::Collapse {
-                        p.fold(&mut run, Part::Line(item), 1, &open);
+                        run.push(Part::Line(item), 1);
                     } else {
                         p.hidden += 1;
                     }
                 }
                 _ => {
-                    run = None;
+                    run.finish(&mut p.rows, &open);
                     match shown(item, level, &finals) {
                         Some(body) => p.rows.push(Row::Body(item, body)),
                         None if matches!(
@@ -315,6 +353,7 @@ impl<'a> Projection<'a> {
                 }
             }
         }
+        run.finish(&mut p.rows, &open);
         p
     }
 
@@ -340,7 +379,7 @@ impl<'a> Projection<'a> {
         r: &'a ProgressRow,
         calls: &Calls,
         level: Level,
-        run: &mut Option<usize>,
+        run: &mut PendingFold<'a>,
         open: &Open<'_>,
     ) {
         // The empty-state count is in journal records. A batch is one record
@@ -351,11 +390,11 @@ impl<'a> Projection<'a> {
         }
         let mut part = |p: Part<'a>, display: Display, exceptional: bool| {
             if exceptional || (level == Level::Collapse && display == Display::Direct) {
-                *run = None;
+                run.finish(&mut self.rows, open);
                 self.rows.push(Row::Activity(p));
             } else if level == Level::Collapse {
                 if let Display::Fold(n) = display {
-                    self.fold(run, p, n, open);
+                    run.push(p, n);
                 }
             } else {
                 self.hidden += 1;
@@ -401,33 +440,6 @@ impl<'a> Projection<'a> {
             }
         }
     }
-    fn fold(&mut self, run: &mut Option<usize>, part: Part<'a>, calls: usize, open: &Open<'_>) {
-        let index = *run.get_or_insert_with(|| {
-            let key = part.source();
-            self.rows.push(Row::Folded {
-                key,
-                parts: (self.parts.len(), 0),
-                calls: 0,
-                open: open(key, false),
-            });
-            self.rows.len() - 1
-        });
-        self.parts.push(part);
-        if let Row::Folded {
-            parts,
-            calls: total,
-            ..
-        } = &mut self.rows[index]
-        {
-            parts.1 += 1;
-            *total += calls;
-        }
-    }
-
-    /// Records of a folded line.
-    pub fn folded(&self, parts: (usize, usize)) -> &[Part<'a>] {
-        &self.parts[parts.0..parts.0 + parts.1]
-    }
 
     /// The loaded range holds only records this level hides. The goal that
     /// the feed adds above a truncated range is not one of its records.
@@ -461,7 +473,7 @@ impl<'a> Projection<'a> {
                     };
                     add(&mut seqs, since, seq);
                 }
-                Row::Activity(part) => add(&mut seqs, since, part.source().0),
+                Row::Activity(part) | Row::Detail(part) => add(&mut seqs, since, part.source().0),
                 Row::Group { rows, open } => {
                     add(&mut seqs, since, rows[0].seq);
                     for r in rows[1..]
@@ -471,15 +483,7 @@ impl<'a> Projection<'a> {
                         add(&mut seqs, since, r.seq);
                     }
                 }
-                Row::Folded { parts, open, .. } => {
-                    let parts = self.folded(parts);
-                    add(&mut seqs, since, parts[0].source().0);
-                    if open {
-                        for part in &parts[1..] {
-                            add(&mut seqs, since, part.source().0);
-                        }
-                    }
-                }
+                Row::Folded { key, .. } => add(&mut seqs, since, key.0),
             }
         }
         seqs.len()
@@ -512,8 +516,8 @@ fn shown(item: &Item, level: Level, finals: &HashSet<i64>) -> Option<bool> {
             ..
         } => {
             let body = level == Level::Hide || finals.contains(key);
-            let visible =
-                (body && !text.is_empty()) || controls.iter().any(|c| level.control(c.kind, body));
+            let visible = (body && !text.trim().is_empty())
+                || controls.iter().any(|c| level.control(c.kind, body));
             return visible.then_some(body);
         }
         Item::Progress { .. } => false,

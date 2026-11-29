@@ -775,7 +775,6 @@ impl App {
                     ui.add_space(row.gap(i.checked_sub(1).map(|j| projection.rows[j])));
                     let rows = Rows {
                         calls: &feed.calls,
-                        projection: &projection,
                         snap,
                         pal,
                         pending: &pending,
@@ -796,7 +795,7 @@ impl App {
         // egui clamps its offset before returning. Do not take that clamp
         // (e.g. after a level hides most rows) for a second scroll.
         let input_delta = out.state.offset.y - painted_offset.clamp(0.0, max);
-        let follow = reading.following && extent_changed && input_delta.abs() < 0.5;
+        let follow = !at_top && reading.following && extent_changed && input_delta.abs() < 0.5;
         let offset = if jump || follow {
             max
         } else if bottom && reading.following {
@@ -1001,10 +1000,14 @@ fn jump_button(ui: &mut Ui, label: &str, center: egui::Pos2, pal: &Palette) -> b
     resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static RECORD_LAYOUTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// What a row of the timeline needs to draw itself.
-struct Rows<'a, 'p> {
+struct Rows<'p> {
     calls: &'p crate::timeline_calls::Calls,
-    projection: &'p Projection<'a>,
     snap: &'p Snapshot,
     pal: &'p Palette,
     pending: &'p [i64],
@@ -1055,7 +1058,7 @@ impl Title {
     }
 }
 
-impl Rows<'_, '_> {
+impl Rows<'_> {
     /// Draw one row; returns the new open state when its header was clicked.
     fn draw(&self, ui: &mut Ui, row: Row) -> Option<bool> {
         match row {
@@ -1077,11 +1080,21 @@ impl Rows<'_, '_> {
                 let nested = rows.iter().filter(|r| open || r.failed() || r.interrupted()).map(Part::Row);
                 self.group(ui, &title, open, nested).then_some(!open)
             }
-            Row::Folded { parts, calls, open, .. } => {
-                let parts = self.projection.folded(parts);
-                let title = Title::Completed(calls);
-                let nested = parts.iter().copied().filter(|_| open);
-                self.group(ui, &title, open, nested).then_some(!open)
+            Row::Folded { calls, open, .. } => {
+                self.group(ui, &Title::Completed(calls), open, std::iter::empty()).then_some(!open)
+            }
+            Row::Detail(part) => {
+                let rect = Frame::new().inner_margin(Margin {
+                    left: GUTTER as i8, right: 0, top: 0, bottom: 0,
+                }).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    self.record(ui, part);
+                }).response.rect;
+                ui.painter().rect_filled(Rect::from_min_size(
+                    pos2(rect.left() + 10.5, rect.top() - 2.0), vec2(1.0, rect.height() + 2.0)),
+                    0.0, self.pal.line);
+                None
             }
         }
     }
@@ -1170,10 +1183,13 @@ impl Rows<'_, '_> {
     /// One process record: an activity row, one step of a receipt, or a
     /// platform MCP receipt.
     fn record(&self, ui: &mut Ui, part: Part) {
+        #[cfg(test)]
+        RECORD_LAYOUTS.with(|n| n.set(n.get() + 1));
         match part {
             Part::Row(r) => progress_row(ui, r, self.snap, self.pal),
             Part::Step(r, i) => {
-                let (tool, state) = &r.steps[i];
+                let step = &r.steps[i];
+                let (tool, state) = (&step.tool, &step.state);
                 let name = if tool.is_empty() { "工具" } else { tool };
                 let step = ProgressRow {
                     label: format!("{name} · {}", activity_state(state)),
@@ -1267,7 +1283,7 @@ fn show_item(
                         ui.ctx()
                             .request_repaint_after(std::time::Duration::from_millis(500));
                     }
-                    if show_text && !text.is_empty() && !*streaming {
+                    if show_text && !text.trim().is_empty() && !*streaming {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let id = ui.id().with(("reply-copied", *key));
                             let now = ui.input(|i| i.time);
@@ -1731,8 +1747,8 @@ fn progress_row(ui: &mut Ui, r: &ProgressRow, snap: &Snapshot, pal: &Palette) {
     let steps: Vec<String> = r
         .steps
         .iter()
-        .map(|(t, s)| {
-            [t.clone(), activity_state(s)]
+        .map(|step| {
+            [step.tool.clone(), activity_state(&step.state)]
                 .into_iter()
                 .filter(|x| !x.is_empty())
                 .collect::<Vec<_>>()

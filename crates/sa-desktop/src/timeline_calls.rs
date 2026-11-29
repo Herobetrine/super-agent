@@ -1,5 +1,4 @@
-//! Native activity preserves tool names and per-batch positions, but strips
-//! invocation IDs. Pair receipts in arrival order within the same execution.
+//! Pair native calls within their execution. Older journals without a key use FIFO.
 use crate::feed::{Item, ProgressRow, completed_state, failed_state};
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -28,7 +27,7 @@ pub fn slots(row: &ProgressRow) -> impl Iterator<Item = (usize, &str, &str)> {
             row.steps
                 .iter()
                 .enumerate()
-                .map(|(i, (tool, state))| (i + 1, tool.as_str(), state.as_str())),
+                .map(|(i, step)| (i + 1, step.tool.as_str(), step.state.as_str())),
         )
 }
 
@@ -48,7 +47,8 @@ pub enum Display {
 impl Calls {
     pub fn collect(items: &[Item]) -> Self {
         let mut calls = Self::default();
-        let mut pending: HashMap<_, VecDeque<Source>> = HashMap::new();
+        let mut keyed = HashMap::new();
+        let mut pending: HashMap<_, VecDeque<(Source, bool)>> = HashMap::new();
         for item in items {
             let Item::Progress { rows, .. } = item else {
                 continue;
@@ -56,26 +56,55 @@ impl Calls {
             for row in rows.iter().filter(|r| r.is_call()) {
                 for (slot, tool, state) in slots(row) {
                     let source = (row.seq, slot);
-                    let scope = (
-                        row.job,
-                        row.turn,
-                        row.agent.as_str(),
-                        row.task_id.as_str(),
-                        tool,
-                    );
-                    let queue = pending.entry(scope).or_default();
-                    if running(state) {
-                        // Claude tool_progress is an update to an existing
-                        // call, whereas two starts of the same tool are two calls.
-                        if (row.label.ends_with(" 执行中") || row.label == "子代理等待模型请求重试")
-                            && let Some(&start) = queue.front()
+                    let key = if slot == 0 {
+                        &row.call_key
+                    } else {
+                        &row.steps[slot - 1].call_key
+                    };
+                    let scope = (row.job, row.turn, row.agent.as_str());
+                    let identity = (scope, key);
+                    let known = keyed.get(&identity).copied();
+                    let queue = pending
+                        .entry((scope, row.task_id.as_str(), tool))
+                        .or_default();
+                    while queue
+                        .front()
+                        .is_some_and(|(start, _)| calls.settled.contains_key(start))
+                    {
+                        queue.pop_front();
+                    }
+                    let start = if let Some(start) = known {
+                        start
+                    } else if running(state) {
+                        let progress =
+                            row.label.ends_with(" 执行中") || row.label == "子代理等待模型请求重试";
+                        if key.is_empty()
+                            && progress
+                            && let Some(&(start, _)) = queue.front()
                         {
-                            calls.owner.insert(source, start);
+                            start
                         } else {
-                            queue.push_back(source);
+                            queue.push_back((source, !key.is_empty()));
+                            source
                         }
-                    } else if let Some(start) = queue.pop_front() {
-                        calls.owner.insert(source, start);
+                    } else if key.is_empty() {
+                        queue.pop_front().map_or(source, |(start, _)| start)
+                    } else {
+                        // A keyed receipt can claim a legacy start, never a
+                        // different keyed start with the same display name.
+                        queue
+                            .iter()
+                            .position(|(start, has_key)| {
+                                !has_key && !calls.settled.contains_key(start)
+                            })
+                            .and_then(|i| queue.remove(i))
+                            .map_or(source, |(start, _)| start)
+                    };
+                    if !key.is_empty() {
+                        keyed.insert(identity, start);
+                    }
+                    calls.owner.insert(source, start);
+                    if !running(state) {
                         calls.settled.insert(start, completed_state(state));
                     }
                 }

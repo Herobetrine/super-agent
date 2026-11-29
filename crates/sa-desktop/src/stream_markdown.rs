@@ -6,7 +6,9 @@
 //! next line has started and cannot continue an earlier block: it begins in
 //! the first column and is not a list item, so a loose list, an indented code
 //! block or a list item's continuation is never split.
-use super::{Block, parse};
+use super::Block;
+use pulldown_cmark::Event;
+use std::ops::Range;
 use std::sync::Arc;
 
 pub type Blocks = Arc<Vec<Arc<Block>>>;
@@ -40,35 +42,38 @@ impl Stream {
             // rendered so far ends with that fence.
             self.closed.clone_from(self.rendered.as_ref());
             self.boundary = self.source.len();
-        } else if !src.starts_with(&self.source)
-            && !self.source.strip_suffix('\r').is_some_and(|prefix| {
-                // The feed normalizes CRLF once both bytes have arrived.
-                src.strip_prefix(prefix)
-                    .is_some_and(|rest| rest.starts_with('\n'))
-            })
-        {
+        } else if !src.starts_with(&self.source) {
             // Replacement can change the first line after a former boundary
             // into a list continuation. Re-evaluate the entire replacement.
             self.closed.clear();
             self.boundary = 0;
         }
         let tail = &src[self.boundary..];
-        let (cut, pending_closer) = closed_prefix(tail);
+        let events: Vec<_> = super::parser(tail).into_offset_iter().collect();
+        let (cut, pending_closer) = boundary(tail, &events);
+        // A seal always lies between complete top-level blocks. Consume the
+        // same events for rendering, including reference resolution in this tail.
+        let before = events.partition_point(|(_, range)| range.start < cut);
+        let mut events = events.into_iter().map(|(event, _)| event);
         self.pending_closer = pending_closer;
         if cut > 0 {
-            let blocks = self.parse_segment(&tail[..cut]);
+            let blocks = self.render_segment(&tail[..cut], events.by_ref().take(before));
             self.closed.extend(blocks);
             self.boundary += cut;
         }
         let mut rendered = self.closed.clone();
-        rendered.extend(self.parse_segment(&tail[cut..]));
+        rendered.extend(self.render_segment(&tail[cut..], events));
         self.source.clear();
         self.source.push_str(src);
         self.rendered = Arc::new(rendered);
         self.rendered.clone()
     }
 
-    fn parse_segment(&mut self, segment: &str) -> Vec<Arc<Block>> {
+    fn render_segment<'a>(
+        &mut self,
+        segment: &str,
+        events: impl Iterator<Item = Event<'a>>,
+    ) -> Vec<Arc<Block>> {
         if segment
             .bytes()
             .all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
@@ -77,7 +82,10 @@ impl Stream {
         }
         #[cfg(test)]
         self.parsed_segments.push(segment.to_owned());
-        parse(segment).into_iter().map(Arc::new).collect()
+        super::render_events(events)
+            .into_iter()
+            .map(Arc::new)
+            .collect()
     }
 }
 
@@ -85,7 +93,7 @@ impl Stream {
 /// container. Inspect the offsets of top-level blocks in the still-open tail.
 /// A possible reference use or definition keeps the rest together: later
 /// definitions can change the rendering of text *before* the definition.
-fn closed_prefix(src: &str) -> (usize, bool) {
+fn boundary(src: &str, events: &[(Event<'_>, Range<usize>)]) -> (usize, bool) {
     use pulldown_cmark::{CodeBlockKind, Event, Tag};
     if !src.contains('\n') {
         return (0, false);
@@ -93,9 +101,9 @@ fn closed_prefix(src: &str) -> (usize, bool) {
     let mut checked = 0;
     let mut cut = 0;
     let mut depth = 0;
-    for (event, range) in super::parser(src).into_offset_iter() {
+    for (event, range) in events {
         let top = depth == 0;
-        match &event {
+        match event {
             Event::Start(_) => depth += 1,
             Event::End(_) => depth -= 1,
             _ => {}
@@ -171,8 +179,30 @@ fn closed_prefix(src: &str) -> (usize, bool) {
 mod tests {
     use super::*;
 
+    fn closed_prefix(src: &str) -> (usize, bool) {
+        boundary(
+            src,
+            &super::super::parser(src)
+                .into_offset_iter()
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    #[test]
+    fn unclosed_fence_parses_once_per_update() {
+        let mut stream = Stream::default();
+        let mut text = "```rust\n".to_owned();
+        for _ in 0..8 {
+            text.push_str("let n = 1;\n");
+            let before = super::super::PARSE_CALLS.with(|n| n.get());
+            let rendered = stream.update(&text);
+            assert_eq!(super::super::PARSE_CALLS.with(|n| n.get()), before + 1);
+            assert_eq!(blocks(&rendered), full(&text));
+        }
+    }
+
     fn full(src: &str) -> Vec<Block> {
-        parse(src)
+        super::super::parse(src)
     }
 
     fn blocks(b: &Blocks) -> Vec<Block> {

@@ -162,6 +162,7 @@ pub use stream::{Blocks, Stream};
 
 #[cfg(test)]
 thread_local! {
+    static PARSE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Bytes handed to pulldown-cmark on this thread, so tests can check what a
     /// feed rebuild parses again.
     pub static PARSED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -169,7 +170,10 @@ thread_local! {
 
 fn parser(src: &str) -> Parser<'_> {
     #[cfg(test)]
-    PARSED_BYTES.with(|n| n.set(n.get() + src.len()));
+    {
+        PARSE_CALLS.with(|n| n.set(n.get() + 1));
+        PARSED_BYTES.with(|n| n.set(n.get() + src.len()));
+    }
     Parser::new_ext(
         src,
         Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS,
@@ -178,6 +182,10 @@ fn parser(src: &str) -> Parser<'_> {
 
 pub fn parse(src: &str) -> Vec<Block> {
     let src = src.strip_prefix('\u{feff}').unwrap_or(src);
+    render_events(parser(src))
+}
+
+fn render_events<'a>(events: impl Iterator<Item = Event<'a>>) -> Vec<Block> {
     let mut b = Builder {
         stack: vec![Container::Root(Vec::new())],
         inline: None,
@@ -189,7 +197,7 @@ pub fn parse(src: &str) -> Vec<Block> {
         code: None,
         table: None,
     };
-    for ev in parser(src) {
+    for ev in events {
         match ev {
             Event::Start(tag) => match tag {
                 Tag::Paragraph => {

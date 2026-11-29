@@ -437,6 +437,9 @@ impl App {
                         }
                         v.open_jobs.extend(snap.jobs.iter().map(|j| j.id));
                     }
+                    if !v.history_error {
+                        v.error = None;
+                    }
                     v.snap = Some(Arc::new(snap));
                 }
                 Msg::SnapshotError {

@@ -2,12 +2,24 @@
 //! semantics (truthiness, optional chaining, `Number.isSafeInteger`) on
 //! `serde_json::Value`.
 
+use crate::delivery::sha256;
 use serde::Serialize;
 use serde_json::Value;
+
+/// Correlate phases without exposing an adapter's raw identifier in the feed.
+pub(crate) fn call_key(id: Option<&Value>) -> Option<String> {
+    match id? {
+        Value::String(s) if !s.is_empty() => Some(sha256(s.as_bytes())),
+        Value::Number(n) => Some(sha256(n.to_string().as_bytes())),
+        _ => None,
+    }
+}
 
 /// One step of a batched tool call (`steps` in native-activity.cjs).
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub(crate) struct Step {
+    #[serde(rename = "callKey", skip_serializing_if = "Option::is_none")]
+    pub call_key: Option<String>,
     pub tool: String,
     pub state: &'static str,
 }
@@ -17,6 +29,8 @@ pub(crate) struct Step {
 /// is an opaque JSON payload on `EventView`).
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub(crate) struct Activity {
+    #[serde(rename = "callKey", skip_serializing_if = "Option::is_none")]
+    pub call_key: Option<String>,
     pub label: String,
     pub category: &'static str,
     pub state: &'static str,
@@ -35,6 +49,7 @@ impl Activity {
         Self {
             label: label.into(),
             category,
+            call_key: None,
             state,
             tool: None,
             task_id: None,
