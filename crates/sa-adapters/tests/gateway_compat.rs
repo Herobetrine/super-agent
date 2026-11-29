@@ -128,7 +128,7 @@ async fn aggregation_route_turn_sends_no_in_conversation_system_messages() {
             prompt: "reply with ok".into(),
             images: vec![],
             cwd: home.path().into(),
-            route: Route { provider: provider["id"].as_str().unwrap().into(), model: model.into(), mode: "cli".into(), reasoning_effort: None },
+            route: Route { provider: provider["id"].as_str().unwrap().into(), model: model.into(), mode: "cli".into(), options: Default::default(), reasoning_effort: None },
             profile: "readonly".into(),
             writable: false,
             session_id: None,

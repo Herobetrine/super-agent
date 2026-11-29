@@ -452,7 +452,7 @@ fn recovery_fixtures() -> Vec<sa_engine::resilience::Recovery> {
     vec![
         Recovery::Retry { delay: Duration::from_secs(3600), attempt: 1, max: 5, resume_session: None },
         Recovery::Rotate {
-            to: sa_engine::adapter::Route { provider: "other".into(), model: "foreign".into(), mode: "cli".into(), reasoning_effort: None },
+            to: sa_engine::adapter::Route { provider: "other".into(), model: "foreign".into(), mode: "cli".into(), options: Default::default(), reasoning_effort: None },
             delay: Duration::from_secs(3600), attempt: 1, reason: sa_engine::adapter::ErrorClass::Overloaded,
         },
         Recovery::WaitForRoute { until_secs: 4_000_000_000.0 },

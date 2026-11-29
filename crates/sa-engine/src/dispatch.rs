@@ -1,6 +1,6 @@
 //! Streamed and final control commands (port of `runtime/engine-dispatch.cjs`).
 
-use crate::adapter::AGENTS;
+use crate::adapter::{AGENTS, RouteOptionError};
 use crate::db::{NoteSource, Q, str_of};
 use crate::engine::Turn;
 use crate::knowledge;
@@ -17,6 +17,7 @@ use std::sync::{Arc, LazyLock, atomic::Ordering};
 pub enum CmdError {
     Syntax(String),
     Rejected(String),
+    RouteOption(RouteOptionError),
     Other(anyhow::Error),
 }
 
@@ -24,6 +25,7 @@ impl CmdError {
     pub fn message(&self) -> String {
         match self {
             Self::Syntax(m) | Self::Rejected(m) => m.clone(),
+            Self::RouteOption(e) => e.to_string(),
             Self::Other(e) => e.to_string(),
         }
     }
@@ -31,6 +33,7 @@ impl CmdError {
     pub fn into_anyhow(self) -> anyhow::Error {
         match self {
             Self::Syntax(m) | Self::Rejected(m) => anyhow!(m),
+            Self::RouteOption(e) => e.into(),
             Self::Other(e) => e,
         }
     }
@@ -38,6 +41,9 @@ impl CmdError {
 
 impl From<anyhow::Error> for CmdError {
     fn from(e: anyhow::Error) -> Self {
+        if let Some(option) = e.downcast_ref::<RouteOptionError>() {
+            return Self::RouteOption(option.clone());
+        }
         match e.downcast::<Rejection>() {
             Ok(rejection) => Self::Rejected(rejection.0),
             Err(error) => Self::Other(error),
@@ -237,10 +243,12 @@ fn check(q: &Q, turn: &Turn, cmd: &Value) -> Result<Option<Child>> {
     let body = o["body"].as_str().unwrap_or_default();
     let has_model = o.contains_key("model");
     let has_effort = o.contains_key("reasoning_effort");
+    let options = o.get("options").map(|v| v.as_object().ok_or_else(|| rejected("路由选项必须是对象"))).transpose()?;
+    let has_options = options.is_some();
     let has_profile = o.contains_key("permission_profile");
     let routing = q.int("SELECT allow_lead_routing FROM tickets WHERE id=?", &[&job.ticket])? != 0;
-    if (has_model || has_effort || has_profile) && (job.parent.is_some() || !routing) {
-        return Err(rejected("只有当前获授权的主控可指定子任务模型、思考强度和权限"));
+    if (has_model || has_effort || has_options || has_profile) && (job.parent.is_some() || !routing) {
+        return Err(rejected("只有当前获授权的主控可指定子任务模型、思考强度、路由选项和权限"));
     }
     let requested = o.get("permission_profile").and_then(Value::as_str);
     if has_profile && !requested.is_some_and(|r| p::child_profiles(&job.profile).contains(&r)) {
@@ -253,13 +261,13 @@ fn check(q: &Q, turn: &Turn, cmd: &Value) -> Result<Option<Child>> {
         return Err(rejected("思考强度无效"));
     }
     let effort = o.get("reasoning_effort").and_then(Value::as_str);
-    let default_model = if has_effort && !has_model {
+    let default_model = if (has_effort || has_options) && !has_model {
         turn.menus().get(to).and_then(|menu| menu["default_model"].as_str()).map(str::to_string)
     } else {
         None
     };
     let model = o.get("model").and_then(Value::as_str).or(default_model.as_deref());
-    if has_effort && model.is_none() {
+    if (has_effort || has_options) && model.is_none() {
         return Err(rejected("所选执行端没有可用模型目录"));
     }
     let override_ = if has_profile {
@@ -301,6 +309,8 @@ fn check(q: &Q, turn: &Turn, cmd: &Value) -> Result<Option<Child>> {
             || str_of(&old, "assigned_role") != role
             || old_model != model
             || old_effort != effort
+            || old_route.as_ref().and_then(|r| r.get("options")).and_then(Value::as_object)
+                != options.filter(|map| !map.is_empty())
             || old_override != override_.as_deref()
             || old_needs != needs
             || stringify(&files_value) != stringify(&Value::Array(names))
@@ -323,7 +333,7 @@ fn check(q: &Q, turn: &Turn, cmd: &Value) -> Result<Option<Child>> {
         if !listed {
             return Err(rejected("所选模型不在此任务的供应商和执行端目录"));
         }
-        let menu = menu.cloned().unwrap_or(Value::Null);
+        let menu = menu.expect("listed model has a menu");
         let mut picked = json!({"provider": menu["provider"], "mode": menu["mode"], "model": model});
         if let Some(effort) = effort {
             let supported = menu["reasoning_efforts"][model].as_array()
@@ -333,7 +343,18 @@ fn check(q: &Q, turn: &Turn, cmd: &Value) -> Result<Option<Child>> {
             }
             picked["reasoning_effort"] = json!(effort);
         }
-        let route = p::route(Some(&picked)).map_err(|e| anyhow!(e))?;
+        if let Some(options) = options {
+            picked["options"] = Value::Object(options.clone());
+        }
+        let route = p::route(Some(&picked)).map_err(rejected)?;
+        if !route.options.is_empty() {
+            let published = menu["options_by_model"].get(model);
+            if published.is_some() || menu["partial"] != true {
+                let options = published.map(|v| serde_json::from_value(v.clone())).transpose()?.unwrap_or_default();
+                crate::adapter::AdapterCapabilities { options, ..Default::default() }.validate_options(&route)?;
+            }
+            turn.inner().capabilities(to, Some(&route)).validate_options(&route)?;
+        }
         let pinned: Value = serde_json::from_str(&job.agent_routes).unwrap_or(Value::Null);
         if let Some(pinned) = pinned.get(to).filter(|v| p::truthy_value(v))
             && (pinned.get("provider").and_then(Value::as_str) != Some(&route.provider)
@@ -416,7 +437,7 @@ fn dependencies(q: &Q, job: &crate::job::JobCtx, after: Option<&Value>, replay: 
 fn continue_child(q: &Q, turn: &Turn, cmd: &Value) -> Result<()> {
     let job = &turn.job;
     let Some(fields) = cmd.as_object() else { return Err(rejected("SA_SEND 需要 JSON 对象")) };
-    if ["to", "role", "write", "files", "model", "reasoning_effort", "permission_profile", "after",
+    if ["to", "role", "write", "files", "model", "reasoning_effort", "options", "permission_profile", "after",
         "provider", "mode", "selection", "route", "route_override", "permission_override"]
         .iter().any(|key| fields.contains_key(*key))
     {

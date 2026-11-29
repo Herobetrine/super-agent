@@ -476,6 +476,7 @@ impl RotationSource for DbRotation {
                 provider: x.provider.clone(),
                 model: x.model.clone(),
                 mode: x.mode.clone(),
+                options: Default::default(),
                 reasoning_effort: None,
             })
             .collect()
@@ -1024,7 +1025,7 @@ async fn create(engine: &Engine, action: Action) -> Result<i64> {
     };
     let mut params = CreateParams::new(goal, cwd).lead(&lead).profile(&profile);
     params.files = files;
-    params.selections = selections.map(parse_routes).transpose()?;
+    params.selections = selections;
     params.allow_lead_routing = Some(match allow_lead_routing {
         Some(enabled) => enabled,
         None => routing_default(engine)?,
@@ -1193,7 +1194,7 @@ async fn execute(engine: &Engine, shared: &Shared, action: Action) -> Result<Opt
             selections,
             allow_lead_routing,
         } => {
-            let routes = parse_routes(selections)?.to_string();
+            let routes = Value::Object(engine.selected_routes(&selections)?).to_string();
             engine.db().tx(|q| {
                 q.run("INSERT OR REPLACE INTO route_defaults(singleton,routes) VALUES(1,?)", &[&routes])?;
                 q.run("INSERT OR REPLACE INTO studio_model_policy(singleton,allow_lead_routing) VALUES(1,?)", &[&i64::from(allow_lead_routing)])?;
@@ -1234,7 +1235,7 @@ async fn execute(engine: &Engine, shared: &Shared, action: Action) -> Result<Opt
             save_routes(
                 engine,
                 ticket,
-                parse_routes(selections)?,
+                Value::Object(engine.selected_routes(&selections)?),
                 allow_lead_routing,
             )?;
             Ok(None)
@@ -1388,13 +1389,6 @@ async fn execute(engine: &Engine, shared: &Shared, action: Action) -> Result<Opt
     }
 }
 
-/// `parseRoutes` (ST:57-70): `{agent: {mode, model, provider}}`.
-pub fn parse_routes(routes: Value) -> Result<Value> {
-    sa_engine::protocol::routes(&routes)
-        .map(Value::Object)
-        .map_err(anyhow::Error::msg)
-}
-
 fn routing_default(engine: &Engine) -> Result<bool> {
     engine.db().with(|q| {
         Ok(q.one(
@@ -1427,7 +1421,7 @@ fn save_routes(
         let changed: Vec<&str> = AGENTS
             .into_iter()
             .filter(|a| {
-                ["provider", "model", "mode", "reasoning_effort"]
+                ["provider", "model", "mode", "reasoning_effort", "options"]
                     .iter()
                     .any(|f| old.get(*a).and_then(|r| r.get(f)) != selections.get(*a).and_then(|r| r.get(f)))
             })
@@ -1486,9 +1480,21 @@ pub(crate) mod tests {
     /// requests one approval and waits for the operator.
     pub(crate) struct Echo(pub &'static str);
 
+    /// Test fakes report what the real adapter they stand in for can do.
+    fn fake_capabilities(agent: &str) -> sa_engine::adapter::AdapterCapabilities {
+        sa_engine::adapter::AdapterCapabilities {
+            mid_turn_input: matches!(agent, "codex" | "claude"),
+            native_images: matches!(agent, "codex" | "claude" | "antigravity"),
+            ..Default::default()
+        }
+    }
+
     impl Adapter for Echo {
         fn agent(&self) -> &'static str {
             self.0
+        }
+        fn capabilities(&self, _: Option<&Route>) -> sa_engine::adapter::AdapterCapabilities {
+            fake_capabilities(self.0)
         }
         fn catalog(&self) -> Boxed<anyhow::Result<Catalog>> {
             let route = json!({"provider": "test-local", "model": "default", "mode": "cli"});
@@ -1588,6 +1594,9 @@ pub(crate) mod tests {
     impl Adapter for Permissive {
         fn agent(&self) -> &'static str {
             self.0
+        }
+        fn capabilities(&self, _: Option<&Route>) -> sa_engine::adapter::AdapterCapabilities {
+            fake_capabilities(self.0)
         }
         fn catalog(&self) -> Boxed<anyhow::Result<Catalog>> {
             let mut providers: Vec<Value> =

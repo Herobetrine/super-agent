@@ -81,7 +81,7 @@ async fn advisor_turns_run_read_only_on_the_lead_route_or_the_chosen_one() {
     assert!(!call.writable && call.bus.is_none() && call.session_id.is_none());
     assert!(call.prompt.ends_with(brief));
     // The operator's choice wins over the lead route.
-    let route = Route { provider: "test-local".into(), model: "review".into(), mode: "cli".into(), reasoning_effort: None };
+    let route = Route { provider: "test-local".into(), model: "review".into(), mode: "cli".into(), options: Default::default(), reasoning_effort: None };
     fx.engine.set_advisor(None, Some(("claude", &route))).unwrap();
     let advice = fx.engine.consult(ticket, worker, 1, brief, CancellationToken::new()).await.unwrap();
     assert_eq!(advice["advice"], "advice from claude on review");
@@ -129,7 +129,7 @@ async fn advisor_quota_guard_checks_selected_provider_before_start_and_reads_liv
     }).await;
     let root = fx.engine.root(ticket).unwrap()["id"].as_i64().unwrap();
     let advisor_route = Route {
-        provider: "other".into(), model: "foreign".into(), mode: "cli".into(), reasoning_effort: None,
+        provider: "other".into(), model: "foreign".into(), mode: "cli".into(), options: Default::default(), reasoning_effort: None,
     };
     fx.engine.set_advisor(Some(ticket), Some(("claude", &advisor_route))).unwrap();
     let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();

@@ -137,6 +137,9 @@ pub fn route_value(r: &Route) -> Value {
     if let Some(effort) = &r.reasoning_effort {
         value["reasoning_effort"] = json!(effort);
     }
+    if !r.options.is_empty() {
+        value["options"] = json!(r.options);
+    }
     value
 }
 
@@ -147,7 +150,8 @@ pub fn route(v: Option<&Value>) -> Result<Route, String> {
         return Err(bad());
     };
     let mode = o.get("mode").and_then(Value::as_str);
-    if o.keys().any(|key| !matches!(key.as_str(), "provider" | "model" | "mode" | "reasoning_effort"))
+    if o.keys().any(|key| !matches!(key.as_str(), "provider" | "model" | "mode" | "reasoning_effort" | "options"))
+        || o.get("options").is_some_and(|v| !v.is_object())
         || !ident(o.get("provider"))
         || !ident(o.get("model"))
         || !matches!(mode, Some("cli" | "desktop"))
@@ -159,6 +163,8 @@ pub fn route(v: Option<&Value>) -> Result<Route, String> {
         provider: o["provider"].as_str().unwrap_or_default().to_string(),
         model: o["model"].as_str().unwrap_or_default().to_string(),
         mode: mode.unwrap_or_default().to_string(),
+        options: o.get("options").and_then(Value::as_object).into_iter().flatten()
+            .map(|(key, value)| (key.clone(), value.clone())).collect(),
         reasoning_effort: o.get("reasoning_effort").and_then(Value::as_str).map(str::to_string),
     })
 }
@@ -217,6 +223,12 @@ pub(crate) fn model_listing_failed(cat: &Value, selected: &Route) -> bool {
 
 /// `options(cat, picked)` (PR:33-66). `Err` mirrors `route()` throwing.
 pub fn options(cat: Option<&Value>, picked: Option<&Value>) -> Result<Option<Value>, String> {
+    delegate_options(cat, picked, None)
+}
+
+pub(crate) fn delegate_options(
+    cat: Option<&Value>, picked: Option<&Value>, adapter: Option<&dyn crate::adapter::Adapter>,
+) -> Result<Option<Value>, String> {
     let Some(Value::Object(cat)) = cat else {
         return Ok(None);
     };
@@ -233,8 +245,12 @@ pub fn options(cat: Option<&Value>, picked: Option<&Value>) -> Result<Option<Val
     let mut positions = HashMap::new();
     let mut efforts = Map::new();
     let mut defaults = Map::new();
-    for m in source.get("models").and_then(Value::as_array).into_iter().flatten() {
-        let Some(m) = m.as_object() else { continue };
+    let mut by_model = Map::new();
+    let mut model_route = adapter.map(|_| Route {
+        reasoning_effort: None, options: Default::default(), ..selected.clone()
+    });
+    for row in source.get("models").and_then(Value::as_array).into_iter().flatten() {
+        let Some(m) = row.as_object() else { continue };
         if !ident(m.get("id")) {
             continue;
         }
@@ -247,10 +263,18 @@ pub fn options(cat: Option<&Value>, picked: Option<&Value>) -> Result<Option<Val
                 entry.1 = entry.1 && ok;
                 efforts.remove(&id);
                 defaults.remove(&id);
+                by_model.remove(&id);
             }
             None => {
                 positions.insert(id.clone(), ids.len());
                 ids.push((id.clone(), ok));
+                if ok && let (Some(adapter), Some(route)) = (adapter, model_route.as_mut()) {
+                    route.model.clone_from(&id);
+                    let options = adapter.catalog_options(route, row);
+                    if !options.is_empty() {
+                        by_model.insert(id.clone(), json!(options));
+                    }
+                }
                 if let Some(values) = m.get("reasoningEfforts").and_then(Value::as_array)
                     && values.iter().all(|value| ident(Some(value)))
                 {
@@ -292,6 +316,9 @@ pub fn options(cat: Option<&Value>, picked: Option<&Value>) -> Result<Option<Val
     }
     if !defaults.is_empty() {
         menu["default_reasoning_efforts"] = json!(defaults);
+    }
+    if !by_model.is_empty() {
+        menu["options_by_model"] = Value::Object(by_model);
     }
     Ok(Some(menu))
 }
@@ -602,6 +629,24 @@ mod tests {
         let gone = json!({"provider": "p", "model": "c", "mode": "cli"});
         assert!(options(Some(&cat), Some(&gone)).unwrap().is_none());
         assert!(options(Some(&cat), None).is_err());
+    }
+
+    #[test]
+    fn route_options_round_trip_without_changing_legacy_rows() {
+        let legacy = json!({"provider":"p","model":"m","mode":"cli"});
+        let old: Route = serde_json::from_value(legacy.clone()).unwrap();
+        assert!(old.options.is_empty());
+        assert_eq!(json!(&old), legacy);
+        let mut selected = legacy;
+        selected["options"] = json!({"serviceTier":"priority", "enabled":false});
+        let parsed = route(Some(&selected)).unwrap();
+        assert_eq!(route_value(&parsed), selected);
+        assert_eq!(serde_json::from_value::<Route>(selected.clone()).unwrap(), parsed);
+        assert_eq!(json!(parsed), selected);
+        for invalid in [json!("priority"), Value::Null, json!([])] {
+            selected["options"] = invalid;
+            assert!(route(Some(&selected)).is_err());
+        }
     }
 
     #[test]

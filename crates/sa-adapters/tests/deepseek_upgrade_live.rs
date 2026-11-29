@@ -51,6 +51,7 @@ async fn candidate_real_write_boundary_and_resume() {
                 provider: p["id"].as_str().unwrap().into(),
                 model: p["models"][0]["id"].as_str().unwrap().into(),
                 mode: "cli".into(),
+                options: Default::default(),
                 reasoning_effort: None,
             }
         });

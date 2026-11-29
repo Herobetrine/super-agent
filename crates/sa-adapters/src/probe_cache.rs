@@ -732,6 +732,9 @@ pub(crate) fn safe_models(models: &Value) -> Vec<Value> {
         .filter_map(|row| {
             let id = row["id"].as_str()?;
             let mut result = json!({"id": id, "label": row["label"].as_str().unwrap_or(id)});
+            if let Some(tiers) = crate::catalog::service_tier_metadata(row) {
+                result["service_tiers"] = tiers;
+            }
             for name in ["resolvedModel", "defaultReasoningEffort"] {
                 if let Some(value) = row[name].as_str() {
                     result[name] = json!(value);

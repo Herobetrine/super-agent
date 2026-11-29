@@ -49,6 +49,7 @@ fn setup(mode: &str, restricted: bool) -> (tempfile::TempDir, Sys, RunRequest) {
             provider: "fixture".into(),
             model: "m1".into(),
             mode: "cli".into(),
+            options: Default::default(),
             reasoning_effort: None,
         },
         profile: "full".into(),

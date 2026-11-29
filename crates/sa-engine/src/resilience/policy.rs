@@ -212,10 +212,8 @@ impl Policy {
             inner.transitions.push(HealthTransition {
                 agent: agent.to_owned(),
                 route: Route {
-                    provider: route.provider.clone(),
-                    model: route.model.clone(),
                     mode: b.mode.clone(),
-                    reasoning_effort: route.reasoning_effort.clone(),
+                    ..route.clone()
                 },
                 from,
                 to,
@@ -413,6 +411,7 @@ impl Policy {
                     provider: k.1.clone(),
                     model: k.2.clone(),
                     mode: b.mode.clone(),
+                    options: Default::default(),
                     reasoning_effort: None,
                 },
                 b.observed(now),
@@ -424,6 +423,7 @@ impl Policy {
                 provider: k.1.clone(),
                 model: k.2.clone(),
                 mode: b.mode.clone(),
+                options: Default::default(),
                 reasoning_effort: None,
             };
             Self::record(inner, &k.0, &route, &b, Some(change), now);
@@ -475,7 +475,7 @@ mod tests {
     fn native_exhaustion_stops_replay_and_rotation_without_hiding_overload() {
         let policy = Policy::new(ResilienceConfig::default(), ResilienceOptions::default());
         let route = Route { provider: "fixture".into(), model: "image-model".into(),
-            mode: "cli".into(), reasoning_effort: None };
+            mode: "cli".into(), options: Default::default(), reasoning_effort: None };
         let alternate = Route { model: "alternate".into(), ..route.clone() };
         let mut error = AdapterError::new(ErrorClass::Overloaded, "native overload");
         error.http_status = Some(503);

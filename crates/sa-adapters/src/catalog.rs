@@ -44,6 +44,23 @@ pub fn efforts(row: &Value) -> Vec<String> {
     out
 }
 
+pub(crate) fn service_tiers(row: &Value) -> Vec<String> {
+    let mut ids = Vec::new();
+    for tier in row["service_tiers"].as_array().into_iter().flatten() {
+        if let Some(id) = tier["id"].as_str().filter(|id| sa_store::providers::valid_model_id(id))
+            && !ids.iter().any(|known| known == id)
+        {
+            ids.push(id.to_owned());
+        }
+    }
+    ids
+}
+
+pub(crate) fn service_tier_metadata(row: &Value) -> Option<Value> {
+    row["service_tiers"].as_array()?;
+    Some(service_tiers(row).iter().map(|id| json!({"id": id})).collect())
+}
+
 /// Normalize provider metadata without guessing capabilities from model names.
 pub fn model(row: &Value) -> Option<Value> {
     let id = row["id"]
@@ -94,6 +111,9 @@ pub fn model(row: &Value) -> Option<Value> {
         .collect();
     out.insert("id".into(), json!(id));
     out.insert("label".into(), json!(label));
+    if let Some(tiers) = service_tier_metadata(row) {
+        out.insert("service_tiers".into(), tiers);
+    }
     if row["reasoningEfforts"].is_object() {
         out.insert(
             "reasoningEffortMapping".into(),
