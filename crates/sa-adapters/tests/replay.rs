@@ -691,6 +691,47 @@ async fn fake_output(script: &Path, args: &[&str], wire: &str) -> Output {
 }
 
 #[tokio::test]
+async fn codex_granular_requires_experimental_api() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("granular_without_capability.jsonl");
+    fs::copy(
+        transcripts().join("codex/granular_without_capability.jsonl"),
+        &script,
+    )
+    .unwrap();
+
+    for method in ["thread/start", "turn/start"] {
+        let wire: String = [
+            json!({"id":1,"method":"initialize","params":{"capabilities":{}}}),
+            json!({"method":"initialized","params":{}}),
+            json!({"id":2,"method":method,"params":{"approvalPolicy":{"granular":{
+                "sandbox_approval":false,"rules":false,"mcp_elicitations":true,
+                "request_permissions":false,"skill_approval":false
+            }}}}),
+        ]
+        .iter()
+        .map(|frame| format!("{frame}\n"))
+        .collect();
+        let output = fake_output(&script, &["app-server"], &wire).await;
+        assert!(output.status.success(), "{method}: {output:?}");
+        let frames: Vec<Value> = serde_json::Deserializer::from_slice(&output.stdout)
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            frames,
+            [
+                json!({"id":1,"result":{"userAgent":"replay-cli"}}),
+                json!({"id":2,"error":{"code":-32600,
+                    "message":"askForApproval.granular requires experimentalApi capability"
+                }}),
+            ],
+            "{method}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn replay_binds_named_response_and_rejects_notification_with_id() {
     let dir = tempfile::tempdir().unwrap();
     let script = dir.path().join("notification.jsonl");

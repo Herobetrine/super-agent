@@ -1,4 +1,4 @@
-{"expect":{"method":"initialize","params":{"clientInfo":{"name":"superagent_local"},"capabilities":{"experimentalApi":false,"optOutNotificationMethods":["turn/diff/updated"]}}}}
+{"expect":{"method":"initialize","params":{"clientInfo":{"name":"superagent_local"},"capabilities":{"experimentalApi":true,"optOutNotificationMethods":["turn/diff/updated"]}}}}
 {"respond":{"userAgent":"replay-cli"}}
 {"expect":{"method":"initialized","params":{},"notification":true}}
 {"expect":{"method":"thread/start","params":{"modelProvider":"openai","model":"codex-fixture","sandbox":"danger-full-access","approvalPolicy":{"granular":{"sandbox_approval":false,"rules":false,"mcp_elicitations":true,"request_permissions":false,"skill_approval":false}}}}}

@@ -104,6 +104,8 @@ fn replay(
     output: &mut impl Write,
     receipt: &mut impl Write,
 ) -> Result<u8> {
+    let codex = !rpc && args.iter().any(|arg| arg == "app-server");
+    let mut experimental_api = false;
     let mut requests = Vec::new();
     let mut input_uuids = std::collections::HashMap::new();
     let mut peer_id = None;
@@ -148,11 +150,32 @@ fn replay(
                         let pointer = pointer.as_str().context("absent requires a JSON pointer")?;
                         ensure!(actual.pointer(pointer).is_none(), "expected {pointer} to be absent, received {actual}");
                     }
-                    if let Some(id) = actual.get("id").filter(|id| !id.is_null()) {
-                        let method = actual["method"].as_str().map(str::to_owned);
-                        requests.push((method, id.clone()));
-                    }
                     writeln!(receipt, "{line_number}")?;
+                    if let Some(id) = actual.get("id").filter(|id| !id.is_null()) {
+                        let method = actual["method"].as_str();
+                        if codex {
+                            match method {
+                                Some("initialize") => {
+                                    experimental_api =
+                                        actual["params"]["capabilities"]["experimentalApi"] == true;
+                                }
+                                Some("thread/start" | "turn/start")
+                                    if !experimental_api
+                                        && actual["params"]["approvalPolicy"]
+                                            .get("granular")
+                                            .is_some() =>
+                                {
+                                    send(output, &json!({"id":id,"error":{
+                                        "code":-32600,
+                                        "message":"askForApproval.granular requires experimentalApi capability"
+                                    }}))?;
+                                    return Ok(Some(0));
+                                }
+                                _ => {}
+                            }
+                        }
+                        requests.push((method.map(str::to_owned), id.clone()));
+                    }
                 }
                 "expect_args" => {
                     let pair: [String; 2] = serde_json::from_value(value["pair"].clone())?;
