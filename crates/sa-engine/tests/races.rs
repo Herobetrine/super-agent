@@ -1,0 +1,639 @@
+//! Pin admission and commit order with fake adapter replies and journal checks.
+mod common;
+
+use common::{Ctx, Fx, Gate, payloads, quiet, script, send, t1_catalog, wire};
+use sa_engine::adapter::{AdapterError, ErrorClass};
+use sa_engine::{CancelJobError, EngineOptions, FollowOutcome};
+use serde_json::{Value, json};
+use std::time::Duration;
+use tokio::sync::{mpsc, oneshot};
+
+const LIMIT: Duration = Duration::from_secs(5);
+const FIRST: &str = "fixture follow one";
+const SECOND: &str = "fixture follow two";
+const QUESTION: &str = "Which fixture option?";
+
+fn options() -> EngineOptions {
+    EngineOptions {
+        receipt_window: Duration::from_secs(3600),
+        question_hold_limit: Duration::from_secs(3600),
+        ..quiet()
+    }
+}
+
+struct Call {
+    ctx: Ctx,
+    gate: Gate,
+    reply: oneshot::Sender<String>,
+}
+
+impl Call {
+    fn finish(self, text: &str) {
+        self.reply
+            .send(text.to_owned())
+            .expect("adapter awaiting reply");
+        self.gate.open();
+    }
+
+    fn receipts(&self) -> &[Value] {
+        items(&self.ctx.packet, "new_receipts")
+    }
+
+    fn question_notes(&self) -> Vec<&Value> {
+        items(&self.ctx.packet, "notes")
+            .iter()
+            .filter(|note| note.get("question").is_some())
+            .collect()
+    }
+}
+
+fn items<'a>(packet: &'a Value, key: &str) -> &'a [Value] {
+    packet
+        .get(key)
+        .map(|value| value.as_array().expect("packet array").as_slice())
+        .unwrap_or_default()
+}
+
+struct Race {
+    fx: Fx,
+    calls: mpsc::UnboundedReceiver<Call>,
+    ticket: i64,
+}
+
+impl Race {
+    async fn new(opts: EngineOptions) -> Self {
+        let (tx, calls) = mpsc::unbounded_channel();
+        let fx = Fx::with(
+            script(move |ctx| {
+                let tx = tx.clone();
+                async move {
+                    let gate = Gate::new();
+                    let cancel = ctx.cancel.clone();
+                    let (reply, result) = oneshot::channel();
+                    assert!(
+                        tx.send(Call {
+                            ctx,
+                            gate: gate.clone(),
+                            reply
+                        })
+                        .is_ok()
+                    );
+                    tokio::select! {
+                        () = gate.wait() => Ok(result.await.expect("reply before gate release")),
+                        () = cancel.cancelled() => Err(AdapterError::new(ErrorClass::Cancelled, "fixture cancelled")),
+                    }
+                }
+            }),
+            t1_catalog(),
+            opts,
+        );
+        // The startup tick admits only the initial root, so the tests own all
+        // subsequent passes until a restart.
+        let ticket = fx.begin(fx.params().profile("full")).await;
+        Self { fx, calls, ticket }
+    }
+
+    async fn receive(&mut self) -> Call {
+        tokio::time::timeout(LIMIT, self.calls.recv())
+            .await
+            .expect("expected adapter call")
+            .expect("adapter channel closed")
+    }
+
+    async fn next(&mut self) -> Call {
+        tokio::time::timeout(LIMIT, async {
+            loop {
+                if let Ok(call) = self.calls.try_recv() {
+                    return call;
+                }
+                self.fx.engine.step();
+                assert_eq!(self.fx.engine.fault(), None);
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("expected another admission")
+    }
+
+    async fn count(&self, sql: &str, expected: i64) {
+        // Observing a commit must not itself run another admission pass.
+        tokio::time::timeout(LIMIT, async {
+            while self.fx.int(sql) != expected {
+                assert_eq!(self.fx.engine.fault(), None);
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("expected {expected}, got {} for {sql}", self.fx.int(sql)));
+    }
+
+    async fn state(&self, job: i64, state: &str) {
+        self.count(
+            &format!("SELECT count(*) FROM jobs WHERE id={job} AND state='{state}'"),
+            1,
+        )
+        .await;
+    }
+
+    fn age_receipts(&self, older: f64, newer: f64) {
+        self.fx.engine.db().tx(|q| {
+            q.run("UPDATE receipts SET created=CASE WHEN id=(SELECT min(id) FROM receipts) THEN ?1 ELSE ?2 END", &[&older, &newer])
+        }).unwrap();
+    }
+
+    fn follow(&self, body: &str) -> FollowOutcome {
+        self.fx.engine.follow(self.ticket, body, false).unwrap()
+    }
+
+    fn root_admissions(&self) -> i64 {
+        self.fx.int("SELECT count(*) FROM events WHERE kind='turn.admitted' AND job=(SELECT id FROM jobs WHERE parent IS NULL)")
+    }
+
+    fn assert_released(&self, receipt: &Value) {
+        let id = receipt["id"].as_i64().unwrap();
+        assert_eq!(self.fx.int(&format!("SELECT count(*) FROM receipts WHERE id={id} AND delivered_turn IS NULL AND committed IS NULL AND disposed IS NULL")), 1);
+    }
+
+    fn assert_no_claims(&self) {
+        assert_eq!(self.fx.int("SELECT count(*) FROM receipts WHERE delivered_turn IS NOT NULL AND committed IS NULL"), 0);
+    }
+}
+
+fn complete(id: &str) -> String {
+    send(json!({"id":id,"wake":"complete","body":"fixture complete work"}))
+}
+
+fn ask() -> String {
+    wire(
+        "SA_ASK",
+        json!({"id":"fixture-option","question":QUESTION,"options":["one","two"]}),
+    )
+}
+
+async fn queue_at_receipt_wake(race: &mut Race) -> (i64, i64) {
+    let root = race.receive().await;
+    let root_id = root.ctx.job();
+    // Queue the head while the dispatch turn is running. Its commit reserves
+    // the next turn, and the child barrier still controls when it can start.
+    assert!(matches!(race.follow(FIRST), FollowOutcome::Queued { .. }));
+    root.finish(&complete("peer"));
+    race.state(root_id, "waiting").await;
+    let child = race.next().await;
+    assert_eq!(child.ctx.depth(), 1);
+    let child_id = child.ctx.job();
+    child.finish("fixture child done");
+    race.count("SELECT count(*) FROM receipts", 1).await;
+    assert_eq!(race.root_admissions(), 1);
+    assert_eq!(race.fx.int("SELECT count(*) FROM follow_queue"), 1);
+    (root_id, child_id)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn receipt_wake_and_two_follows_share_admission_one_head_at_a_time() {
+    let mut race = Race::new(options()).await;
+    let (root, child) = queue_at_receipt_wake(&mut race).await;
+    let FollowOutcome::Queued { id: tail } = race.follow(SECOND) else {
+        panic!("second follow must queue behind the reserved head");
+    };
+    assert_eq!(race.fx.engine.step(), 1);
+    let both = race.receive().await;
+    assert_eq!((both.ctx.job(), both.ctx.turn()), (root, 2));
+    assert_eq!(both.receipts().len(), 1);
+    assert_eq!(both.receipts()[0]["job"], child);
+    assert_eq!(items(&both.ctx.packet, "user_updates"), [json!(FIRST)]);
+    assert_eq!(
+        race.fx
+            .int("SELECT id FROM follow_queue WHERE state='queued'"),
+        tail
+    );
+    assert_eq!(race.fx.engine.step(), 0);
+    both.finish("fixture first review");
+
+    let next = race.next().await;
+    assert_eq!((next.ctx.job(), next.ctx.turn()), (root, 3));
+    assert!(next.receipts().is_empty());
+    assert_eq!(items(&next.ctx.packet, "user_updates"), [json!(SECOND)]);
+    next.finish("fixture second review");
+    race.state(root, "done").await;
+    assert_eq!(race.fx.engine.step(), 0);
+    assert_eq!(race.root_admissions(), 3);
+    assert_eq!(race.fx.int("SELECT count(*) FROM follow_queue"), 0);
+    assert_eq!(
+        payloads(
+            &race.fx,
+            "SELECT payload FROM events WHERE kind='user.follow' ORDER BY seq"
+        ),
+        [json!(FIRST), json!(SECOND)]
+    );
+    assert_eq!(
+        race.fx
+            .int("SELECT count(*) FROM receipts WHERE committed=1"),
+        1
+    );
+    race.fx.engine.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restart_replays_the_uncommitted_receipt_and_follow_once() {
+    let mut race = Race::new(options()).await;
+    let (root, child) = queue_at_receipt_wake(&mut race).await;
+    let original = race.next().await;
+    assert_eq!((original.ctx.job(), original.ctx.turn()), (root, 2));
+    assert_eq!(original.receipts().len(), 1);
+    assert_eq!(original.receipts()[0]["job"], child);
+    assert_eq!(items(&original.ctx.packet, "user_updates"), [json!(FIRST)]);
+    assert_eq!(
+        race.fx
+            .int("SELECT count(*) FROM receipts WHERE delivered_turn=2 AND committed IS NULL"),
+        1
+    );
+
+    race.fx.restart(options()).await;
+    race.assert_released(&original.receipts()[0]);
+    race.fx.engine.retry(root).unwrap();
+    race.fx.engine.start().unwrap();
+    let retry = race.next().await;
+    assert_eq!((retry.ctx.job(), retry.ctx.turn()), (root, 2));
+    assert_eq!(retry.receipts(), original.receipts());
+    assert_eq!(items(&retry.ctx.packet, "user_updates"), [json!(FIRST)]);
+    retry.finish("fixture retry committed");
+    race.state(root, "done").await;
+
+    assert!(matches!(race.follow(SECOND), FollowOutcome::Sent { .. }));
+    let later = race.next().await;
+    assert_eq!((later.ctx.job(), later.ctx.turn()), (root, 3));
+    assert!(later.receipts().is_empty());
+    assert_eq!(items(&later.ctx.packet, "user_updates"), [json!(SECOND)]);
+    later.finish("fixture later turn");
+    race.state(root, "done").await;
+    assert_eq!(race.root_admissions(), 4);
+    assert_eq!(
+        payloads(
+            &race.fx,
+            "SELECT payload FROM events WHERE kind='user.follow' ORDER BY seq"
+        ),
+        [json!(FIRST), json!(SECOND)]
+    );
+    assert_eq!(
+        race.fx
+            .int("SELECT count(*) FROM receipts WHERE committed=1"),
+        1
+    );
+    race.assert_no_claims();
+    assert_eq!(race.fx.engine.step(), 0);
+    race.fx.engine.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ending_the_nested_holder_escalates_once_without_transferring_to_root() {
+    let mut race = Race::new(options()).await;
+    let root = race.receive().await;
+    let root_id = root.ctx.job();
+    root.finish(&complete("holder"));
+    let child = race.next().await;
+    let child_id = child.ctx.job();
+    child.finish(&complete("asker"));
+    let grandchild = race.next().await;
+    assert_eq!(grandchild.ctx.depth(), 2);
+    let grandchild_id = grandchild.ctx.job();
+    grandchild.finish(&ask());
+    race.count(&format!("SELECT count(*) FROM questions WHERE job={grandchild_id} AND holder={child_id} AND state='pending'"), 1).await;
+    let question = race.fx.int("SELECT id FROM questions");
+    assert_eq!(race.fx.int("SELECT count(*) FROM mailbox m JOIN questions q ON q.holder_note=m.seq WHERE m.target=q.holder AND m.consumed_turn IS NULL"), 1);
+
+    // End the holder before the next admission can deliver its note. Subtree
+    // cancellation then withdraws the asker's own question.
+    assert_eq!(
+        race.fx
+            .engine
+            .cancel_job(child_id, Some("fixture holder stopped"))
+            .unwrap(),
+        [child_id, grandchild_id]
+    );
+    let review = race.next().await;
+    assert_eq!(review.ctx.job(), root_id);
+    assert_eq!(review.receipts().len(), 1);
+    assert_eq!(review.receipts()[0]["job"], child_id);
+    assert_eq!(review.receipts()[0]["state"], "cancelled");
+    assert!(review.question_notes().is_empty());
+    assert!(review.ctx.packet["open_question"].is_null());
+    review.finish("fixture root review");
+    race.state(root_id, "partial").await;
+
+    let events = payloads(
+        &race.fx,
+        "SELECT payload FROM events WHERE kind='question.escalated'",
+    );
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["question"], question);
+    assert_eq!(events[0]["by"], child_id);
+    assert_eq!(events[0]["cause"], "holder_ended");
+    assert_eq!(race.fx.int("SELECT count(*) FROM mailbox m JOIN jobs j ON j.id=m.target JOIN questions q ON q.holder_note=m.seq WHERE j.parent IS NULL"), 0);
+    assert_eq!(
+        race.fx.int(&format!(
+            "SELECT count(*) FROM receipts WHERE job={child_id}"
+        )),
+        1
+    );
+    assert_eq!(
+        race.fx
+            .int("SELECT count(*) FROM receipts WHERE committed=1"),
+        1
+    );
+    assert_eq!(race.root_admissions(), 2);
+    assert_eq!(race.fx.engine.step(), 0);
+    race.fx.engine.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_and_child_reply_commit_have_one_winner_in_either_order() {
+    for cancel_first in [true, false] {
+        let mut race = Race::new(options()).await;
+        let root = race.receive().await;
+        let root_id = root.ctx.job();
+        root.finish(&complete("racing-child"));
+        let child = race.next().await;
+        let child_id = child.ctx.job();
+        child.finish(&complete("leaf"));
+        let leaf = race.next().await;
+        let leaf_id = leaf.ctx.job();
+        leaf.finish("fixture leaf done");
+        let final_reply = race.next().await;
+        assert_eq!(final_reply.ctx.job(), child_id);
+        assert_eq!(final_reply.receipts().len(), 1);
+        assert_eq!(final_reply.receipts()[0]["job"], leaf_id);
+        assert_eq!(race.fx.int("SELECT count(*) FROM receipts WHERE delivered_turn IS NOT NULL AND committed IS NULL"), 1);
+
+        let state = if cancel_first {
+            assert_eq!(
+                race.fx
+                    .engine
+                    .cancel_job(child_id, Some("fixture stop"))
+                    .unwrap(),
+                [child_id]
+            );
+            assert!(final_reply.ctx.cancel.is_cancelled());
+            // The same gated reply is offered after the cancellation commit.
+            // The adapter may already have observed its cancellation token.
+            let _ = final_reply.reply.send("fixture final".into());
+            final_reply.gate.open();
+            "cancelled"
+        } else {
+            final_reply.finish("fixture final");
+            race.state(child_id, "done").await;
+            assert!(matches!(
+                race.fx.engine.cancel_job(child_id, Some("fixture stop")),
+                Err(CancelJobError::AlreadyEnded)
+            ));
+            "done"
+        };
+        race.state(child_id, state).await;
+        tokio::time::timeout(LIMIT, async {
+            while race.fx.engine.active_count() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("racing adapter must exit before checking the journal");
+        assert_eq!(race.fx.engine.fault(), None);
+        race.assert_no_claims();
+        let transitions = race.fx.all(&format!("SELECT kind FROM events WHERE job={child_id} AND (kind='cancelled' OR (kind='reply' AND json_extract(payload,'$.state')='done'))"));
+        assert_eq!(transitions.len(), 1);
+        assert_eq!(
+            transitions[0]["kind"],
+            if cancel_first { "cancelled" } else { "reply" }
+        );
+        assert_eq!(
+            race.fx.int(&format!(
+                "SELECT count(*) FROM receipts WHERE job={child_id}"
+            )),
+            1
+        );
+        let disposition = if cancel_first {
+            "delivered_turn IS NULL AND disposed='parent_ended'"
+        } else {
+            "committed=1 AND disposed IS NULL"
+        };
+        assert_eq!(
+            race.fx.int(&format!(
+                "SELECT count(*) FROM receipts WHERE job={leaf_id} AND {disposition}"
+            )),
+            1
+        );
+
+        let parent = race.next().await;
+        assert_eq!(parent.ctx.job(), root_id);
+        assert_eq!(parent.receipts().len(), 1);
+        assert_eq!(parent.receipts()[0]["job"], child_id);
+        assert_eq!(parent.receipts()[0]["state"], state);
+        let reports = items(&parent.ctx.packet, "reports");
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0]["state"], state);
+        if cancel_first {
+            assert_eq!(parent.receipts()[0]["by"], "user");
+            assert_eq!(parent.receipts()[0]["reason"], "fixture stop");
+        } else {
+            assert_eq!(reports[0]["result"], "fixture final");
+        }
+        parent.finish("fixture parent reviewed survivor");
+        race.state(root_id, if cancel_first { "partial" } else { "done" })
+            .await;
+        assert_eq!(
+            race.fx.int(&format!(
+                "SELECT count(*) FROM receipts WHERE job={child_id} AND committed=1"
+            )),
+            1
+        );
+        race.assert_no_claims();
+        assert_eq!(race.root_admissions(), 2);
+        assert_eq!(race.fx.engine.step(), 0);
+        race.fx.engine.close().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restart_of_stalled_holder_returns_claim_and_escalates_note_once() {
+    let mut race = Race::new(options()).await;
+    let root = race.receive().await;
+    let root_id = root.ctx.job();
+    root.finish(&format!(
+        "{}\n{}",
+        complete("done-peer"),
+        complete("asking-peer")
+    ));
+    let mut children = [race.next().await, race.next().await];
+    children.sort_by_key(|call| call.ctx.job());
+    let [done, asking] = children;
+    let done_id = done.ctx.job();
+    let asking_id = asking.ctx.job();
+    done.finish("fixture done peer");
+    asking.finish(&ask());
+    race.count("SELECT count(*) FROM receipts", 1).await;
+    race.count(
+        "SELECT count(*) FROM questions WHERE holder IS NOT NULL AND state='pending'",
+        1,
+    )
+    .await;
+    let question = race.fx.int("SELECT id FROM questions");
+    let note_seq = race.fx.int("SELECT holder_note FROM questions");
+    let stalled = race.next().await;
+    let turn = stalled.ctx.turn();
+    assert_eq!(stalled.ctx.job(), root_id);
+    assert_eq!(stalled.receipts().len(), 1);
+    assert_eq!(stalled.receipts()[0]["job"], done_id);
+    let notes = stalled.question_notes();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0]["question"], question);
+    assert_eq!(notes[0]["seq"], note_seq);
+    assert_eq!(
+        race.fx.int(&format!(
+            "SELECT consumed_turn FROM mailbox WHERE seq={note_seq}"
+        )),
+        turn
+    );
+
+    // Observe the release and retirement in the same recovery transaction.
+    // A retired note with a still-consumed claim would skip the release check.
+    race.fx
+        .engine
+        .db()
+        .tx(|q| {
+            q.conn().execute_batch(
+                "CREATE TABLE fixture_note_returns(seq INTEGER);
+            CREATE TRIGGER fixture_observe_note_return AFTER UPDATE OF consumed_turn ON mailbox
+            WHEN OLD.consumed_turn IS NOT NULL AND NEW.consumed_turn IS NULL
+            BEGIN INSERT INTO fixture_note_returns VALUES (NEW.seq); END;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    race.fx.restart(options()).await;
+    race.assert_released(&stalled.receipts()[0]);
+    assert_eq!(
+        race.fx.int("SELECT seq FROM fixture_note_returns"),
+        note_seq
+    );
+    assert_eq!(race.fx.int("SELECT count(*) FROM fixture_note_returns"), 1);
+    assert_eq!(
+        race.fx.int(&format!(
+            "SELECT count(*) FROM mailbox WHERE seq={note_seq}"
+        )),
+        0
+    );
+    assert_eq!(
+        race.fx
+            .int("SELECT count(*) FROM questions WHERE holder IS NULL AND state='pending'"),
+        1
+    );
+
+    race.fx.engine.retry(root_id).unwrap();
+    race.fx.engine.start().unwrap();
+    let retry = race.next().await;
+    assert_eq!((retry.ctx.job(), retry.ctx.turn()), (root_id, turn));
+    assert_eq!(retry.receipts(), stalled.receipts());
+    assert!(retry.question_notes().is_empty());
+    retry.finish("fixture resumed review");
+    race.state(root_id, "waiting").await;
+    assert_eq!(race.fx.engine.step(), 0);
+
+    // The question now has exactly one operator delivery via escalation.
+    let escalations = payloads(
+        &race.fx,
+        "SELECT payload FROM events WHERE kind='question.escalated'",
+    );
+    assert_eq!(escalations.len(), 1);
+    assert_eq!(escalations[0]["question"], question);
+    assert_eq!(escalations[0]["cause"], "holder_ended");
+    race.fx.engine.answer(question, "fixture answer").unwrap();
+    let answered = race.next().await;
+    assert_eq!(answered.ctx.job(), asking_id);
+    answered.finish("fixture asking peer done");
+    let later = race.next().await;
+    assert_eq!(later.ctx.job(), root_id);
+    assert_eq!(later.receipts().len(), 1);
+    assert_eq!(later.receipts()[0]["job"], asking_id);
+    assert!(later.question_notes().is_empty());
+    later.finish("fixture final review");
+    race.state(root_id, "done").await;
+    assert_eq!(
+        race.fx
+            .int("SELECT count(*) FROM receipts WHERE committed=1"),
+        2
+    );
+    assert_eq!(
+        race.fx
+            .int("SELECT count(*) FROM events WHERE kind='question.escalated'"),
+        1
+    );
+    race.assert_no_claims();
+    assert_eq!(race.root_admissions(), 4);
+    assert_eq!(race.fx.engine.step(), 0);
+    race.fx.engine.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inclusive_receipt_window_edge_wakes_once_with_the_inside_receipt() {
+    // The engine reads wall time internally. At this magnitude f64 rounds
+    // the cutoff to the same value across the pass, so the exact equality
+    // test does not depend on making two calls within the same millisecond.
+    let at = sa_engine::db::now();
+    let (window, edge) = [1_u64 << 62, 1_u64 << 63]
+        .into_iter()
+        .find_map(|seconds| {
+            let window = Duration::from_secs(seconds);
+            let seconds = window.as_secs_f64();
+            let edge = at - seconds;
+            (at - 30.0 - seconds == edge && at + 30.0 - seconds == edge).then_some((window, edge))
+        })
+        .expect("stable floating-point cutoff");
+    let mut race = Race::new(EngineOptions {
+        receipt_window: window,
+        ..options()
+    })
+    .await;
+    let root = race.receive().await;
+    let root_id = root.ctx.job();
+    // The third child keeps the all-settled wake path closed.
+    root.finish(&format!(
+        "{}\n{}\n{}",
+        complete("edge"),
+        complete("inside"),
+        send(json!({"id":"barrier","body":"fixture barrier"}))
+    ));
+    let mut children = [race.next().await, race.next().await, race.next().await];
+    children.sort_by_key(|call| call.ctx.job());
+    let [boundary, inside, barrier] = children;
+    let jobs = [boundary.ctx.job(), inside.ctx.job()];
+    boundary.finish("fixture boundary receipt");
+    race.count("SELECT count(*) FROM receipts", 1).await;
+    inside.finish("fixture inside receipt");
+    race.count("SELECT count(*) FROM receipts", 2).await;
+
+    race.age_receipts(edge.next_up(), edge.next_up());
+    assert_eq!(race.fx.engine.step(), 0);
+    assert_eq!(race.root_admissions(), 1);
+    race.age_receipts(edge, edge.next_up());
+    assert_eq!(race.fx.engine.step(), 1);
+    assert_eq!(sa_engine::db::now() - window.as_secs_f64(), edge);
+    let review = race.receive().await;
+    assert_eq!(review.ctx.job(), root_id);
+    assert_eq!(
+        review
+            .receipts()
+            .iter()
+            .map(|r| r["job"].as_i64().unwrap())
+            .collect::<Vec<_>>(),
+        jobs
+    );
+    review.finish("fixture cohort reviewed");
+    race.state(root_id, "waiting").await;
+    assert_eq!(
+        race.fx
+            .int("SELECT count(*) FROM receipts WHERE committed=1"),
+        2
+    );
+    assert_eq!(race.fx.engine.step(), 0);
+    assert_eq!(race.root_admissions(), 2);
+    assert!(!barrier.gate.is_open());
+    race.fx.engine.close().await;
+}
