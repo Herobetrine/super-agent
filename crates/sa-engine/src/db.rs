@@ -39,9 +39,18 @@ CREATE TABLE IF NOT EXISTS job_outcomes(job INTEGER PRIMARY KEY,turn INTEGER NOT
 CREATE TABLE IF NOT EXISTS bus_requests(parent INTEGER NOT NULL,request TEXT NOT NULL,tool TEXT NOT NULL,
   arguments TEXT NOT NULL,result TEXT NOT NULL,PRIMARY KEY(parent,request)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS bus_outputs(job INTEGER PRIMARY KEY,schema TEXT NOT NULL,turn INTEGER,payload TEXT);
+CREATE TABLE IF NOT EXISTS bus_output_staging(job INTEGER NOT NULL,turn INTEGER NOT NULL,payload TEXT NOT NULL,
+  PRIMARY KEY(job,turn)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS bus_waits(owner INTEGER NOT NULL,job INTEGER NOT NULL,delivered_turn INTEGER,PRIMARY KEY(owner,job)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS bus_observations(owner INTEGER NOT NULL,receipt INTEGER NOT NULL,delivered_turn INTEGER,
   committed INTEGER,PRIMARY KEY(owner,receipt)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS events_bus_activity ON events(ticket,job,seq)
+  WHERE kind IN ('native','job.progress','tool.started','tool.result');
+CREATE VIEW IF NOT EXISTS bus_grouped_jobs AS
+  WITH RECURSIVE members(owner,job) AS (
+    SELECT owner,job FROM bus_waits WHERE delivered_turn IS NULL
+    UNION ALL SELECT m.owner,f.original FROM members m JOIN job_failovers f ON f.replacement=m.job)
+  SELECT owner,job FROM members;
 CREATE VIEW IF NOT EXISTS bus_ready_waits AS SELECT w.owner,w.job FROM bus_waits w WHERE w.delivered_turn IS NULL
   AND NOT EXISTS(SELECT 1 FROM bus_waits m JOIN jobs j ON j.id=m.job WHERE m.owner=w.owner AND m.delivered_turn IS NULL
     AND j.state NOT IN ('done','partial','failed','cancelled'));
@@ -287,6 +296,10 @@ impl Q<'_> {
     }
 
     pub(crate) fn record_outcome(&self, who: Who, outcome: Option<&Value>) -> Result<()> {
+        // Both callers commit an accepted native reply in this transaction (including a stop/reply race).
+        self.run("UPDATE bus_outputs SET turn=s.turn,payload=s.payload FROM bus_output_staging s
+            WHERE bus_outputs.job=s.job AND s.job=? AND s.turn=?", &[&who.id,&who.turn])?;
+        self.run("DELETE FROM bus_output_staging WHERE job=? AND turn=?", &[&who.id,&who.turn])?;
         let structured = self.one("SELECT payload FROM bus_outputs WHERE job=? AND payload IS NOT NULL", &[&who.id])?;
         let mut combined = outcome.cloned();
         if let Some(row) = structured {
@@ -394,6 +407,7 @@ impl Q<'_> {
             self.run("UPDATE receipts SET committed=1 WHERE parent=? AND delivered_turn=? AND committed IS NULL",
                 &[&who.id, &who.turn])?;
         } else {
+            self.run("DELETE FROM bus_output_staging WHERE job=? AND turn=?", &[&who.id,&who.turn])?;
             self.run("UPDATE bus_waits SET delivered_turn=NULL WHERE owner=? AND delivered_turn=?", &[&who.id, &who.turn])?;
             self.run("UPDATE bus_observations SET delivered_turn=NULL WHERE owner=? AND delivered_turn=? AND committed IS NULL",
                 &[&who.id,&who.turn])?;
@@ -833,7 +847,7 @@ impl Q<'_> {
                     OR EXISTS(SELECT 1 FROM bus_observations WHERE owner=p.id AND delivered_turn IS NULL)
                     OR EXISTS(SELECT 1 FROM receipts r JOIN jobs c ON c.id=r.job
                     WHERE r.parent=p.id AND r.delivered_turn IS NULL AND r.disposed IS NULL AND c.wake_on='complete' AND r.created<=?
-                    AND NOT EXISTS(SELECT 1 FROM bus_waits WHERE owner=p.id AND job=c.id))) AND NOT EXISTS(SELECT 1 FROM questions a WHERE a.job=p.id AND a.state='pending' AND a.parked=1
+                    AND NOT EXISTS(SELECT 1 FROM bus_grouped_jobs WHERE owner=p.id AND job=c.id))) AND NOT EXISTS(SELECT 1 FROM questions a WHERE a.job=p.id AND a.state='pending' AND a.parked=1
                     AND (a.origin='platform' OR NOT EXISTS(SELECT 1 FROM follow_queue_status s WHERE s.job=p.id AND s.delivery_turn=p.turn+1)))) OR EXISTS(SELECT 1 FROM mailbox m JOIN events e ON e.seq=m.seq WHERE m.target=p.id AND m.consumed_turn IS NULL
             AND (NOT EXISTS(SELECT 1 FROM questions a WHERE a.job=p.id AND a.state='pending' AND a.origin='platform' AND a.parked=1)
               OR (m.source IS NULL AND json_extract(e.payload,'$.sender')='user'))))"

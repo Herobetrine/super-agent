@@ -30,7 +30,8 @@ impl Fixture {
                     let cancel = ctx.cancel.clone();
                     tx.send(Admission { ctx, finish }).unwrap_or_else(|_| panic!("open fixture"));
                     tokio::select! {
-                        r=reply=>Ok(r.expect("test supplies reply")),
+                        r=reply=>r.map_err(|_| sa_engine::adapter::AdapterError::new(
+                            sa_engine::adapter::ErrorClass::Protocol, "fixture executor failed")),
                         _=cancel.cancelled()=>Ok("stopped".into()),
                     }
                 }
@@ -99,7 +100,14 @@ async fn replay_pages_outputs_and_permissions_cross_real_turns() {
             .iter()
             .any(|h| h["id"] == "codex" && h["models"][0]["id"] == "review")
     );
-    let request = json!({"to":"claude","body":"produce result","client_request_id":"creation",
+    f.fx.engine.set_lead_routing(root.ctx.req.ticket, true).unwrap();
+    for (to, profile) in [("claude", "readonly"), ("acp", "full")] {
+        let reason = call(&lead, "delegate", json!({"to":to, "permission_profile":profile,
+            "body":"requires submit_output", "output_schema":true})).await.unwrap_err();
+        assert!(reason.starts_with("[invalid]") && reason.contains("submit_output"), "{reason}");
+    }
+    assert_eq!(f.fx.int("SELECT count(*) FROM jobs WHERE parent IS NOT NULL"), 0);
+    let request = json!({"to":"claude","permission_profile":"full","body":"produce result","client_request_id":"creation",
         "output_schema":{"type":"object","required":["items"],"properties":{"items":{"type":"array","items":{"type":"integer"}}}}});
     let child = call(&lead, "delegate", request.clone()).await.unwrap();
     let id = child["job"].as_i64().unwrap();
@@ -148,6 +156,8 @@ async fn replay_pages_outputs_and_permissions_cross_real_turns() {
             .unwrap()["accepted"],
         true
     );
+    assert_eq!(f.fx.int("SELECT count(*) FROM job_outcomes"), 0);
+    assert_eq!(f.fx.int("SELECT count(*) FROM bus_outputs WHERE payload IS NOT NULL"), 0);
     call(&peer, "publish", json!({"id":"validated","summary":"validated items"}))
         .await
         .unwrap();
@@ -229,6 +239,51 @@ async fn replay_pages_outputs_and_permissions_cross_real_turns() {
     last.finish.send("reviewed".into()).unwrap();
     f.fx.finish(1, "done").await;
     f.fx.engine.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_submission_cannot_overwrite_a_commit_or_leak_into_a_retry() {
+    for previous_commit in [false, true] {
+        let mut f = Fixture::start().await;
+        let (lead_turn, lead) = f.next().await;
+        let created = call(&lead, "delegate", json!({"to":"claude","body":"produce","output_schema":true})).await.unwrap();
+        let job = created["job"].as_i64().unwrap();
+        let (mut worker, mut peer) = f.next().await;
+        if previous_commit {
+            call(&peer, "submit_output", json!({"payload":"committed"})).await.unwrap();
+            call(&peer, "delegate", json!({"to":"deepseek","body":"check"})).await.unwrap();
+            worker.finish.send("awaiting check".into()).unwrap();
+            f.fx.until(|| f.fx.int("SELECT count(*) FROM bus_outputs WHERE payload IS NOT NULL") == 1).await;
+            let (checker, _) = f.next().await;
+            checker.finish.send("checked".into()).unwrap();
+            (worker, peer) = f.next().await;
+            assert_eq!(worker.ctx.job(), job);
+        }
+        call(&peer, "submit_output", json!({"payload":"uncommitted"})).await.unwrap();
+        assert_eq!(f.fx.int("SELECT count(*) FROM bus_output_staging"), 1);
+        drop(worker.finish);
+        f.fx.until(|| f.fx.int("SELECT count(*) FROM jobs WHERE state='failed'") == 1).await;
+        assert_eq!(f.fx.int("SELECT count(*) FROM bus_output_staging"), 0);
+        assert_eq!(f.fx.int("SELECT count(*) FROM bus_outputs WHERE json_extract(payload,'$')='committed'"),
+            i64::from(previous_commit));
+        let failed = call(&lead, "read_task", json!({"job":job})).await.unwrap();
+        assert_eq!(failed["items"][1]["state"], "failed");
+        assert_eq!(failed["items"][1]["reason"], "fixture executor failed");
+        lead_turn.finish.send("reviewed failure".into()).unwrap();
+        f.fx.finish(1, "partial").await;
+        f.fx.engine.retry(job).unwrap();
+        let (retry, _) = f.next().await;
+        assert_eq!(retry.ctx.job(), job);
+        retry.finish.send("finished without submitting".into()).unwrap();
+        let (reviewer, _) = f.next().await;
+        let report = reviewer.ctx.full_packet()["reports"].as_array().unwrap()
+            .iter().find(|r| r["id"] == job).unwrap().clone();
+        assert_eq!(report["outcome"]["payload"], if previous_commit { json!("committed") } else { Value::Null });
+        assert_eq!(f.fx.int("SELECT count(*) FROM receipts WHERE json_extract(outcome,'$.payload')='uncommitted'"), 0);
+        reviewer.finish.send("reviewed retry".into()).unwrap();
+        f.fx.finish(1, "done").await;
+        f.fx.engine.close().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

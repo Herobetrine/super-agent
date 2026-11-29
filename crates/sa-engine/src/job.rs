@@ -226,7 +226,7 @@ pub fn envelope(q: &Q, j: &JobCtx, harness_health: Value, native_images: impl Fn
         "SELECT j.id,j.agent AS sender,j.role,j.body AS assignment,j.state,j.result,f.replacement,o.turn AS outcome_turn,o.payload AS outcome,k.turn AS checks_turn,k.payload AS checks,j.turn AS child_turn,
         CASE WHEN j.state='cancelled' THEN (SELECT r.outcome FROM receipts r WHERE r.job=j.id AND r.turn=j.turn AND r.state='cancelled' ORDER BY r.id DESC LIMIT 1) END AS cancellation,
         EXISTS(SELECT 1 FROM receipts r WHERE r.parent=?1 AND r.delivered_turn IS NULL AND r.disposed IS NULL AND r.job=j.id
-          AND NOT EXISTS(SELECT 1 FROM bus_waits w WHERE w.owner=?1 AND w.job=j.id AND w.delivered_turn IS NULL)) AS fresh
+          AND NOT EXISTS(SELECT 1 FROM bus_grouped_jobs w WHERE w.owner=?1 AND w.job=j.id)) AS fresh
       FROM jobs j LEFT JOIN job_failovers f ON f.original=j.id LEFT JOIN job_outcomes o ON o.job=j.id LEFT JOIN job_checks k ON k.job=j.id WHERE j.parent=?1 AND (j.id>?2 OR fresh) ORDER BY j.id",
         &[&j.id, &floor],
     )? {
@@ -363,7 +363,7 @@ pub fn envelope(q: &Q, j: &JobCtx, harness_health: Value, native_images: impl Fn
         FROM receipts r LEFT JOIN events e ON e.seq=r.reply_seq
         WHERE r.id IN (SELECT pending.id FROM receipts pending WHERE pending.parent=?1
             AND pending.delivered_turn IS NULL AND pending.disposed IS NULL
-            AND NOT EXISTS(SELECT 1 FROM bus_waits WHERE owner=?1 AND job=pending.job AND delivered_turn IS NULL)
+            AND NOT EXISTS(SELECT 1 FROM bus_grouped_jobs WHERE owner=?1 AND job=pending.job)
             UNION ALL SELECT receipt FROM bus_observations WHERE owner=?1 AND delivered_turn IS NULL)
         ORDER BY r.job,r.id", &[&j.id])? {
         anyhow::ensure!(row["reply_seq"].is_null() || row["result"].is_string(), "missing receipt reply {}", row["id"]);

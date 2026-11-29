@@ -102,13 +102,10 @@ impl Handler {
             ensure!(!grant.revoked.is_cancelled(), "[forbidden] grant revoked");
             ensure!(q.live(caller.who())?, "[forbidden] inactive turn");
             q.run(
-                "UPDATE bus_outputs SET turn=?,payload=? WHERE job=?",
-                &[&caller.turn, &payload.to_string(), &caller.job],
+                "INSERT INTO bus_output_staging(job,turn,payload) VALUES(?,?,?)
+                 ON CONFLICT(job,turn) DO UPDATE SET payload=excluded.payload",
+                &[&caller.job, &caller.turn, &payload.to_string()],
             )?;
-            q.run("INSERT INTO job_outcomes(job,turn,payload) VALUES(?1,?2,json_object('payload',json(?3)))
-                ON CONFLICT(job) DO UPDATE SET turn=excluded.turn,payload=CASE
-                  WHEN job_outcomes.turn=excluded.turn THEN json_set(job_outcomes.payload,'$.payload',json(?3))
-                  ELSE excluded.payload END", &[&caller.job,&caller.turn,&payload.to_string()])?;
             Ok(json!({"accepted":true,"next":"Finish this turn to deliver the validated output."}))
         })
     }

@@ -578,6 +578,11 @@ async fn dispatch(turn: &Arc<Turn>, cmd: &Value, request: Option<&Value>) -> Res
             };
             candidate
         };
+        if request.is_some_and(|args| args.get("output_schema").is_some())
+            && !inner.child_mounts_bus(job, &candidate.to, &candidate.effective, candidate.selection.as_ref())
+        {
+            anyhow::bail!("[invalid] output_schema requires a child profile and route that mount submit_output");
+        }
         Ok::<_, anyhow::Error>(Continue(candidate))
     };
     let files = match inner.db.with(inspect)? {

@@ -276,6 +276,11 @@ pub struct Catalog {
 /// `cancel` fires they interrupt natively, then kill the process tree.
 pub trait Adapter: Send + Sync {
     fn agent(&self) -> &'static str;
+    /// Whether this harness exposes a supplied collaboration grant on this route and profile.
+    fn mounts_bus(&self, profile: &str, _route: &Route) -> bool {
+        crate::protocol::is_full(profile) && matches!(self.agent(), "codex" | "claude" | "deepseek")
+    }
+
     /// Without a route, declare the adapter's option keys and types. Model
     /// restrictions can remain unknown until a route has been probed.
     fn capabilities(&self, _route: Option<&Route>) -> AdapterCapabilities {
