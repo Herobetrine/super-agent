@@ -43,7 +43,11 @@ fn rejected(fx: &Fx) -> Vec<String> {
 async fn memos_reach_other_jobs_and_tickets_of_the_same_project_only() {
     let fx = Fx::new(
         script(|c| async move {
-            let goal = c.packet["goal"].as_str().unwrap_or_default().to_string();
+            let goal = if c.depth() == 0 {
+                &c.packet["goal"]
+            } else {
+                &c.packet["ticket_goal"]
+            };
             if goal != "fixture" {
                 return Ok("已查看".into());
             }

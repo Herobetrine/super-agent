@@ -43,6 +43,7 @@ const CONTROL: &[&str] = &[
     "scm_feedback",
     "scm_notice",
     "open_question",
+    "resolved_questions",
     "checks",
     "completion_checks",
     "prerequisites",
@@ -248,6 +249,8 @@ pub fn compact(
         "objective",
         "goal",
         "assignment",
+        "ticket_goal",
+        "ticket_objective",
         "autonomy",
         "project_knowledge",
         "checkpoint_context",
@@ -273,6 +276,9 @@ pub fn compact(
         .collect();
     let count = entries.len();
     for (i, (k, v, history)) in entries.into_iter().enumerate() {
+        if matches!(k, "ticket_goal" | "ticket_objective") && !out.contains_key("assignment") {
+            continue;
+        }
         let overhead = if history { 0 } else { k.len() + 5 };
         if let Some(part) = preview(v, (left / (count - i)).saturating_sub(overhead)) {
             left -= bytes(&part) + overhead;

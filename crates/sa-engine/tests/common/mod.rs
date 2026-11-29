@@ -6,15 +6,18 @@
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use sa_engine::adapter::{
-    AGENTS, Adapter, AdapterError, AdapterEvent, Catalog, EventSink, RunOutcome, RunRequest,
-    TurnHost,
+    AGENTS, Adapter, AdapterError, AdapterEvent, BusGrant, Catalog, EventSink, RunOutcome,
+    RunRequest, TurnHost,
 };
+use sa_engine::engine::Turn;
+use sa_engine::services::Bus;
 use sa_engine::{CreateParams, Engine, EngineOptions};
 use serde_json::{Map, Value, json};
+use std::collections::HashMap;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use tempfile::TempDir;
 use tokio::sync::watch;
@@ -69,6 +72,60 @@ impl Ctx {
             "native",
             json!({"type": "tool_result", "callId": "inspect", "status": "completed", "result": "checked fixture"}),
         );
+    }
+}
+
+/// Records grants and lets tests call the active turn without a transport.
+#[derive(Default)]
+pub struct FakeBus {
+    pub log: Mutex<Vec<String>>,
+    active: Mutex<HashMap<String, Weak<Turn>>>,
+}
+
+impl Bus for FakeBus {
+    fn grant(&self, ticket: i64, job: i64, turn: i64, agent: &str) -> Option<BusGrant> {
+        self.log
+            .lock()
+            .unwrap()
+            .push(format!("grant {ticket}/{job}/{turn}/{agent}"));
+        Some(BusGrant {
+            url: "http://127.0.0.1:1/mcp".into(),
+            token: format!("t{job}"),
+        })
+    }
+
+    fn bind_turn(&self, token: &str, turn: Weak<Turn>) {
+        self.active.lock().unwrap().insert(token.to_string(), turn);
+    }
+
+    fn revoke(&self, token: &str) {
+        self.active.lock().unwrap().remove(token);
+        self.log.lock().unwrap().push(format!("revoke {token}"));
+    }
+}
+
+impl FakeBus {
+    pub async fn try_invoke(
+        &self,
+        ctx: &Ctx,
+        tool: &str,
+        args: Value,
+        key: &str,
+    ) -> anyhow::Result<Value> {
+        let token = &ctx.req.bus.as_ref().unwrap().token;
+        let turn = self
+            .active
+            .lock()
+            .unwrap()
+            .get(token)
+            .unwrap()
+            .upgrade()
+            .unwrap();
+        turn.orchestrate(tool, &args, key, &ctx.cancel).await
+    }
+
+    pub async fn invoke(&self, ctx: &Ctx, tool: &str, args: Value, key: &str) -> Value {
+        self.try_invoke(ctx, tool, args, key).await.unwrap()
     }
 }
 

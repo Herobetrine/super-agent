@@ -358,12 +358,23 @@ pub fn envelope(q: &Q, j: &JobCtx, harness_health: Value, native_images: impl Fn
     m.insert("sender".into(), json!(j.sender));
     m.insert("role".into(), json!(j.role));
     m.insert("project".into(), t.get("cwd").cloned().unwrap_or(Value::Null));
-    m.insert("goal".into(), t.get("goal").cloned().unwrap_or(Value::Null));
+    let goal = t.get("goal").cloned().unwrap_or(Value::Null);
+    let has_ticket_objective = objective != goal;
+    if j.depth == 0 {
+        m.insert("goal".into(), goal.clone());
+    }
     m.insert("assignment".into(), json!(j.body));
+    if j.depth > 0 {
+        m.insert("ticket_goal".into(), goal);
+    }
     if let Some(contract) = q.one("SELECT schema FROM bus_outputs WHERE job=?", &[&j.id])? {
         m.insert("output_schema".into(), serde_json::from_str(str_of(&contract,"schema"))?);
     }
-    m.insert("objective".into(), objective);
+    if j.depth == 0 {
+        m.insert("objective".into(), objective);
+    } else if has_ticket_objective {
+        m.insert("ticket_objective".into(), objective);
+    }
     m.insert("previous_reply".into(), json!(j.result));
     // A job row is the current projection. A receipt is one immutable
     // transition, including multiple attempts at the same logical turn.

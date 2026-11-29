@@ -12,6 +12,61 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn object(value: Value) -> Map<String, Value> { value.as_object().unwrap().clone() }
 
+#[test]
+fn collaborator_delta_and_compaction_keep_assignment_order_and_complete_resolutions() {
+    let old = Baseline {
+        packet: object(json!({
+            "depth":1, "goal":"lead goal", "assignment":"check the artifact", "objective":"milestone",
+        })),
+        guide_sha256: digest("guide"),
+        snapshot_sha256: "fixture".into(),
+        reply: "prior reply".into(),
+        lazy_mcp_schemas: false,
+        needs_recovery: false,
+    };
+    let mut current = object(json!({
+        "depth":1, "assignment":"check the artifact", "ticket_goal":"lead goal",
+        "ticket_objective":"milestone",
+        "resolved_questions":[{"question":1,"from_job":3,"question_text":"Which option?",
+            "answer":"use option one","answered_by":"user","state":"answered"}],
+        "notes":[{"body":"large note ".repeat(1000)}],
+    }));
+    let dir = tempfile::tempdir().unwrap();
+    let compacted = sa_engine::context::compact(&current, "guide", dir.path(), 4096).unwrap();
+    assert!(compacted.get("full_context").is_some());
+    let (delta, _) = delivery::delta(&current, "guide", &old);
+    assert_eq!(
+        delta["context_delivery"]["removed_fields"],
+        json!(["goal", "objective"])
+    );
+    for view in [&delta, &compacted] {
+        let fields: Vec<_> = view
+            .keys()
+            .map(String::as_str)
+            .filter(|key| {
+                matches!(
+                    *key,
+                    "assignment" | "ticket_goal" | "ticket_objective" | "goal" | "objective"
+                )
+            })
+            .collect();
+        assert_eq!(fields, ["assignment", "ticket_goal", "ticket_objective"]);
+        assert_eq!(view["assignment"], current["assignment"]);
+        assert_eq!(view["ticket_goal"], current["ticket_goal"]);
+        assert_eq!(view["ticket_objective"], current["ticket_objective"]);
+        assert_eq!(view["resolved_questions"], current["resolved_questions"]);
+    }
+    let mut committed = old;
+    committed.packet = current.clone();
+    current.remove("resolved_questions");
+    let (after, _) = delivery::delta(&current, "guide", &committed);
+    assert!(!after.contains_key("resolved_questions"));
+    assert_eq!(
+        after["context_delivery"]["removed_fields"],
+        json!(["resolved_questions"])
+    );
+}
+
 struct TestExtensions(Mutex<Value>);
 
 impl Extensions for TestExtensions {

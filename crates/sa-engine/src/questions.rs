@@ -46,6 +46,34 @@ impl Q<'_> {
         Ok(())
     }
 
+    pub(crate) fn record_question_resolution(&self, question: i64, by_job: Option<i64>) -> Result<()> {
+        // Escalation clears the active holder. Its original delivery event
+        // still identifies the holder even after the mailbox entry is retired.
+        self.run(
+            "INSERT INTO question_resolutions(question,holder,by_job)
+             SELECT a.id,coalesce(a.holder,json_extract(e.payload,'$.job')),?2
+             FROM questions a LEFT JOIN events e ON e.seq=a.holder_note
+             WHERE a.id=?1 AND (a.holder IS NOT NULL OR e.seq IS NOT NULL)",
+            &[&question, &by_job],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn claim_question_resolutions(&self, who: Who) -> Result<Vec<Value>> {
+        self.run(
+            "UPDATE question_resolutions SET delivered_turn=? WHERE holder=?
+             AND delivered_turn IS NULL AND committed IS NULL",
+            &[&who.turn, &who.id],
+        )?;
+        Ok(self.all(
+            "SELECT a.id AS question,a.job AS from_job,a.question AS question_text,a.answer,
+                    coalesce(r.by_job,'user') AS answered_by,a.state
+             FROM question_resolutions r JOIN questions a ON a.id=r.question
+             WHERE r.holder=? AND r.delivered_turn=? AND r.committed IS NULL ORDER BY a.id",
+            &[&who.id, &who.turn],
+        )?.into_iter().map(Value::Object).collect())
+    }
+
     pub(crate) fn save_answer(
         &self,
         row: &Map<String, Value>,
@@ -65,6 +93,7 @@ impl Q<'_> {
             "UPDATE questions SET resolution_event=? WHERE id=?",
             &[&seq, &question],
         )?;
+        self.record_question_resolution(question, by.as_i64())?;
         Ok(())
     }
 

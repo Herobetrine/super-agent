@@ -299,7 +299,7 @@ pub fn manifest(role: Role, packet: &Map<String, Value>, selection: &Selection, 
             sources.push(json!({"key": "project_knowledge", "id": row["id"], "state": state, "reason": reason}));
         }
     }
-    for key in ["user_updates", "reports", "prerequisites", "notes", "files"] {
+    for key in ["user_updates", "reports", "prerequisites", "notes", "files", "resolved_questions"] {
         if let Some(rows) = packet.get(key).and_then(Value::as_array).filter(|r| !r.is_empty()) {
             sources.push(json!({"key": key, "count": rows.len(), "reason": "always_kept"}));
         }

@@ -18,6 +18,7 @@ const CURRENT: &[&str] = &[
     "selected_execution", "claude_route", "isolated_writers", "workspace",
     "harness_health", "recovery", "next_step", "scm_notice", "collaboration_preferences", "usage_budget",
     "requirements", "requirements_omitted", "new_receipts", "settled_wait",
+    "resolved_questions",
 ];
 const APPEND: &[&str] = &["notes", "user_updates", "mcp_results"];
 const DELTA_GUIDE: &str = "继续同一原生会话。context_delivery.mode=delta 时将本包合并到已确认上下文。未列字段沿用旧值，removed_fields 删除旧字段。array_modes 指定 append 追加、upsert 按 id（roster 按 job）更新。object_modes 指定逐字段合并并按其 removed_fields 删除子字段。其余字段整项替换。reports 只含变化项，不能据此认定其他任务消失。本轮新回执见 new_receipts，report_job 引用对应报告。若旧上下文已被压缩或缺失，先按 full_context 读取完整快照；读取失败应明确报告缺失并请求恢复完整上下文。";
@@ -316,9 +317,11 @@ pub fn delta(packet: &Map<String, Value>, guide: &str, old: &Baseline) -> (Map<S
             object_modes.insert(key.clone(), json!({"removed_fields":removed}));
             continue;
         }
-        let small_goal = matches!(key.as_str(), "goal" | "objective" | "assignment")
+        let small_goal = matches!(key.as_str(), "goal" | "objective" | "assignment" | "ticket_goal" | "ticket_objective")
             && stringify(value).len() <= 8192;
-        if CURRENT.contains(&key.as_str()) || small_goal {
+        let collaborator_assignment = key == "assignment"
+            && packet.get("depth").and_then(Value::as_i64).is_some_and(|depth| depth > 0);
+        if CURRENT.contains(&key.as_str()) || small_goal || collaborator_assignment {
             out.insert(key.clone(), value.clone());
             continue;
         }

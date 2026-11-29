@@ -1,38 +1,7 @@
 mod common;
 
 use common::*;
-use sa_engine::adapter::BusGrant;
-use sa_engine::services::Bus;
-use std::sync::{Arc, Mutex};
-
-/// Records grants and revocations; tokens are `t<job>`.
-#[derive(Default)]
-struct FakeBus {
-    log: Mutex<Vec<String>>,
-    active: Mutex<std::collections::HashMap<String,std::sync::Weak<sa_engine::engine::Turn>>>,
-}
-
-impl Bus for FakeBus {
-    fn grant(&self, ticket: i64, job: i64, turn: i64, agent: &str) -> Option<BusGrant> {
-        self.log.lock().unwrap().push(format!("grant {ticket}/{job}/{turn}/{agent}"));
-        Some(BusGrant { url: "http://127.0.0.1:1/mcp".into(), token: format!("t{job}") })
-    }
-    fn bind_turn(&self, token: &str, turn: std::sync::Weak<sa_engine::engine::Turn>) {
-        self.active.lock().unwrap().insert(token.to_string(),turn);
-    }
-    fn revoke(&self, token: &str) {
-        self.active.lock().unwrap().remove(token);
-        self.log.lock().unwrap().push(format!("revoke {token}"));
-    }
-}
-
-impl FakeBus {
-    async fn invoke(&self, ctx: &Ctx, tool: &str, args: serde_json::Value, key: &str) -> serde_json::Value {
-        let token = &ctx.req.bus.as_ref().unwrap().token;
-        let turn = self.active.lock().unwrap().get(token).unwrap().upgrade().unwrap();
-        turn.orchestrate(tool, &args, key, &ctx.cancel).await.unwrap()
-    }
-}
+use std::sync::Arc;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn delegate_wait_delivers_a_result_once_and_timeout_leaves_work_running() {

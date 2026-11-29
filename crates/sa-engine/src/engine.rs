@@ -2296,6 +2296,10 @@ impl Inner {
                     let id = receipt["id"].as_i64().expect("journal receipt id");
                     crate::orchestration::claim_receipt(q, job.who(), id)?;
                 }
+                let resolutions = q.claim_question_resolutions(job.who())?;
+                if !resolutions.is_empty() {
+                    packet.insert("resolved_questions".into(), Value::Array(resolutions));
+                }
                 // Keep the ordinary fresh-session envelope (previous reply,
                 // reports and outstanding work), including progress reported
                 // during the oversized attempt which never produced a reply.
