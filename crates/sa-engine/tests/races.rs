@@ -407,6 +407,80 @@ async fn escalated_question_resolution_replays_after_interruption_without_waking
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn question_resolution_backlog_is_claimed_in_order_within_the_wire_budget() {
+    const BUDGET: usize = 64 * 1024;
+    let mut race = Race::new(options()).await;
+    let root = race.receive().await;
+    let root_id = root.ctx.job();
+    root.finish(&complete("asker"));
+    let child = race.next().await;
+    let child_id = child.ctx.job();
+    child.finish("fixture child done");
+    let initial_review = race.next().await;
+    assert_eq!(initial_review.ctx.job(), root_id);
+    initial_review.finish("fixture reviewed");
+    race.state(root_id, "done").await;
+
+    // Seed closed historical questions without adding any synthetic wake source.
+    let mut expected = Vec::new();
+    race.fx.engine.db().tx(|q| {
+        for id in 1..=6_i64 {
+            let answer = format!("{id} {}", "\u{0001}界".repeat(1999));
+            q.run("INSERT INTO questions(id,ticket,job,turn,msgkey,question,state,answer,asked,closed,holder)
+                   VALUES(?,?,?,1,'fixture',?,'answered',?,0,0,?)",
+                  &[&id, &race.ticket, &child_id, &QUESTION, &answer, &root_id])?;
+            q.run("INSERT INTO question_resolutions(question,holder) VALUES(?,?)", &[&id,&root_id])?;
+            expected.push(json!({"question":id,"from_job":child_id,"question_text":QUESTION,
+                "answer":answer,"answered_by":"user","state":"answered"}));
+        }
+        Ok(())
+    }).unwrap();
+    assert!(serde_json::to_vec(&expected).unwrap().len() > BUDGET);
+    assert_eq!(race.fx.engine.step(), 0);
+
+    assert!(matches!(race.follow(FIRST), FollowOutcome::Sent { .. }));
+    let first = race.next().await;
+    let batch = items(&first.ctx.packet, "resolved_questions");
+    let split = batch.len();
+    assert!((1..expected.len()).contains(&split));
+    assert_eq!(batch, &expected[..split]);
+    assert!(serde_json::to_vec(batch).unwrap().len() <= BUDGET);
+    assert!(serde_json::to_vec(&expected[..=split]).unwrap().len() > BUDGET);
+    first.finish("fixture reviewed the first batch");
+    race.state(root_id, "done").await;
+    assert_eq!(
+        race.fx
+            .int("SELECT count(*) FROM question_resolutions WHERE committed=1"),
+        split as i64
+    );
+    assert_eq!(race.fx.int("SELECT count(*) FROM question_resolutions WHERE delivered_turn IS NULL AND committed IS NULL"), (expected.len() - split) as i64);
+    assert_eq!(race.fx.engine.step(), 0);
+
+    assert!(matches!(race.follow(SECOND), FollowOutcome::Sent { .. }));
+    let second = race.next().await;
+    let batch = items(&second.ctx.packet, "resolved_questions");
+    assert_eq!(batch, &expected[split..]);
+    assert!(serde_json::to_vec(batch).unwrap().len() <= BUDGET);
+    second.finish("fixture reviewed the remaining resolutions");
+    race.state(root_id, "done").await;
+    assert_eq!(
+        race.fx
+            .int("SELECT count(*) FROM question_resolutions WHERE committed=1"),
+        expected.len() as i64
+    );
+
+    assert!(matches!(
+        race.follow("fixture verify delivery"),
+        FollowOutcome::Sent { .. }
+    ));
+    let third = race.next().await;
+    assert!(items(&third.ctx.packet, "resolved_questions").is_empty());
+    third.finish("fixture verified no replay");
+    race.state(root_id, "done").await;
+    race.fx.engine.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn answers_while_held_reach_the_holder_with_the_correct_answerer() {
     for by_user in [false, true] {
         let mut race = Race::new(options()).await;

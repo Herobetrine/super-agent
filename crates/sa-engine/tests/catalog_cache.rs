@@ -284,6 +284,111 @@ async fn cold_selected_leads_use_a_matching_cache_or_join_the_refresh_before_pro
     }
 }
 
+#[tokio::test]
+async fn selected_admission_revalidates_a_revision_changed_during_discovery() {
+    let _fixture = FIXTURES.read().await;
+    for removed in [false, true] {
+        let mut fx = fixture();
+        let original = Slow::new(&fx, "codex", false, Duration::ZERO);
+        original.gate.open();
+        reopen(&mut fx, std::slice::from_ref(&original)).await;
+        fx.engine.request_catalog("codex", true).await.unwrap();
+        let mut params = fx.params();
+        params.selections =
+            Some(json!({"codex":{"provider":"test-local","model":"review","mode":"cli"}}));
+        let ticket = fx.create(params).await;
+
+        let slow = Slow::new(&fx, "codex", false, Duration::ZERO);
+        slow.revision.store(1, SeqCst);
+        reopen(&mut fx, std::slice::from_ref(&slow)).await;
+        let (_, stale) = fx.engine.catalog_updates("codex", true);
+        fx.until(|| slow.full_polls.load(SeqCst) == 1).await;
+        fx.engine.start().unwrap();
+        fx.until(|| slow.full_polls.load(SeqCst) > 1 || slow.selected.load(SeqCst) > 0)
+            .await;
+        assert_eq!(slow.selected.load(SeqCst), 0);
+
+        let mut latest = t1_catalog();
+        if removed {
+            latest["default"]["model"] = json!("other-model");
+            latest["providers"][0]["models"] = json!([{"id":"other-model"}]);
+        }
+        let started = Gate::new();
+        let release = Gate::new();
+        fx.shared.set_catalog(Arc::new({
+            let (started, release) = (started.clone(), release.clone());
+            move || {
+                let (started, release, latest) = (started.clone(), release.clone(), latest.clone());
+                Box::pin(async move {
+                    started.open();
+                    release.wait().await;
+                    Ok(latest)
+                })
+            }
+        }));
+        slow.revision.store(2, SeqCst);
+        slow.gate.open();
+        let stale = stale.unwrap().await.unwrap();
+        assert_eq!(stale["generation"], 1);
+        assert!(
+            stale["providers"][0]["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|model| model["id"] == "review")
+        );
+        fx.until(|| started.is_open() || fx.shared.count(|_| true) > 0)
+            .await;
+        assert!(started.is_open(), "admission must discover the new revision");
+        assert_eq!(slow.full.load(SeqCst), 2);
+        assert_eq!(
+            fx.int("SELECT count(*) FROM events WHERE kind='route.requested'"),
+            0
+        );
+        release.open();
+
+        if removed {
+            fx.until(|| {
+                fx.int("SELECT count(*) FROM events WHERE kind='turn.retry_scheduled'") == 1
+                    || fx.shared.count(|_| true) > 0
+            })
+            .await;
+            assert_eq!(
+                fx.int("SELECT count(*) FROM events WHERE kind='route.requested'"),
+                0
+            );
+            assert_eq!(
+                fx.int("SELECT count(*) FROM events WHERE kind='turn.retry_scheduled'"),
+                1
+            );
+            assert_eq!(fx.shared.count(|_| true), 0);
+        } else {
+            fx.finish(ticket, "done").await;
+            assert_eq!(
+                fx.shared.calls(|c| Some(c.req.route.model.clone())),
+                ["review"]
+            );
+            assert_eq!(
+                fx.int("SELECT turn FROM events WHERE kind='route.requested'"),
+                1
+            );
+            assert_eq!(
+                fx.int("SELECT count(*) FROM events WHERE kind='turn.retry_scheduled'"),
+                0
+            );
+            assert_eq!(slow.selected.load(SeqCst), 0);
+        }
+        assert_eq!(slow.full.load(SeqCst), 2);
+        assert_eq!(
+            fx.int(
+                "SELECT json_extract(value,'$.generation') FROM catalog_cache WHERE agent='codex'"
+            ),
+            2
+        );
+        fx.engine.close().await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unknown_default_waits_for_only_its_own_shared_discovery() {
     let _fixture = FIXTURES.write().await;

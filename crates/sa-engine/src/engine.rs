@@ -2609,16 +2609,57 @@ impl Inner {
         Some(shared)
     }
 
+    async fn await_admission_catalog(
+        self: &Arc<Self>,
+        turn: &Turn,
+        mut refresh: CatalogFuture,
+    ) -> Result<Result<Value, String>, TurnError> {
+        let name = &turn.job.agent;
+        let Some(adapter) = self.adapters.get(name) else {
+            return Ok(Err("执行端不可用".into()));
+        };
+        loop {
+            let revision = adapter.catalog_revision();
+            let result = tokio::select! {
+                _ = turn.cancel.cancelled() => return Err(anyhow!("任务已中止").into()),
+                result = refresh => result,
+            };
+            let current = adapter.catalog_revision();
+            match result {
+                Ok(_) => {
+                    // The flight publishes its fingerprinted entry before
+                    // returning. Use only a catalog of the current revision.
+                    let cache = lock(&self.catalog_cache);
+                    if let Some(entry) = cache
+                        .get(name)
+                        .filter(|e| e.fingerprint == catalog_fingerprint(&current, &e.value))
+                    {
+                        return Ok(Ok(entry.value.clone()));
+                    }
+                }
+                Err(error) if current == revision => return Ok(Err(error)),
+                Err(_) => {}
+            }
+            // A configuration edit made the completed probe obsolete.
+            refresh = self.catalog(name);
+        }
+    }
+
     async fn selected_admission_catalog(
         self: &Arc<Self>,
         turn: &Turn,
         selection: &Value,
-        mut route: Route,
+        route: Route,
         refresh: Option<CatalogFuture>,
     ) -> Result<Value, TurnError> {
         let name = &turn.job.agent;
-        let refresh = refresh.or_else(|| {
-            let key = CatalogKey::Full(name.clone(), self.adapters.get(name)?.catalog_revision());
+        let probe_error = |message| route_error(crate::resilience::CODE_ROUTE_PROBE_FAILED, message);
+        let adapter = self
+            .adapters
+            .get(name)
+            .ok_or_else(|| probe_error(UNAVAILABLE.into()))?;
+        let mut refresh = refresh.or_else(|| {
+            let key = CatalogKey::Full(name.clone(), adapter.catalog_revision());
             lock(&self.catalogs).get(&key).cloned()
         });
         // A full flight publishes its cache entry before leaving the flight
@@ -2629,33 +2670,43 @@ impl Inner {
         }
         // The local catalog is provisional. Finish the current discovery
         // before starting a standalone probe on a cache miss.
-        let discovered = if let Some(refresh) = refresh {
-            let result = tokio::select! {
-                _ = turn.cancel.cancelled() => return Err(anyhow!("任务已中止").into()),
-                result = refresh => result,
-            };
-            match result {
-                Ok(cat) if matches!(p::options(Some(&cat), Some(selection)), Ok(Some(_))) => {
-                    return Ok(cat);
+        loop {
+            let discovered = if let Some(flight) = refresh.take() {
+                match self.await_admission_catalog(turn, flight).await? {
+                    Ok(cat) if matches!(p::options(Some(&cat), Some(selection)), Ok(Some(_))) => {
+                        return Ok(cat);
+                    }
+                    other => Some(other),
                 }
-                other => Some(other),
+            } else {
+                None
+            };
+
+            // Exact-route probes can refine a complete catalog. Adapters
+            // without one use the full result from the current revision.
+            let revision = adapter.catalog_revision();
+            let mut probe_route = route.clone();
+            if !probe_route.options.is_empty() {
+                let _ = self.sanitize_stored_options(name, &mut probe_route);
             }
-        } else {
-            None
-        };
-        // Preserve exact-route discovery for adapters that support it. For
-        // others a completed full flight already provides their probe result.
-        if !route.options.is_empty() {
-            let _ = self.sanitize_stored_options(name, &mut route);
+            let catalog = match self.selected_catalog_request(name, probe_route) {
+                Some(probe) => probe.await,
+                None => {
+                    let full = match discovered {
+                        Some(result) => result,
+                        None => {
+                            self.await_admission_catalog(turn, self.catalog(name))
+                                .await?
+                        }
+                    };
+                    return full.map_err(probe_error);
+                }
+            };
+            if revision == adapter.catalog_revision() {
+                return catalog.map_err(probe_error);
+            }
+            refresh = Some(self.catalog(name));
         }
-        let catalog = match self.selected_catalog_request(name, route) {
-            Some(probe) => probe.await,
-            None => match discovered {
-                Some(result) => result,
-                None => self.catalog(name).await,
-            },
-        };
-        catalog.map_err(|message| route_error(crate::resilience::CODE_ROUTE_PROBE_FAILED, message))
     }
 
     /// `snapshot(cwd, names)` (S:144-174).
@@ -3311,7 +3362,7 @@ impl Inner {
                 Some(pair) => pair,
                 None => {
                     let future = own_refresh.unwrap_or_else(|| self.catalog(&job.agent));
-                    let cat = future.await.map_err(probe_error)?;
+                    let cat = self.await_admission_catalog(turn, future).await?.map_err(probe_error)?;
                     let picked = pick(&job.agent, Some(&cat));
                     (cat, picked)
                 }
