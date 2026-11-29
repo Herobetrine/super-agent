@@ -44,7 +44,7 @@ pub struct OptionDescriptor {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub enum OptionKind {
     Select { values: Vec<String>, default: Option<String> },
-    Bool { default: bool },
+    Bool { default: bool, can_enable: bool },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -71,6 +71,9 @@ impl AdapterCapabilities {
         let descriptor = self.options.iter().find(|option| option.key == key)
             .ok_or_else(|| RouteOptionError::Unknown(key.into()))?;
         match (&descriptor.kind, value) {
+            (OptionKind::Bool { can_enable: false, .. }, Value::Bool(true)) => {
+                Err(RouteOptionError::DisallowedValue(key.into()))
+            }
             (OptionKind::Bool { .. }, Value::Bool(_)) => Ok(()),
             (OptionKind::Select { values, .. }, Value::String(s)) if values.contains(s) => Ok(()),
             (OptionKind::Select { .. }, Value::String(_)) => Err(RouteOptionError::DisallowedValue(key.into())),

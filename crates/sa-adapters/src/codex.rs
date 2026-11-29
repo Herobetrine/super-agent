@@ -210,18 +210,16 @@ impl Adapter for Codex {
             native_images: true,
             ..Default::default()
         };
-        if route.is_none_or(|r| r.mode == "cli") {
+        if let Some(route) = route.filter(|r| r.mode == "cli") {
+            let customs = custom::snapshot(&self.registry, "codex");
+            let values = codex_config::cached_service_tiers(&self.sys, &self.probes, &customs, route);
+            if values.is_empty() {
+                return caps;
+            }
             caps.options.push(OptionDescriptor {
                 key: "serviceTier".into(),
                 label: "服务等级".into(),
-                kind: OptionKind::Select {
-                    // Omitting serviceTier selects the model's default tier. Every
-                    // model in the Codex catalog lists only "priority" (shown as Fast);
-                    // "default" and "fast" are labels, not wire values. Per-model tiers
-                    // from the catalog's service_tiers are a follow-up.
-                    values: vec!["priority".to_string()],
-                    default: None,
-                },
+                kind: OptionKind::Select { values, default: None },
             });
         }
         caps

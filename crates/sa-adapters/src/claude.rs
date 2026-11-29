@@ -61,6 +61,30 @@ impl Claude {
         let probes = ProbeCache::new(sys.data_dir.as_deref());
         Self { sys, registry, efficiency, probes }
     }
+
+    fn supports_ultracode(&self, route: &Route) -> bool {
+        let customs = custom::snapshot(&self.registry, "claude");
+        let exe = executable(&self.sys);
+        let key = probe_key(&self.sys, exe.as_deref(), &customs);
+        let probes = Probes::new(&self.probes, &key, true);
+        // Resolve aliases and gateway members exactly as in the published catalog.
+        // Offline discovery only reads local configuration and completed probes.
+        let cached = async {
+            let mut d = discover_with(
+                &self.sys, exe, &CancellationToken::new(), false, Some(&probes), Some(route),
+            ).await.ok()?;
+            if customs.iter().any(|provider| provider.route_id() == route.provider) {
+                let _ = custom::refresh_with(&mut d.catalog, &customs, &self.sys, Some(route), |provider| {
+                    std::future::ready(probes.read(&custom_probe_slot(&provider.route_id()))
+                        .map(|models| (models, None)).ok_or_else(|| anyhow::anyhow!(CACHED_FAILURE)))
+                }).await;
+            }
+            let provider = d.catalog["providers"].as_array()?.iter().find(|p| p["id"] == route.provider)?;
+            let model = provider["models"].as_array()?.iter().find(|m| m["id"] == route.model)?;
+            Some(model["reasoningEfforts"].as_array()?.iter().any(|level| level == "xhigh"))
+        };
+        cached.now_or_never().flatten().unwrap_or(false)
+    }
 }
 
 pub(crate) fn native_file(sys: &Sys) -> PathBuf {
@@ -311,7 +335,7 @@ async fn discover_official(
     sys: &Sys, exe: Option<&PathBuf>, cancel: &CancellationToken, probes: Option<&Probes<'_>>,
     optional: bool,
 ) -> Record {
-    let Some(probes) = probes.filter(|_| exe.is_some()) else {
+    let Some(probes) = probes else {
         return first_party(sys, exe, cancel).await;
     };
     if let Some(models) = probes.read::<OfficialModels>(OFFICIAL_SLOT) {
@@ -322,6 +346,9 @@ async fn discover_official(
         record.models = models.models;
         record.model_info = models.model_info;
         return record;
+    }
+    if exe.is_none() {
+        return official_record();
     }
     if probes.failure_is_fresh(OFFICIAL_SLOT, optional) {
         let mut record = official_record();
@@ -346,6 +373,7 @@ type ModelCache = AsyncMutex<HashMap<(String, String, String), ModelProbe>>;
 
 struct DiscoveryProbes<'a> {
     http: ModelCache,
+    online: bool,
     reusable: Option<&'a Probes<'a>>,
     selected: Option<&'a Route>,
     routed_member: Option<&'a str>,
@@ -359,7 +387,7 @@ impl DiscoveryProbes<'_> {
         if let Some(models) = self.reusable.and_then(|cache| cache.read(slot)) {
             return Ok((models, None));
         }
-        if self.reusable.is_some_and(|cache| cache.failure_is_fresh(slot, optional)) {
+        if !self.online || self.reusable.is_some_and(|cache| cache.failure_is_fresh(slot, optional)) {
             return Err(CACHED_FAILURE.into());
         }
         let auth = auth.to_string();
@@ -757,10 +785,11 @@ async fn discover_with(
         sys, exe.as_ref().filter(|_| online), cancel, reusable, optional_official,
     ).shared();
     let cache = DiscoveryProbes {
-        http: AsyncMutex::default(), reusable, selected, routed_member,
+        http: AsyncMutex::default(), online, reusable, selected, routed_member,
     };
+    let cache = (online || reusable.is_some()).then_some(&cache);
     let records = join_all(sources.into_iter().map(|(record, config, uses_official)| {
-        let (cache, official) = (online.then_some(&cache), official_probe.clone());
+        let official = official_probe.clone();
         async move {
             let Some((cfg, meta)) = config else {
                 return record;
@@ -778,7 +807,7 @@ async fn discover_with(
         }
     }));
     let meta = json!({});
-    let native = make_record(native_record, &cfg, &meta, online.then_some(&cache), cancel);
+    let native = make_record(native_record, &cfg, &meta, cache, cancel);
     let (official, mut records, mut native) =
         tokio::join!(official_probe.clone(), records, native,);
     drop(official_probe);
@@ -796,7 +825,7 @@ async fn discover_with(
             }
         };
         if let Some((record, cfg)) = gateway_source {
-            let mut rec = make_record(record, &cfg, &meta, online.then_some(&cache), cancel).await;
+            let mut rec = make_record(record, &cfg, &meta, cache, cancel).await;
             enrich(&mut rec);
             records.push(rec);
         } else {
@@ -945,7 +974,10 @@ impl Adapter for Claude {
             caps.options.push(OptionDescriptor {
                 key: "ultracode".into(),
                 label: "Ultracode".into(),
-                kind: OptionKind::Bool { default: false },
+                kind: OptionKind::Bool {
+                    default: false,
+                    can_enable: route.is_some_and(|r| self.supports_ultracode(r)),
+                },
             });
         }
         caps
@@ -1038,22 +1070,11 @@ impl Adapter for Claude {
 }
 
 fn add_turn_options(args: &mut Vec<String>, route: &Route, mut settings: Value) {
-    let ultracode = route.options.get("ultracode").and_then(Value::as_bool);
-    match (&route.reasoning_effort, ultracode) {
-        // --effort ultracode also sets xhigh, so it is used only without an
-        // explicitly selected effort.
-        (None, Some(true)) => args.extend(["--effort".into(), "ultracode".into()]),
-        (effort, choice) => {
-            if let Some(effort) = effort {
-                args.extend(["--effort".into(), effort.clone()]);
-            }
-            // Flag settings outrank user and project settings: true keeps a
-            // selected effort, and false turns off an ultracode that the
-            // user's own settings would otherwise enable.
-            if let Some(on) = choice {
-                settings["ultracode"] = json!(on);
-            }
-        }
+    if let Some(effort) = &route.reasoning_effort {
+        args.extend(["--effort".into(), effort.clone()]);
+    }
+    if let Some(on) = route.options.get("ultracode").and_then(Value::as_bool) {
+        settings["ultracode"] = json!(on);
     }
     if settings.as_object().is_some_and(|fields| !fields.is_empty()) {
         args.extend(["--settings".into(), settings.to_string()]);
@@ -1644,7 +1665,7 @@ mod option_tests {
 
     #[test]
     fn ultracode_choices_reach_the_cli_flags_and_settings() {
-        assert_eq!(turn_args(None, Some(true)), ["--effort", "ultracode"]);
+        assert_eq!(turn_args(None, Some(true)), ["--settings", r#"{"ultracode":true}"#]);
         assert_eq!(
             turn_args(Some("high"), Some(true)),
             ["--effort", "high", "--settings", r#"{"ultracode":true}"#]

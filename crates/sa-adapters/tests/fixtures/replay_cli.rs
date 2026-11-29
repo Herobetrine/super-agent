@@ -41,7 +41,10 @@ fn probe(
     output: &mut impl Write,
 ) -> Result<Option<&'static str>> {
     let kind = if args == ["debug", "models"] {
-        send(output, &json!({"models":[{"slug":"codex-fixture"}]}))?;
+        send(output, &json!({"models":[
+            {"slug":"codex-fixture","service_tiers":[{"id":"priority"}]},
+            {"slug":"codex-plain"}
+        ]}))?;
         "codex-models"
     } else if args.last().is_some_and(|arg| arg == "models")
         && args.first().is_some_and(|arg| arg == "--settings")
@@ -65,7 +68,10 @@ fn probe(
         send(
             output,
             &json!({"type":"control_response","response":{"request_id":"catalog","subtype":"success",
-                "response":{"models":[{"value":"claude-fixture","displayName":"Fixture Claude"}]}}}),
+                "response":{"models":[
+                    {"value":"claude-fixture","displayName":"Fixture Claude","supportedEffortLevels":["high","xhigh"]},
+                    {"value":"claude-plain","supportedEffortLevels":["high"]}
+                ]}}}),
         )?;
         "claude-initialize"
     } else {

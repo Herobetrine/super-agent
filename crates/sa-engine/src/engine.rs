@@ -419,6 +419,33 @@ impl Engine {
         Ok(selections)
     }
 
+    fn creation_routes(&self, q: &Q, explicit: Option<&Value>) -> Result<(Map<String, Value>, Vec<Value>)> {
+        if let Some(selected) = explicit {
+            return Ok((self.selected_routes(selected)?, Vec::new()));
+        }
+        let defaults = q.one("SELECT routes FROM route_defaults WHERE singleton=1", &[])?;
+        let mut raw = parse(Some(defaults.as_ref().map_or("{}", |d| str_of(d, "routes"))));
+        let mut warnings = Vec::new();
+        if let Some(routes) = raw.as_object_mut() {
+            for (agent, value) in routes {
+                let Some(options) = value.get("options") else { continue };
+                let ignored = if options.is_object() {
+                    let mut route = p::route(Some(value)).map_err(anyhow::Error::msg)?;
+                    let ignored = self.capabilities(agent, Some(&route)).sanitize_stored_options(&mut route);
+                    *value = p::route_value(&route);
+                    ignored
+                } else {
+                    value.as_object_mut().expect("route has an options field").remove("options");
+                    vec!["options".into()]
+                };
+                if !ignored.is_empty() {
+                    warnings.push(json!({"agent":agent,"keys":ignored}));
+                }
+            }
+        }
+        Ok((p::routes(&raw).map_err(anyhow::Error::msg)?, warnings))
+    }
+
     /// Open (and migrate) `<dir>/hub.sqlite3`. Recovery runs on [`start`](Self::start).
     pub fn open(dir: impl AsRef<Path>, adapters: Vec<Arc<dyn Adapter>>, opts: EngineOptions) -> Result<Self> {
         let data_dir = std::path::absolute(dir.as_ref())?;
@@ -988,10 +1015,7 @@ impl Engine {
         // Reject invalid requests before changing a previously non-Git directory.
         // The transaction repeats these checks against the final journal state.
         inner.db.with(|q| {
-            let defaults = q.one("SELECT routes FROM route_defaults WHERE singleton=1", &[])?;
-            let raw = params.selections.clone().unwrap_or_else(||
-                parse(Some(defaults.as_ref().map_or("{}", |d| str_of(d, "routes")))));
-            self.selected_routes(&raw)?;
+            self.creation_routes(q, params.selections.as_ref())?;
             if let Some((ticket, seq)) = params.checkpoint { crate::checkpoints::capture(q, ticket, seq)?; }
             Ok(())
         })?;
@@ -1004,12 +1028,7 @@ impl Engine {
             .prepare_project(dir.clone(), true, CancellationToken::new(), Default::default()).await?;
         inner.db.tx(|q| {
             let checkpoint=params.checkpoint.map(|(ticket,seq)|crate::checkpoints::capture(q,ticket,seq)).transpose()?;
-            let defaults = q.one("SELECT routes FROM route_defaults WHERE singleton=1", &[])?;
-            let raw = match &params.selections {
-                Some(s) => s.clone(),
-                None => parse(Some(defaults.as_ref().map_or("{}", |d| str_of(d, "routes")))),
-            };
-            let picked = self.selected_routes(&raw)?;
+            let (picked, warnings) = self.creation_routes(q, params.selections.as_ref())?;
             let writes = profile != "readonly";
             let ticket = q.insert(
                 "INSERT INTO tickets(goal,cwd,writes,lead,created,claude_route,agent_routes,
@@ -1052,6 +1071,9 @@ impl Engine {
             }
             let who = Who { ticket, id, turn: 1 };
             q.log(who, "user", &json!(params.goal))?;
+            for warning in warnings {
+                q.log(who, "route.options_ignored", &warning)?;
+            }
             if repository.initialized || repository.initial_commit.is_some() {
                 q.log(who, "project.git", &json!(repository))?;
             }

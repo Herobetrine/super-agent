@@ -193,6 +193,7 @@ impl Replay {
 struct ReplayFixture {
     harness: Harness,
     dir: tempfile::TempDir,
+    sys: Sys,
     adapter: Box<dyn Adapter>,
     listener: Option<TcpListener>,
 }
@@ -239,7 +240,8 @@ async fn replay_fixture(harness: Harness, cancels: bool) -> ReplayFixture {
     ReplayFixture {
         harness,
         dir,
-        adapter: harness.adapter(sys),
+        adapter: harness.adapter(sys.clone()),
+        sys,
         listener,
     }
 }
@@ -404,19 +406,70 @@ fn adapters_declare_their_native_capabilities() {
         assert!(!caps.native_rollback);
         let keys: Vec<_> = caps.options.iter().map(|d| d.key.as_str()).collect();
         match agent {
-            "codex" => assert_eq!(keys, ["serviceTier"]),
             "claude" => {
                 assert_eq!(keys, ["ultracode"]);
-                assert_eq!(caps.options[0].kind, OptionKind::Bool { default: false });
+                assert_eq!(caps.options[0].kind, OptionKind::Bool { default: false, can_enable: false });
                 route.options.insert("ultracode".into(), json!("true"));
                 assert_eq!(caps.validate_options(&route), Err(RouteOptionError::WrongType("ultracode".into())));
             }
-            "antigravity" | "deepseek" | "acp" => assert!(keys.is_empty()),
+            "codex" | "antigravity" | "deepseek" | "acp" => assert!(keys.is_empty()),
             _ => panic!("unexamined adapter {agent}"),
         }
         route.mode = "desktop".into();
         assert!(adapter.capabilities(Some(&route)).options.is_empty());
     }
+}
+
+#[tokio::test]
+async fn claude_ultracode_requires_xhigh_to_enable_in_memory_and_after_reopen() {
+    use sa_engine::adapter::RouteOptionError;
+    let fixture = replay_fixture(Harness::Claude, false).await;
+    let sys = fixture.sys.clone().with_data_dir(fixture.dir.path().join("data"));
+    let check = |adapter: &dyn Adapter, model: &str, supported: bool| {
+        let mut route = Harness::Claude.route();
+        route.model = model.into();
+        let caps = adapter.capabilities(Some(&route));
+        route.options.insert("ultracode".into(), json!(false));
+        assert_eq!(caps.validate_options(&route), Ok(()));
+        route.options.insert("ultracode".into(), json!(true));
+        let expected = if supported { Ok(()) } else { Err(RouteOptionError::DisallowedValue("ultracode".into())) };
+        assert_eq!(caps.validate_options(&route), expected, "{model}");
+    };
+    let adapter = Claude::new(sys.clone());
+    check(&adapter, "claude-fixture", false);
+    adapter.catalog().await.unwrap();
+    check(&adapter, "claude-fixture", true);
+    check(&adapter, "claude-plain", false);
+    drop(adapter);
+    let reopened = Claude::new(sys);
+    check(&reopened, "claude-fixture", true);
+    check(&reopened, "claude-plain", false);
+    check(&reopened, "missing", false);
+}
+
+#[tokio::test]
+async fn codex_service_tiers_belong_to_the_selected_provider_and_model() {
+    use sa_engine::adapter::OptionKind;
+    let fixture = replay_fixture(Harness::Codex, false).await;
+    let config = fixture.dir.path().join(".codex");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(config.join("config.toml"), "[model_providers.custom]\nname = 'Saved only'\n").unwrap();
+    let sys = fixture.sys.clone().with_data_dir(fixture.dir.path().join("data"));
+    let adapter = Codex::new(sys.clone());
+    let mut route = Harness::Codex.route();
+    assert!(adapter.capabilities(Some(&route)).options.is_empty());
+    adapter.catalog().await.unwrap();
+    drop(adapter);
+    let adapter = Codex::new(sys);
+    let options = adapter.capabilities(Some(&route)).options;
+    assert_eq!(options.len(), 1);
+    assert_eq!(options[0].key, "serviceTier");
+    assert_eq!(options[0].kind, OptionKind::Select { values: vec!["priority".into()], default: None });
+    route.model = "codex-plain".into();
+    assert!(adapter.capabilities(Some(&route)).options.is_empty());
+    route = Harness::Codex.route();
+    route.provider = "custom".into();
+    assert!(adapter.capabilities(Some(&route)).options.is_empty());
 }
 
 #[tokio::test]
@@ -427,10 +480,13 @@ async fn native_route_options_reach_the_turn_peer() {
         (Harness::Claude, "ultracode", json!(false), "normal", "Claude fixture result.\n", "tool-1"),
     ] {
         let fixture = replay_fixture(harness, false).await;
+        fixture.adapter.catalog().await.unwrap();
+        let receipt = fs::read_to_string(fixture.dir.path().join("replay-receipt")).unwrap();
+        assert_eq!(receipt.replace("\r\n", "\n"), harness.cold_probes());
         let mut route = harness.route();
         route.options.insert(key.into(), value);
         fixture.adapter.capabilities(Some(&route)).validate_options(&route).unwrap();
-        replay_route(&fixture, scenario, false, route).await.assert_success(harness, result, tool, "ok");
+        replay_route(&fixture, scenario, true, route).await.assert_success(harness, result, tool, "ok");
     }
 }
 

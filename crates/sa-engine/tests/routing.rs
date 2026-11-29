@@ -27,7 +27,7 @@ fn option_catalog() -> Value {
     catalog["fixture_options"] = json!([
         &tier,
         OptionDescriptor { key: "old_tier".into(), ..tier.clone() },
-        OptionDescriptor { key: "switch".into(), label: "Switch".into(), kind: OptionKind::Bool { default: false } }
+        OptionDescriptor { key: "switch".into(), label: "Switch".into(), kind: OptionKind::Bool { default: false, can_enable: true } }
     ]);
     catalog
 }
@@ -49,6 +49,25 @@ async fn selection_rejects_invalid_options_before_creating_a_ticket() {
         assert_eq!(error.downcast_ref::<RouteOptionError>(), Some(&expected));
     }
     assert_eq!(fx.int("SELECT count(*) FROM tickets"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inherited_stale_options_are_dropped_with_one_ticket_warning() {
+    let fx = Fx::new(script(|_| async { Ok("verified".into()) }), option_catalog());
+    let mut pick = route("default", "low");
+    pick["options"] = json!({"retired":true, "old_tier":"removed", "tier":"fast"});
+    fx.engine.db().tx(|q| {
+        q.run("INSERT OR REPLACE INTO route_defaults(singleton,routes) VALUES(1,?)",
+            &[&json!({"codex":pick}).to_string()])?;
+        Ok(())
+    }).unwrap();
+    let ticket = fx.engine.create(fx.params()).await.unwrap();
+    let rows = fx.all(&format!("SELECT agent_routes FROM tickets WHERE id={ticket}"));
+    let routes: Value = serde_json::from_str(rows[0]["agent_routes"].as_str().unwrap()).unwrap();
+    pick["options"] = json!({"tier":"fast"});
+    assert_eq!(routes, json!({"codex":pick}));
+    assert_eq!(payloads(&fx, &format!("SELECT payload FROM events WHERE ticket={ticket} AND kind='route.options_ignored'")),
+        [json!({"agent":"codex","keys":["old_tier","retired"]})]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
