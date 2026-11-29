@@ -146,9 +146,19 @@ fn replay(
                         !notification || actual.get("id").is_none(),
                         "expected notification without id, received {actual}"
                     );
-                    if let Some(pointer) = absent {
-                        let pointer = pointer.as_str().context("absent requires a JSON pointer")?;
-                        ensure!(actual.pointer(pointer).is_none(), "expected {pointer} to be absent, received {actual}");
+                    if let Some(absent) = absent {
+                        let pointers = match &absent {
+                            Value::Array(pointers) => pointers.as_slice(),
+                            pointer => std::slice::from_ref(pointer),
+                        };
+                        for pointer in pointers {
+                            let pointer =
+                                pointer.as_str().context("absent requires a JSON pointer")?;
+                            ensure!(
+                                actual.pointer(pointer).is_none(),
+                                "expected {pointer} to be absent, received {actual}"
+                            );
+                        }
                     }
                     writeln!(receipt, "{line_number}")?;
                     if let Some(id) = actual.get("id").filter(|id| !id.is_null()) {
@@ -159,7 +169,7 @@ fn replay(
                                     experimental_api =
                                         actual["params"]["capabilities"]["experimentalApi"] == true;
                                 }
-                                Some("thread/start" | "turn/start")
+                                Some("thread/start" | "thread/resume" | "turn/start")
                                     if !experimental_api
                                         && actual["params"]["approvalPolicy"]
                                             .get("granular")

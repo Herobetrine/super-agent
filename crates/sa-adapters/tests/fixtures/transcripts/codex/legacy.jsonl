@@ -1,4 +1,4 @@
-{"expect":{"method":"initialize","params":{"clientInfo":{"name":"superagent_local"},"capabilities":{}},"absent":"/params/capabilities/optOutNotificationMethods"}}
+{"expect":{"method":"initialize","params":{"clientInfo":{"name":"superagent_local"},"capabilities":{}},"absent":["/params/capabilities/experimentalApi","/params/capabilities/optOutNotificationMethods"]}}
 {"respond":{"userAgent":"replay-cli"}}
 {"expect":{"method":"initialized","params":{},"notification":true}}
 {"expect":{"method":"thread/start","params":{"modelProvider":"openai","model":"codex-fixture","sandbox":"danger-full-access","approvalPolicy":"never"}}}

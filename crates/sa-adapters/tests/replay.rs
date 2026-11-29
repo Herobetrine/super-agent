@@ -700,7 +700,7 @@ async fn codex_granular_requires_experimental_api() {
     )
     .unwrap();
 
-    for method in ["thread/start", "turn/start"] {
+    for method in ["thread/start", "thread/resume", "turn/start"] {
         let wire: String = [
             json!({"id":1,"method":"initialize","params":{"capabilities":{}}}),
             json!({"method":"initialized","params":{}}),
