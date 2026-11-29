@@ -4,6 +4,8 @@ use anyhow::Result;
 use serde_json::{Map, Value, json};
 use std::time::Duration;
 
+pub(crate) const QUESTION_RESOLUTIONS_MAX_BYTES: usize = 64 * 1024;
+
 impl Q<'_> {
     fn holder_details(&self, event: &mut Value, holder: i64) -> Result<()> {
         if let Some(job) = self.one("SELECT agent,parent FROM jobs WHERE id=?", &[&holder])? {
@@ -46,6 +48,56 @@ impl Q<'_> {
         Ok(())
     }
 
+    pub(crate) fn record_question_resolution(&self, question: i64, by_job: Option<i64>) -> Result<()> {
+        // Escalation clears the active holder. Its original delivery event
+        // still identifies the holder even after the mailbox entry is retired.
+        self.run(
+            "INSERT INTO question_resolutions(question,holder,by_job)
+             SELECT a.id,coalesce(a.holder,json_extract(e.payload,'$.job')),?2
+             FROM questions a LEFT JOIN events e ON e.seq=a.holder_note
+             WHERE a.id=?1 AND (a.holder IS NOT NULL OR e.seq IS NOT NULL)",
+            &[&question, &by_job],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn claim_question_resolutions(&self, who: Who, budget: usize) -> Result<Vec<Value>> {
+        let mut batch = Vec::new();
+        let mut last = None;
+        let mut remaining = budget.min(QUESTION_RESOLUTIONS_MAX_BYTES).saturating_sub(2);
+        {
+            let mut stmt = self.conn().prepare_cached(
+                "SELECT r.question,json_object(
+                    'question', a.id, 'from_job', a.job, 'question_text', a.question,
+                    'answer', a.answer, 'answered_by', coalesce(r.by_job,'user'), 'state', a.state)
+                 FROM question_resolutions r JOIN questions a ON a.id=r.question
+                 WHERE r.holder=? AND r.delivered_turn IS NULL AND r.committed IS NULL
+                 ORDER BY r.question",
+            )?;
+            let mut rows = stmt.query([who.id])?;
+            while let Some(row) = rows.next()? {
+                let resolution: Value = serde_json::from_str(row.get_ref(1)?.as_str()?)?;
+                let bytes =
+                    crate::protocol::stringify(&resolution).len() + usize::from(!batch.is_empty());
+                // The question and answer limits keep any single entry below the cap.
+                if bytes > remaining {
+                    break;
+                }
+                remaining -= bytes;
+                last = Some(row.get::<_, i64>(0)?);
+                batch.push(resolution);
+            }
+        }
+        if let Some(last) = last {
+            self.run(
+                "UPDATE question_resolutions SET delivered_turn=? WHERE holder=?
+                 AND delivered_turn IS NULL AND committed IS NULL AND question<=?",
+                &[&who.turn, &who.id, &last],
+            )?;
+        }
+        Ok(batch)
+    }
+
     pub(crate) fn save_answer(
         &self,
         row: &Map<String, Value>,
@@ -65,6 +117,7 @@ impl Q<'_> {
             "UPDATE questions SET resolution_event=? WHERE id=?",
             &[&seq, &question],
         )?;
+        self.record_question_resolution(question, by.as_i64())?;
         Ok(())
     }
 

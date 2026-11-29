@@ -54,6 +54,10 @@ CREATE VIEW IF NOT EXISTS bus_ready_waits AS SELECT w.owner,w.job FROM bus_waits
     AND j.state NOT IN ('done','partial','failed','cancelled'));
 CREATE UNIQUE INDEX IF NOT EXISTS questions_pending_job ON questions(job) WHERE state='pending';
 CREATE INDEX IF NOT EXISTS questions_ticket_state ON questions(ticket,state);
+CREATE TABLE IF NOT EXISTS question_resolutions(question INTEGER PRIMARY KEY REFERENCES questions,
+  holder INTEGER NOT NULL REFERENCES jobs, by_job INTEGER REFERENCES jobs, delivered_turn INTEGER, committed INTEGER);
+CREATE INDEX IF NOT EXISTS question_resolutions_delivery ON question_resolutions(holder,delivered_turn)
+  WHERE committed IS NULL;
 CREATE TABLE IF NOT EXISTS job_deps(job INTEGER NOT NULL,needs INTEGER NOT NULL,PRIMARY KEY(job,needs));
 CREATE TABLE IF NOT EXISTS project_checks(project TEXT PRIMARY KEY,checks TEXT NOT NULL,updated REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS check_passes(project TEXT NOT NULL,directory TEXT NOT NULL,fingerprint TEXT NOT NULL,
@@ -405,6 +409,8 @@ impl Q<'_> {
                 &[&who.id, &who.turn])?;
             self.run("UPDATE receipts SET committed=1 WHERE parent=? AND delivered_turn=? AND committed IS NULL",
                 &[&who.id, &who.turn])?;
+            self.run("UPDATE question_resolutions SET committed=1 WHERE holder=? AND delivered_turn=? AND committed IS NULL",
+                &[&who.id, &who.turn])?;
         } else {
             self.run("DELETE FROM bus_output_staging WHERE job=? AND turn=?", &[&who.id,&who.turn])?;
             self.run("UPDATE bus_waits SET delivered_turn=NULL WHERE owner=? AND delivered_turn=?", &[&who.id, &who.turn])?;
@@ -413,6 +419,8 @@ impl Q<'_> {
             self.run("UPDATE mailbox SET consumed_turn=NULL WHERE target=?1 AND consumed_turn=?2
                 AND seq IN (SELECT holder_note FROM questions WHERE holder=?1 AND state='pending')", &[&who.id, &who.turn])?;
             self.run("UPDATE receipts SET delivered_turn=NULL WHERE parent=? AND delivered_turn=? AND committed IS NULL", &[&who.id, &who.turn])?;
+            self.run("UPDATE question_resolutions SET delivered_turn=NULL WHERE holder=? AND delivered_turn=? AND committed IS NULL",
+                &[&who.id, &who.turn])?;
         }
         self.run("UPDATE approvals SET decision='expired' WHERE job=? AND turn=? AND decision='pending'",
             &[&who.id, &who.turn])?;
@@ -481,7 +489,12 @@ impl Q<'_> {
             self.record_cancelled(who, reason, by)?;
         }
         self.escalate_held(who.id, "holder_ended", None)?;
-        self.withdraw_question(who)
+        let by_job = if by == "user" {
+            None
+        } else {
+            Some(by.as_i64().unwrap_or(who.id))
+        };
+        self.withdraw_question_by(who, by_job)
     }
 
     /// Cancel `root` and every non-terminal descendant the way the
@@ -733,11 +746,16 @@ impl Q<'_> {
     /// A question survives unrelated turns only when the agent repeats it.
     /// Call in the same transaction as the state change that closes it.
     pub fn withdraw_question(&self, who: Who) -> Result<()> {
+        self.withdraw_question_by(who, Some(who.id))
+    }
+
+    fn withdraw_question_by(&self, who: Who, by_job: Option<i64>) -> Result<()> {
         if let Some(row) = self.one("SELECT id FROM questions WHERE job=? AND state='pending'", &[&who.id])? {
             let id = int_of(&row, "id");
             self.run("UPDATE questions SET state='withdrawn',parked=0,closed=? WHERE id=?", &[&now(), &id])?;
             self.retire_question_note(id)?;
             self.log(who, "ask.withdrawn", &json!({"id": id}))?;
+            self.record_question_resolution(id, by_job)?;
         }
         Ok(())
     }

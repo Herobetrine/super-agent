@@ -15,6 +15,63 @@ use tempfile::NamedTempFile;
 pub mod delivery;
 
 pub const MAX_PROMPT_BYTES: usize = 6 * 1024 * 1024;
+const RESOLUTIONS_FIELD: &str = "resolved_questions";
+const RESOLUTIONS_OVERHEAD: usize = RESOLUTIONS_FIELD.len() + 4; // Quotes, colon and comma.
+
+/// Bytes available to an entire resolution array in the final wire view.
+pub(crate) fn resolution_room(packet: &Map<String, Value>, prompt_bytes: usize) -> usize {
+    let removed = packet
+        .get("context_delivery")
+        .and_then(|delivery| delivery["removed_fields"].as_array())
+        .filter(|fields| fields.iter().any(|field| field == RESOLUTIONS_FIELD));
+    let reclaimed = removed.map_or(0, |fields| {
+        RESOLUTIONS_FIELD.len() + 2 + usize::from(fields.len() > 1)
+    });
+    let capacity = MAX_PROMPT_BYTES.saturating_sub(prompt_bytes + RESOLUTIONS_OVERHEAD - reclaimed);
+    let mut room = capacity.min(crate::questions::QUESTION_RESOLUTIONS_MAX_BYTES);
+    if let Some(archive_bytes) = packet
+        .get("full_context")
+        .and_then(|reference| reference["bytes"].as_u64())
+    {
+        // The digest and path have fixed lengths. Only the decimal size can
+        // grow when the resolution array is added to the canonical archive.
+        let copies = 1 + usize::from(packet.contains_key("history_index"));
+        let digits = archive_bytes.to_string().len();
+        while room > 0 {
+            let new_size = archive_bytes + (room + RESOLUTIONS_OVERHEAD) as u64;
+            if room + copies * (new_size.to_string().len() - digits) <= capacity {
+                break;
+            }
+            room -= 1;
+        }
+    }
+    room
+}
+
+/// Keep the wire delta and its archive consistent with the batch claimed by this turn.
+pub(crate) fn include_resolutions(
+    packet: &mut Map<String, Value>,
+    snapshot: &mut Map<String, Value>,
+    resolutions: Value,
+    directory: &Path,
+) -> Result<()> {
+    snapshot.insert(RESOLUTIONS_FIELD.into(), resolutions.clone());
+    packet.insert(RESOLUTIONS_FIELD.into(), resolutions);
+    if let Some(fields) = packet
+        .get_mut("context_delivery")
+        .and_then(|delivery| delivery["removed_fields"].as_array_mut())
+    {
+        fields.retain(|field| field != RESOLUTIONS_FIELD);
+    }
+    if packet.contains_key("full_context") {
+        let reference = archive(snapshot, directory)?;
+        if let Some(history) = packet.get_mut("history_index") {
+            history["source"] = reference.clone();
+        }
+        packet.insert("full_context".into(), reference);
+    }
+    Ok(())
+}
 
 /// Kept verbatim. `harness_health` and `recovery` are Rust-port additions to
 /// the envelope; they are small control data and are kept too.
@@ -43,6 +100,7 @@ const CONTROL: &[&str] = &[
     "scm_feedback",
     "scm_notice",
     "open_question",
+    "resolved_questions",
     "checks",
     "completion_checks",
     "prerequisites",
@@ -248,6 +306,8 @@ pub fn compact(
         "objective",
         "goal",
         "assignment",
+        "ticket_goal",
+        "ticket_objective",
         "autonomy",
         "project_knowledge",
         "checkpoint_context",
@@ -273,6 +333,9 @@ pub fn compact(
         .collect();
     let count = entries.len();
     for (i, (k, v, history)) in entries.into_iter().enumerate() {
+        if matches!(k, "ticket_goal" | "ticket_objective") && !out.contains_key("assignment") {
+            continue;
+        }
         let overhead = if history { 0 } else { k.len() + 5 };
         if let Some(part) = preview(v, (left / (count - i)).saturating_sub(overhead)) {
             left -= bytes(&part) + overhead;

@@ -1,7 +1,7 @@
 //! Pin admission and commit order with fake adapter replies and journal checks.
 mod common;
 
-use common::{Ctx, Fx, Gate, adapters, payloads, quiet, script, send, t1_catalog, wire};
+use common::{Ctx, FakeBus, Fx, Gate, adapters, payloads, quiet, script, send, t1_catalog, wire};
 use futures::future::BoxFuture;
 use sa_engine::adapter::{Adapter, AdapterError, AdapterEvent, ErrorClass, RunRequest, TurnHost};
 use sa_engine::resilience::TurnResult;
@@ -29,13 +29,17 @@ fn options() -> EngineOptions {
 struct Call {
     ctx: Ctx,
     gate: Gate,
-    reply: oneshot::Sender<String>,
+    reply: oneshot::Sender<Result<String, AdapterError>>,
 }
 
 impl Call {
     fn finish(self, text: &str) {
+        self.respond(Ok(text.to_owned()));
+    }
+
+    fn respond(self, outcome: Result<String, AdapterError>) {
         self.reply
-            .send(text.to_owned())
+            .send(outcome)
             .expect("adapter awaiting reply");
         self.gate.open();
     }
@@ -119,10 +123,10 @@ impl Race {
                     );
                     if allow_late_reply {
                         gate.wait().await;
-                        return Ok(result.await.expect("reply before gate release"));
+                        return result.await.expect("reply before gate release");
                     }
                     tokio::select! {
-                        () = gate.wait() => Ok(result.await.expect("reply before gate release")),
+                        () = gate.wait() => result.await.expect("reply before gate release"),
                         () = cancel.cancelled() => Err(AdapterError::new(ErrorClass::Cancelled, "fixture cancelled")),
                     }
                 }
@@ -164,7 +168,11 @@ impl Race {
     }
 
     async fn next(&mut self) -> Call {
-        tokio::time::timeout(LIMIT, async {
+        self.next_within(LIMIT).await
+    }
+
+    async fn next_within(&mut self, limit: Duration) -> Call {
+        tokio::time::timeout(limit, async {
             loop {
                 if let Ok(call) = self.calls.try_recv() {
                     return call;
@@ -245,6 +253,580 @@ fn ask() -> String {
         "SA_ASK",
         json!({"id":"fixture-option","question":QUESTION,"options":["one","two"]}),
     )
+}
+
+fn bus_options(bus: &Arc<FakeBus>) -> EngineOptions {
+    EngineOptions {
+        bus: Some(bus.clone()),
+        ..options()
+    }
+}
+
+async fn ask_held_question(race: &mut Race) -> (i64, i64, i64) {
+    let root = race.receive().await;
+    let root_id = root.ctx.job();
+    root.finish(&complete("asker"));
+    let child = race.next().await;
+    let child_id = child.ctx.job();
+    child.finish(&ask());
+    race.state(child_id, "waiting").await;
+    assert_eq!(race.fx.int("SELECT holder FROM questions"), root_id);
+    (root_id, child_id, race.fx.int("SELECT id FROM questions"))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn collaborator_envelope_serializes_assignment_before_ticket_goal() {
+    let mut race = Race::new(options()).await;
+    let root = race.receive().await;
+    let task_fields = |packet: &Value| -> Vec<String> {
+        packet
+            .as_object()
+            .unwrap()
+            .keys()
+            .filter(|key| {
+                matches!(
+                    key.as_str(),
+                    "goal" | "assignment" | "objective" | "ticket_goal" | "ticket_objective"
+                )
+            })
+            .cloned()
+            .collect()
+    };
+    assert_eq!(
+        task_fields(&root.ctx.packet),
+        ["goal", "assignment", "objective"]
+    );
+    assert_eq!(root.ctx.packet["goal"], "fixture");
+    assert_eq!(root.ctx.packet["objective"], "fixture");
+    root.finish(&complete("work"));
+
+    let child = race.next().await;
+    assert_eq!(child.ctx.depth(), 1);
+    assert_eq!(
+        task_fields(&child.ctx.packet),
+        ["assignment", "ticket_goal"]
+    );
+    assert_eq!(child.ctx.packet["assignment"], "Complete the work task");
+    assert_eq!(child.ctx.packet["ticket_goal"], "fixture");
+    race.fx
+        .engine
+        .db()
+        .tx(|q| {
+            q.run(
+                "UPDATE tickets SET objective='separate fixture milestone' WHERE id=?",
+                &[&race.ticket],
+            )
+        })
+        .unwrap();
+    child.finish(&complete("nested"));
+    let nested = race.next().await;
+    assert_eq!(nested.ctx.depth(), 2);
+    assert_eq!(
+        task_fields(&nested.ctx.packet),
+        ["assignment", "ticket_goal", "ticket_objective"]
+    );
+    assert_eq!(
+        nested.ctx.packet["ticket_objective"],
+        "separate fixture milestone"
+    );
+    race.fx.engine.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn escalated_question_resolution_replays_after_interruption_without_waking_the_holder() {
+    let mut race = Race::new(options()).await;
+    let (root_id, child_id, question) = ask_held_question(&mut race).await;
+    let holder = race.next().await;
+    assert_eq!(holder.ctx.job(), root_id);
+    assert_eq!(holder.question_notes()[0]["question"], question);
+    holder.finish(&wire("SA_ESCALATE", json!({"question":question})));
+    race.state(root_id, "waiting").await;
+
+    race.fx.engine.answer(question, "one").unwrap();
+    let child = race.next().await;
+    assert_eq!(child.ctx.job(), child_id);
+    assert_eq!(race.fx.engine.step(), 0);
+    assert_eq!(race.root_admissions(), 2);
+    assert_eq!(
+        race.fx.int(&format!(
+            "SELECT count(*) FROM mailbox WHERE target={root_id} AND consumed_turn IS NULL"
+        )),
+        0
+    );
+    child.finish("fixture used option one");
+
+    let expected = json!({
+        "question":question,"from_job":child_id,"question_text":QUESTION,
+        "answer":"one","answered_by":"user","state":"answered",
+    });
+    let original = race.next().await;
+    let turn = original.ctx.turn();
+    assert_eq!(original.ctx.job(), root_id);
+    assert_eq!(
+        items(&original.ctx.packet, "resolved_questions"),
+        std::slice::from_ref(&expected)
+    );
+    assert!(original.question_notes().is_empty());
+    assert_eq!(
+        race.fx.int(&format!(
+            "SELECT count(*) FROM question_resolutions WHERE question={question}
+         AND delivered_turn={turn} AND committed IS NULL"
+        )),
+        1
+    );
+
+    race.reopen_running_snapshot(options()).await;
+    race.fx.engine.start().unwrap();
+    race.state(root_id, "interrupted").await;
+    assert_eq!(
+        race.fx.int(&format!(
+            "SELECT count(*) FROM question_resolutions WHERE question={question}
+         AND delivered_turn IS NULL AND committed IS NULL"
+        )),
+        1
+    );
+    race.fx.engine.retry(root_id).unwrap();
+    let retry = race.next().await;
+    assert_eq!((retry.ctx.job(), retry.ctx.turn()), (root_id, turn));
+    assert_eq!(
+        items(&retry.ctx.packet, "resolved_questions"),
+        std::slice::from_ref(&expected)
+    );
+    retry.finish("fixture reviewed the chosen option");
+    race.state(root_id, "done").await;
+    assert_eq!(
+        race.fx
+            .int("SELECT count(*) FROM question_resolutions WHERE committed=1"),
+        1
+    );
+
+    assert!(matches!(race.follow(FIRST), FollowOutcome::Sent { .. }));
+    let later = race.next().await;
+    assert_eq!(later.ctx.job(), root_id);
+    assert!(later.ctx.packet.get("resolved_questions").is_none());
+    later.finish("fixture followup done");
+    race.state(root_id, "done").await;
+    assert_eq!(race.fx.engine.step(), 0);
+    race.fx.engine.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn question_resolution_backlog_is_claimed_in_order_within_the_wire_budget() {
+    const BUDGET: usize = 64 * 1024;
+    let mut race = Race::new(options()).await;
+    let root = race.receive().await;
+    let root_id = root.ctx.job();
+    root.finish(&complete("asker"));
+    let child = race.next().await;
+    let child_id = child.ctx.job();
+    child.finish("fixture child done");
+    let initial_review = race.next().await;
+    assert_eq!(initial_review.ctx.job(), root_id);
+    initial_review.finish("fixture reviewed");
+    race.state(root_id, "done").await;
+
+    // Seed closed historical questions without adding any synthetic wake source.
+    let mut expected = Vec::new();
+    race.fx.engine.db().tx(|q| {
+        for id in 1..=6_i64 {
+            let answer = format!("{id} {}", "\u{0001}界".repeat(1999));
+            q.run("INSERT INTO questions(id,ticket,job,turn,msgkey,question,state,answer,asked,closed,holder)
+                   VALUES(?,?,?,1,'fixture',?,'answered',?,0,0,?)",
+                  &[&id, &race.ticket, &child_id, &QUESTION, &answer, &root_id])?;
+            q.run("INSERT INTO question_resolutions(question,holder) VALUES(?,?)", &[&id,&root_id])?;
+            expected.push(json!({"question":id,"from_job":child_id,"question_text":QUESTION,
+                "answer":answer,"answered_by":"user","state":"answered"}));
+        }
+        Ok(())
+    }).unwrap();
+    assert!(serde_json::to_vec(&expected).unwrap().len() > BUDGET);
+    assert_eq!(race.fx.engine.step(), 0);
+
+    assert!(matches!(race.follow(FIRST), FollowOutcome::Sent { .. }));
+    let first = race.next().await;
+    let batch = items(&first.ctx.packet, "resolved_questions");
+    let split = batch.len();
+    assert!((1..expected.len()).contains(&split));
+    assert_eq!(batch, &expected[..split]);
+    assert!(serde_json::to_vec(batch).unwrap().len() <= BUDGET);
+    assert!(serde_json::to_vec(&expected[..=split]).unwrap().len() > BUDGET);
+    first.finish("fixture reviewed the first batch");
+    race.state(root_id, "done").await;
+    assert_eq!(
+        race.fx
+            .int("SELECT count(*) FROM question_resolutions WHERE committed=1"),
+        split as i64
+    );
+    assert_eq!(race.fx.int("SELECT count(*) FROM question_resolutions WHERE delivered_turn IS NULL AND committed IS NULL"), (expected.len() - split) as i64);
+    assert_eq!(race.fx.engine.step(), 0);
+
+    assert!(matches!(race.follow(SECOND), FollowOutcome::Sent { .. }));
+    let second = race.next().await;
+    let batch = items(&second.ctx.packet, "resolved_questions");
+    assert_eq!(batch, &expected[split..]);
+    assert!(serde_json::to_vec(batch).unwrap().len() <= BUDGET);
+    second.finish("fixture reviewed the remaining resolutions");
+    race.state(root_id, "done").await;
+    assert_eq!(
+        race.fx
+            .int("SELECT count(*) FROM question_resolutions WHERE committed=1"),
+        expected.len() as i64
+    );
+
+    assert!(matches!(
+        race.follow("fixture verify delivery"),
+        FollowOutcome::Sent { .. }
+    ));
+    let third = race.next().await;
+    assert!(items(&third.ctx.packet, "resolved_questions").is_empty());
+    third.finish("fixture verified no replay");
+    race.state(root_id, "done").await;
+    race.fx.engine.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn full_prerequisites_defer_a_resolution_that_cannot_fit_the_compacted_packet() {
+    const MAX: usize = sa_engine::context::MAX_PROMPT_BYTES;
+    let mut race = Race::new(options()).await;
+    let root = race.receive().await;
+    let root_id = root.ctx.job();
+    root.finish(&complete("asker"));
+    let child = race.next().await;
+    let child_id = child.ctx.job();
+    child.finish("fixture child done");
+    let review = race.next().await;
+    assert_eq!(review.ctx.job(), root_id);
+    review.finish("fixture reviewed");
+    race.state(root_id, "done").await;
+
+    // The escaped answer exceeds 20 KiB on the wire, within the 4000 UTF-16
+    // limit. The prerequisite is mandatory; its report also forces compaction.
+    let answer = "\u{0001}".repeat(4000);
+    let result = "x".repeat(MAX - 20 * 1024);
+    race.fx.engine.db().tx(|q| {
+        q.run("INSERT INTO questions(id,ticket,job,turn,msgkey,question,state,answer,asked,closed,holder)
+               VALUES(1,?,?,1,'fixture',?,'answered',?,0,0,?)",
+              &[&race.ticket, &child_id, &QUESTION, &answer, &root_id])?;
+        q.run("INSERT INTO question_resolutions(question,holder) VALUES(1,?)", &[&root_id])?;
+        q.run("UPDATE jobs SET result=? WHERE id=?", &[&result, &child_id])?;
+        q.run("INSERT INTO job_deps(job,needs) VALUES(?,?)", &[&root_id,&child_id])?;
+        Ok(())
+    }).unwrap();
+
+    assert!(matches!(race.follow(FIRST), FollowOutcome::Sent { .. }));
+    let roomy_enough_to_run = race.next_within(Duration::from_secs(30)).await;
+    assert_eq!(roomy_enough_to_run.ctx.job(), root_id);
+    assert!(roomy_enough_to_run.ctx.req.prompt.len() <= MAX);
+    assert!(MAX - roomy_enough_to_run.ctx.req.prompt.len() < 64 * 1024);
+    assert!(roomy_enough_to_run.ctx.packet["full_context"].is_object());
+    assert_eq!(
+        roomy_enough_to_run.ctx.packet["prerequisites"][0]["result"],
+        result
+    );
+    assert!(items(&roomy_enough_to_run.ctx.packet, "resolved_questions").is_empty());
+    roomy_enough_to_run.finish("fixture reviewed the prerequisite");
+    race.state(root_id, "done").await;
+    assert_eq!(race.fx.int("SELECT count(*) FROM question_resolutions WHERE delivered_turn IS NULL AND committed IS NULL"), 1);
+
+    race.fx
+        .engine
+        .db()
+        .tx(|q| {
+            q.run(
+                "UPDATE jobs SET result='fixture child done' WHERE id=?",
+                &[&child_id],
+            )?;
+            q.run(
+                "DELETE FROM job_deps WHERE job=? AND needs=?",
+                &[&root_id, &child_id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(matches!(race.follow(SECOND), FollowOutcome::Sent { .. }));
+    let next = race.next().await;
+    assert_eq!(
+        items(&next.ctx.packet, "resolved_questions"),
+        [json!({
+            "question":1, "from_job":child_id, "question_text":QUESTION,
+            "answer":answer, "answered_by":"user", "state":"answered",
+        })]
+    );
+    next.finish("fixture reviewed the deferred answer");
+    race.state(root_id, "done").await;
+    assert_eq!(
+        race.fx
+            .int("SELECT count(*) FROM question_resolutions WHERE committed=1"),
+        1
+    );
+
+    assert!(matches!(
+        race.follow("fixture verify delivery"),
+        FollowOutcome::Sent { .. }
+    ));
+    let later = race.next().await;
+    assert!(items(&later.ctx.packet, "resolved_questions").is_empty());
+    later.finish("fixture verified no replay");
+    race.state(root_id, "done").await;
+    race.fx.engine.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn answers_while_held_reach_the_holder_with_the_correct_answerer() {
+    for by_user in [false, true] {
+        let mut race = Race::new(options()).await;
+        let (root_id, child_id, question) = ask_held_question(&mut race).await;
+        let answerer = if by_user {
+            race.fx.engine.answer(question, "two").unwrap();
+            json!("user")
+        } else {
+            let holder = race.next().await;
+            assert_eq!(holder.ctx.job(), root_id);
+            holder.finish(&wire(
+                "SA_ANSWER",
+                json!({"question":question,"answer":"two"}),
+            ));
+            race.state(root_id, "waiting").await;
+            json!(root_id)
+        };
+        let child = race.next().await;
+        assert_eq!(child.ctx.job(), child_id);
+        assert!(child.ctx.packet.get("resolved_questions").is_none());
+        child.finish("fixture used option two");
+
+        let holder = race.next().await;
+        assert_eq!(holder.ctx.job(), root_id);
+        assert_eq!(
+            items(&holder.ctx.packet, "resolved_questions"),
+            [json!({
+                "question":question,"from_job":child_id,"question_text":QUESTION,
+                "answer":"two","answered_by":answerer,"state":"answered",
+            })]
+        );
+        assert!(holder.question_notes().is_empty());
+        holder.finish("fixture reviewed the answer");
+        race.state(root_id, "done").await;
+        race.fx.engine.close().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn withdrawing_an_escalated_question_reaches_only_its_former_holder() {
+    let mut race = Race::new(options()).await;
+    let (root_id, child_id, question) = ask_held_question(&mut race).await;
+    let holder = race.next().await;
+    assert_eq!(holder.ctx.job(), root_id);
+    holder.finish(&wire("SA_ESCALATE", json!({"question":question})));
+    race.state(root_id, "waiting").await;
+    assert_eq!(
+        race.fx.engine.cancel_job(child_id, None).unwrap(),
+        [child_id]
+    );
+
+    let review = race.next().await;
+    assert_eq!(review.ctx.job(), root_id);
+    assert_eq!(
+        items(&review.ctx.packet, "resolved_questions"),
+        [json!({
+            "question":question,"from_job":child_id,"question_text":QUESTION,
+            "answer":null,"answered_by":"user","state":"withdrawn",
+        })]
+    );
+    assert!(review.question_notes().is_empty());
+    review.finish("fixture reviewed the withdrawal");
+    race.state(root_id, "partial").await;
+    assert_eq!(
+        race.fx
+            .int("SELECT count(*) FROM question_resolutions WHERE committed=1"),
+        1
+    );
+    assert_eq!(race.fx.engine.step(), 0);
+    race.fx.engine.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delegate_request_id_survives_a_running_turn_snapshot() {
+    let bus = Arc::new(FakeBus::default());
+    let mut race = Race::new(bus_options(&bus)).await;
+    let root = race.receive().await;
+    let root_id = root.ctx.job();
+    let args = json!({"to":"claude","body":"Inspect the fixture","client_request_id":"inspect"});
+    let original = bus
+        .invoke(&root.ctx, "delegate", args.clone(), "before")
+        .await;
+    let child_id = original["job"].as_i64().unwrap();
+    race.state(root_id, "running").await;
+    assert_eq!(race.fx.int("SELECT count(*) FROM bus_requests"), 1);
+
+    race.reopen_running_snapshot(bus_options(&bus)).await;
+    race.fx.engine.start().unwrap();
+    race.state(root_id, "interrupted").await;
+    race.fx.engine.retry(root_id).unwrap();
+    let mut retry = race.next().await;
+    // The existing child can be admitted before the retried lead.
+    let child = if retry.ctx.job() == child_id {
+        let child = retry;
+        retry = race.next().await;
+        child
+    } else {
+        race.next().await
+    };
+    assert_eq!(child.ctx.job(), child_id);
+    assert_eq!(
+        (retry.ctx.job(), retry.ctx.turn()),
+        (root_id, root.ctx.turn())
+    );
+    assert_eq!(
+        bus.invoke(&retry.ctx, "delegate", args, "after").await,
+        original
+    );
+    assert_eq!(
+        race.fx
+            .int("SELECT count(*) FROM jobs WHERE parent IS NOT NULL"),
+        1
+    );
+    assert_eq!(race.fx.int("SELECT count(*) FROM bus_requests"), 1);
+    child.finish("fixture inspected");
+    retry.finish("retried dispatch");
+    let review = race.next().await;
+    assert_eq!(review.ctx.job(), root_id);
+    review.finish("fixture reviewed");
+    race.state(root_id, "done").await;
+    race.fx.engine.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delegate_request_id_replays_in_one_turn_and_rejects_a_changed_body() {
+    let bus = Arc::new(FakeBus::default());
+    let mut race = Race::new(bus_options(&bus)).await;
+    let root = race.receive().await;
+    let mut args =
+        json!({"to":"claude","body":"Inspect the fixture","client_request_id":"inspect"});
+    let first = bus
+        .invoke(&root.ctx, "delegate", args.clone(), "first")
+        .await;
+    assert_eq!(
+        bus.invoke(&root.ctx, "delegate", args.clone(), "second")
+            .await,
+        first
+    );
+    args["body"] = json!("Inspect something else");
+    let conflict = bus
+        .try_invoke(&root.ctx, "delegate", args, "changed")
+        .await
+        .unwrap_err();
+    assert!(conflict.to_string().starts_with("[conflict]"));
+    assert_eq!(
+        race.fx
+            .int("SELECT count(*) FROM jobs WHERE parent IS NOT NULL"),
+        1
+    );
+    assert_eq!(race.fx.int("SELECT count(*) FROM bus_requests"), 1);
+    race.fx.engine.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delegate_request_id_replays_the_current_failover_replacement() {
+    let bus = Arc::new(FakeBus::default());
+    let mut race = Race::new(bus_options(&bus)).await;
+    let root = race.receive().await;
+    race.fx.engine.set_failover(race.ticket, true).unwrap();
+    let args = json!({"to":"deepseek","body":"Inspect the fixture","client_request_id":"inspect"});
+    let first = bus
+        .invoke(&root.ctx, "delegate", args.clone(), "first")
+        .await;
+    let original = race.next().await;
+    assert_eq!(first["job"], original.ctx.job());
+    let mut error = AdapterError::new(ErrorClass::RouteUnavailable, "fixture route failed");
+    error.code = Some(sa_engine::resilience::CODE_ROUTE_NOT_CONFIGURED.into());
+    original.respond(Err(error));
+
+    let replacement = race.next().await;
+    assert_ne!(first["job"], replacement.ctx.job());
+    assert_eq!(
+        bus.invoke(&root.ctx, "delegate", args, "retry").await["job"],
+        replacement.ctx.job()
+    );
+    assert_eq!(race.fx.int("SELECT count(*) FROM job_failovers"), 1);
+    assert_eq!(
+        race.fx
+            .int("SELECT count(*) FROM jobs WHERE parent IS NOT NULL"),
+        2
+    );
+    assert_eq!(race.fx.int("SELECT count(*) FROM bus_requests"), 1);
+    race.fx.engine.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn continue_and_cancel_request_ids_replay_without_duplicate_side_effects() {
+    let bus = Arc::new(FakeBus::default());
+    let mut race = Race::new(bus_options(&bus)).await;
+    let root = race.receive().await;
+    let original = bus
+        .invoke(
+            &root.ctx,
+            "delegate",
+            json!({"to":"claude","body":"Inspect the fixture"}),
+            "dispatch",
+        )
+        .await;
+    let child_id = original["job"].as_i64().unwrap();
+    let child = race.next().await;
+    assert_eq!(child.ctx.job(), child_id);
+    child.finish("fixture inspected");
+    race.state(child_id, "done").await;
+
+    let args =
+        json!({"job":child_id,"body":"Check the result again","client_request_id":"recheck"});
+    let continued = bus
+        .invoke(&root.ctx, "continue_task", args.clone(), "continue-first")
+        .await;
+    assert_eq!(continued["job"], child_id);
+    assert_eq!(
+        bus.invoke(&root.ctx, "continue_task", args, "continue-retry")
+            .await,
+        continued
+    );
+    let resumed = race.next().await;
+    assert_eq!((resumed.ctx.job(), resumed.ctx.turn()), (child_id, 2));
+    assert_eq!(
+        items(&resumed.ctx.packet, "notes")
+            .iter()
+            .filter(|note| note["body"] == "Check the result again")
+            .count(),
+        1
+    );
+    assert_eq!(
+        race.fx
+            .int("SELECT count(*) FROM events WHERE kind='continued'"),
+        1
+    );
+
+    let args =
+        json!({"job":child_id,"reason":"Fixture inspection is enough","client_request_id":"stop"});
+    let cancelled = bus
+        .invoke(&root.ctx, "cancel_task", args.clone(), "cancel-first")
+        .await;
+    assert_eq!(cancelled["cancelled"], json!([child_id]));
+    assert_eq!(
+        bus.invoke(&root.ctx, "cancel_task", args, "cancel-retry")
+            .await,
+        cancelled
+    );
+    race.state(child_id, "cancelled").await;
+    assert_eq!(
+        race.fx
+            .int("SELECT count(*) FROM events WHERE kind='child.cancelled'"),
+        1
+    );
+    assert_eq!(race.fx.int("SELECT count(*) FROM receipts WHERE state='cancelled' AND disposed='cancelled_by_parent'"), 1);
+    assert_eq!(race.fx.int("SELECT count(*) FROM receipts"), 2);
+    assert_eq!(
+        race.fx
+            .int("SELECT count(*) FROM bus_requests WHERE tool IN ('continue_task','cancel_task')"),
+        2
+    );
+    race.fx.engine.close().await;
 }
 
 async fn queue_at_receipt_wake(race: &mut Race) -> (i64, i64) {
@@ -390,6 +972,7 @@ async fn ending_the_nested_holder_escalates_once_without_transferring_to_root() 
     assert_eq!(review.receipts()[0]["state"], "cancelled");
     assert!(review.question_notes().is_empty());
     assert!(review.ctx.packet["open_question"].is_null());
+    assert!(items(&review.ctx.packet, "resolved_questions").is_empty());
     review.finish("fixture root review");
     race.state(root_id, "partial").await;
 
