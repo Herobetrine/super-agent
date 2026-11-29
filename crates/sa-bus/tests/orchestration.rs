@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
 type Client = RunningService<RoleClient, ()>;
+
 struct Admission {
     ctx: Ctx,
     finish: oneshot::Sender<String>,
@@ -21,6 +22,10 @@ struct Fixture {
 
 impl Fixture {
     async fn start() -> Self {
+        Self::start_with_probe(None).await
+    }
+
+    async fn start_with_probe(probe: Option<common::Gate>) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
         let mut fx = Fx::new(
             script(move |ctx| {
@@ -42,6 +47,16 @@ impl Fixture {
         let mut opts = quiet();
         opts.bus = Some(bus);
         fx.restart(opts).await;
+        if let Some(probe) = probe {
+            fx.engine.request_catalog("codex", false).await.unwrap();
+            fx.shared.set_catalog(std::sync::Arc::new(move || {
+                let probe = probe.clone();
+                Box::pin(async move {
+                    probe.wait().await;
+                    Ok(t1_catalog())
+                })
+            }));
+        }
         fx.begin(fx.params().profile("full")).await;
         Self { fx, rx }
     }
@@ -76,6 +91,326 @@ async fn call(client: &Client, name: &'static str, args: Value) -> Result<Value,
         assert!(value["unread"].is_number());
         Ok(value)
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_completion_check_discards_the_payload_before_an_outside_wake() {
+    let mut f = Fixture::start().await;
+    f.fx.engine
+        .set_project_checks(
+            f.fx.project.to_str().unwrap(),
+            vec![vec!["git".into(), "sa-fixture-missing-command".into()]],
+        )
+        .unwrap();
+    let (root, lead) = f.next().await;
+    let writer_id = call(
+        &lead,
+        "delegate",
+        json!({"to":"claude","body":"write","write":true,"output_schema":true}),
+    )
+    .await
+    .unwrap()["job"]
+        .clone();
+    root.finish.send("waiting".into()).unwrap();
+    let (writer, peer) = f.next().await;
+    assert_eq!(writer.ctx.job(), writer_id.as_i64().unwrap());
+    call(&peer, "submit_output", json!({"payload":"unaccepted output"}))
+        .await
+        .unwrap();
+    std::fs::write(writer.ctx.req.cwd.join("change.txt"), "needs repair").unwrap();
+    writer.finish.send("completed change".into()).unwrap();
+    let (repair, _) = f.next().await;
+    assert_eq!(repair.ctx.job(), writer_id.as_i64().unwrap());
+    assert_eq!(f.fx.int("SELECT count(*) FROM events WHERE kind='check.bounced'"), 1);
+    repair
+        .finish
+        .send(common::wire(
+            "SA_ASK",
+            json!({"id":"repair","question":"Which fix?","options":["A","B"]}),
+        ))
+        .unwrap();
+    let (review, _) = f.next().await;
+    assert_eq!(review.ctx.depth(), 0);
+    let packet = review.ctx.full_packet();
+    let report = packet["reports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == writer_id)
+        .unwrap();
+    assert_eq!(report["state"], "waiting");
+    assert_eq!(f.fx.int("SELECT count(*) FROM questions WHERE state='pending'"), 1);
+    assert!(report["outcome"]["payload"].is_null());
+    assert_eq!(f.fx.int("SELECT count(*) FROM bus_output_staging"), 0);
+    assert_eq!(
+        f.fx.int("SELECT count(*) FROM bus_outputs WHERE payload IS NOT NULL"),
+        0
+    );
+    f.fx.engine.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancel_after_claude_final_registration_delivers_one_committed_reply() {
+    let mut f = Fixture::start().await;
+    let (root, lead) = f.next().await;
+    let id = call(
+        &lead,
+        "delegate",
+        json!({"to":"claude","body":"finish","output_schema":true}),
+    )
+    .await
+    .unwrap()["job"]
+        .clone();
+    let (writer, peer) = f.next().await;
+    call(&peer, "submit_output", json!({"payload":{"verified":true}}))
+        .await
+        .unwrap();
+    writer
+        .ctx
+        .host
+        .claude_result(Some(
+            &json!({"type":"result","subtype":"success","result":"registered reply",
+        "session_id":"fixture-session","is_error":false}),
+        ))
+        .unwrap();
+    call(&lead, "cancel_task", json!({"job":id,"reason":"stop"}))
+        .await
+        .unwrap();
+    root.finish.send("stopped".into()).unwrap();
+    let (review, _) = f.next().await;
+    let packet = review.ctx.full_packet();
+    let receipts = packet["new_receipts"].as_array().unwrap();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0]["job"], id);
+    let report = &packet["reports"][0];
+    assert_eq!(report["result"], "registered reply");
+    assert_eq!(report["outcome"]["reply_outcome"]["payload"], json!({"verified":true}));
+    review.finish.send("reviewed".into()).unwrap();
+    f.fx.finish(1, "partial").await;
+    assert_eq!(
+        f.fx.int("SELECT count(*) FROM receipts WHERE committed=1 AND disposed IS NULL AND reply_seq IS NOT NULL"),
+        1
+    );
+    assert_eq!(f.fx.int("SELECT turn FROM jobs WHERE parent IS NULL"), 2);
+    f.fx.engine.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn outside_completion_withholds_the_grouped_report_until_settlement() {
+    let mut f = Fixture::start().await;
+    let (root, lead) = f.next().await;
+    let mut workers = Vec::new();
+    for body in ["a", "b", "outside"] {
+        call(
+            &lead,
+            "delegate",
+            json!({"to":"claude","body":body,"output_schema":true}),
+        )
+        .await
+        .unwrap();
+        workers.push(f.next().await);
+    }
+    let [(a, peer_a), (b, _), (outside, _)] = workers.try_into().unwrap_or_else(|_| panic!("expected three workers"));
+    let (id_a, id_b, id_out) = (a.ctx.job(), b.ctx.job(), outside.ctx.job());
+    call(&lead, "background_wait", json!({"jobs":[id_a,id_b],"waiting":true}))
+        .await
+        .unwrap();
+    root.finish.send("waiting".into()).unwrap();
+    call(&peer_a, "submit_output", json!({"payload":"private until settled"}))
+        .await
+        .unwrap();
+    a.finish.send("grouped reply".into()).unwrap();
+    f.fx.until(|| f.fx.int("SELECT count(*) FROM receipts") == 1).await;
+    outside.finish.send("outside reply".into()).unwrap();
+    let (early, _) = f.next().await;
+    let packet = early.ctx.full_packet();
+    let member = packet["reports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == id_a)
+        .unwrap();
+    assert_eq!(*member, json!({"id":id_a,"state":"pending"}));
+    assert!(
+        packet["reports"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"id":id_b,"state":"pending"}))
+    );
+    assert_eq!(packet["new_receipts"].as_array().unwrap().len(), 1);
+    assert_eq!(packet["new_receipts"][0]["job"], id_out);
+    assert!(!packet.to_string().contains("private until settled"));
+    early.finish.send("still waiting".into()).unwrap();
+    b.finish.send("group complete".into()).unwrap();
+    let (settled, _) = f.next().await;
+    let packet = settled.ctx.full_packet();
+    assert_eq!(packet["settled_wait"], json!([id_a, id_b]));
+    let member = packet["reports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == id_a)
+        .unwrap();
+    assert_eq!(member["result"], "grouped reply");
+    assert_eq!(member["outcome"]["payload"], "private until settled");
+    assert_eq!(
+        packet["new_receipts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["job"] == id_a)
+            .count(),
+        1
+    );
+    settled.finish.send("reviewed".into()).unwrap();
+    f.fx.finish(1, "done").await;
+    assert_eq!(f.fx.int("SELECT turn FROM jobs WHERE parent IS NULL"), 3);
+    f.fx.engine.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn collaborator_can_delegate_a_subtask_but_cannot_copy_its_assignment() {
+    let mut f = Fixture::start().await;
+    let (_root, lead) = f.next().await;
+    call(&lead, "delegate", json!({"to":"claude","body":" Review the change "}))
+        .await
+        .unwrap();
+    let (child, peer) = f.next().await;
+    let err = call(&peer, "delegate", json!({"to":"codex","body":"Review the change\t"}))
+        .await
+        .unwrap_err();
+    assert!(err.starts_with("[invalid]") && err.contains("yourself"), "{err}");
+    assert_eq!(f.fx.int("SELECT count(*) FROM jobs WHERE depth=2"), 0);
+    call(&peer, "delegate", json!({"to":"codex","body":"Check the event cursor"}))
+        .await
+        .unwrap();
+    child
+        .finish
+        .send(common::send(json!({"id":"copy","body":"Review the change"})))
+        .unwrap();
+    f.fx.until(|| f.fx.int("SELECT count(*) FROM events WHERE kind='protocol.rejected'") == 1)
+        .await;
+    assert_eq!(
+        f.fx.int(
+            "SELECT count(*) FROM events WHERE kind='protocol.rejected'
+        AND json_extract(payload,'$.reason') LIKE '[invalid]%'"
+        ),
+        1
+    );
+    assert_eq!(f.fx.int("SELECT count(*) FROM jobs WHERE depth=2"), 1);
+    assert_eq!(
+        f.fx.int("SELECT count(*) FROM jobs WHERE depth=2 AND body='Check the event cursor'"),
+        1
+    );
+    f.fx.engine.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sparse_message_pages_progress_and_all_record_views_allow_another_writer() {
+    let mut f = Fixture::start().await;
+    let (root, lead) = f.next().await;
+    let target = call(&lead, "delegate", json!({"to":"claude","body":"target"}))
+        .await
+        .unwrap()["job"]
+        .as_i64()
+        .unwrap();
+    let (worker, _) = f.next().await;
+    worker.finish.send("final reply".into()).unwrap();
+    f.fx.until(|| f.fx.int("SELECT count(*) FROM receipts") == 1).await;
+    let final_page = call(&lead, "read_task", json!({"job":target})).await.unwrap();
+    assert_eq!(final_page["items"][1]["result"], "final reply");
+    let other = call(&lead, "delegate", json!({"to":"deepseek","body":"other"}))
+        .await
+        .unwrap()["job"]
+        .as_i64()
+        .unwrap();
+    let (_other, _) = f.next().await;
+    let db = sa_engine::db::Db::open(&f.fx.data).unwrap();
+    let start = db
+        .tx(|q| {
+            let base = q.int("SELECT max(seq) FROM events", &[])?;
+            q.run(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<2050)
+            INSERT INTO events(seq,ts,ticket,job,turn,kind,payload,sha256)
+            SELECT ?1+i,0,?2,CASE WHEN i IN (385,386,1408) THEN ?3 WHEN i=2049 THEN ?5 ELSE ?4 END,1,
+                CASE WHEN i IN (385,2049) OR i%16=0 AND i!=1408 THEN 'note'
+                     WHEN i IN (386,1408) THEN 'reply' ELSE 'native' END,
+                json_object('index',i),'' FROM n",
+                &[&base, &root.ctx.req.ticket, &target, &other, &root.ctx.job()],
+            )?;
+            q.run(
+                "INSERT INTO mailbox(seq,source,target) SELECT seq,
+            CASE WHEN seq=?1+385 THEN ?2 ELSE ?3 END,
+            CASE WHEN seq=?1+385 THEN ?3 WHEN seq=?1+2049 THEN ?2 ELSE ?4 END
+            FROM events WHERE seq>?1 AND kind='note'",
+                &[&base, &target, &root.ctx.job(), &other],
+            )?;
+            Ok(base)
+        })
+        .unwrap();
+    db.with(|q| Ok(q.conn().execute_batch("BEGIN IMMEDIATE")?)).unwrap();
+    let mut cursor = start;
+    let mut found = Vec::new();
+    for view in ["summary", "activity"] {
+        call(&lead, "read_task", json!({"job":target,"view":view}))
+            .await
+            .unwrap();
+    }
+    loop {
+        let page = call(
+            &lead,
+            "read_task",
+            json!({"job":target,"view":"messages","cursor":cursor,"max_chars":1}),
+        )
+        .await
+        .unwrap();
+        let items = page["items"].as_array().unwrap();
+        assert!(items.len() <= 1);
+        found.extend(items.iter().map(|r| r["data"]["index"].as_i64().unwrap()));
+        if cursor == start {
+            assert!(items.is_empty());
+            assert_eq!(page["next_cursor"], start + 128);
+        }
+        let Some(next) = page["next_cursor"].as_i64() else {
+            break;
+        };
+        assert!(next > cursor && next - cursor <= 128);
+        cursor = next;
+    }
+    db.with(|q| Ok(q.conn().execute_batch("ROLLBACK")?)).unwrap();
+    assert_eq!(found, [385, 386, 1408, 2049]);
+    f.fx.engine.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn completed_probe_replaces_the_turns_provisional_delegation_menu() {
+    let probe = common::Gate::new();
+    let mut f = Fixture::start_with_probe(Some(probe.clone())).await;
+    let (root, lead) = f.next().await;
+    assert_eq!(root.ctx.full_packet()["delegate_models"]["claude"]["partial"], true);
+    let before = call(&lead, "capabilities", json!({"search":"claude"})).await.unwrap();
+    assert_eq!(before["harnesses"][0]["available"], false);
+    probe.open();
+    f.fx.engine.request_catalog("claude", false).await.unwrap();
+    let after = call(&lead, "capabilities", json!({"search":"claude"})).await.unwrap();
+    assert!(
+        after["harnesses"][0]["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["id"] == "review")
+    );
+    let child = call(
+        &lead,
+        "delegate",
+        json!({"to":"claude","model":"review","body":"check model"}),
+    )
+    .await
+    .unwrap();
+    let (worker, _) = f.next().await;
+    assert_eq!(child["job"], worker.ctx.job());
+    assert_eq!(worker.ctx.req.route.model, "review");
+    f.fx.engine.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

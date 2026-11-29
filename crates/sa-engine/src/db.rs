@@ -293,10 +293,11 @@ impl Q<'_> {
         )
     }
 
-    pub(crate) fn record_outcome(&self, who: Who, outcome: Option<&Value>) -> Result<()> {
-        // Both callers commit an accepted native reply in this transaction (including a stop/reply race).
-        self.run("UPDATE bus_outputs SET turn=s.turn,payload=s.payload FROM bus_output_staging s
-            WHERE bus_outputs.job=s.job AND s.job=? AND s.turn=?", &[&who.id,&who.turn])?;
+    pub(crate) fn record_outcome(&self, who: Who, outcome: Option<&Value>, accept_staged: bool) -> Result<()> {
+        if accept_staged {
+            self.run("UPDATE bus_outputs SET turn=s.turn,payload=s.payload FROM bus_output_staging s
+                WHERE bus_outputs.job=s.job AND s.job=? AND s.turn=?", &[&who.id,&who.turn])?;
+        }
         self.run("DELETE FROM bus_output_staging WHERE job=? AND turn=?", &[&who.id,&who.turn])?;
         let structured = self.one("SELECT payload FROM bus_outputs WHERE job=? AND payload IS NOT NULL", &[&who.id])?;
         let mut combined = outcome.cloned();
@@ -468,7 +469,7 @@ impl Q<'_> {
             let session = record["session_id"].as_str();
             self.run("UPDATE jobs SET state='cancelled',result=?,session=? WHERE id=?", &[&text,&session,&who.id])?;
             self.run("DELETE FROM job_checks WHERE job=? AND turn<?", &[&who.id,&who.turn])?;
-            self.record_outcome(who, p::last_final_control(text, "SA_REPORT").as_ref())?;
+            self.record_outcome(who, p::last_final_control(text, "SA_REPORT").as_ref(), true)?;
             self.log_reply(who, &json!({"text":text,"sha256":digest(text),"session":session,"state":"cancelled"}))?;
             self.end_turn(who, "completed", false)?;
             if self.exists("SELECT 1 FROM jobs WHERE id=? AND parent IS NOT NULL", &[&who.id])? {
@@ -842,7 +843,9 @@ impl Q<'_> {
             &format!(
                 "UPDATE jobs AS p SET state='queued',turn=turn+1 WHERE state='waiting' AND (((({settled} AND NOT EXISTS(SELECT 1 FROM bus_waits WHERE owner=p.id))
                     OR EXISTS(SELECT 1 FROM bus_ready_waits WHERE owner=p.id)
-                    OR EXISTS(SELECT 1 FROM bus_observations WHERE owner=p.id AND delivered_turn IS NULL)
+                    OR EXISTS(SELECT 1 FROM bus_observations o JOIN receipts r ON r.id=o.receipt
+                       WHERE o.owner=p.id AND o.delivered_turn IS NULL
+                       AND NOT EXISTS(SELECT 1 FROM bus_grouped_jobs w WHERE w.owner=p.id AND w.job=r.job))
                     OR EXISTS(SELECT 1 FROM receipts r JOIN jobs c ON c.id=r.job
                     WHERE r.parent=p.id AND r.delivered_turn IS NULL AND r.disposed IS NULL AND c.wake_on='complete' AND r.created<=?
                     AND NOT EXISTS(SELECT 1 FROM bus_grouped_jobs WHERE owner=p.id AND job=c.id))) AND NOT EXISTS(SELECT 1 FROM questions a WHERE a.job=p.id AND a.state='pending' AND a.parked=1

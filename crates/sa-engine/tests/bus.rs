@@ -131,6 +131,78 @@ async fn wait_returns_the_failed_receipt_with_its_reason() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn synchronous_delegate_follows_failover_and_replays_the_replacement_id() {
+    use sa_engine::adapter::{AdapterError, ErrorClass};
+    use serde_json::json;
+    let bus = Arc::new(FakeBus::default());
+    let options = sa_engine::EngineOptions {
+        bus: Some(bus.clone()),
+        ..quiet()
+    };
+    let running = Gate::new();
+    let fail = Gate::new();
+    let release = Gate::new();
+    let fx = Fx::with(
+        script(move |ctx| {
+            let (bus, running, fail, release) = (bus.clone(), running.clone(), fail.clone(), release.clone());
+            async move {
+                if ctx.depth() > 0 {
+                    if ctx.name == "deepseek" {
+                        if ctx.packet["assignment"] == "held" {
+                            fail.wait().await;
+                        }
+                        let mut e = AdapterError::new(ErrorClass::RouteUnavailable, "test route failed");
+                        e.code = Some(sa_engine::resilience::CODE_ROUTE_NOT_CONFIGURED.into());
+                        return Err(e);
+                    }
+                    if ctx.packet["assignment"] == "held" {
+                        running.open();
+                        release.wait().await;
+                    }
+                    return Ok(format!("replacement {}", ctx.job()));
+                }
+                if ctx.turn() == 1 {
+                    let quick = bus
+                        .invoke(
+                            &ctx,
+                            "delegate",
+                            json!({"to":"deepseek","body":"fast","mode":"wait",
+                    "wait_seconds":15,"client_request_id":"quick"}),
+                            "q",
+                        )
+                        .await;
+                    let replacement = quick["job"].as_i64().unwrap();
+                    assert_eq!(quick["state"], "done");
+                    assert_eq!(quick["result"], format!("replacement {replacement}"));
+                    let mut held = json!({"to":"deepseek","body":"held","client_request_id":"held"});
+                    let original = bus.invoke(&ctx, "delegate", held.clone(), "h").await;
+                    fail.open();
+                    running.wait().await;
+                    held["mode"] = json!("wait");
+                    held["wait_seconds"] = json!(0);
+                    let timeout = bus.invoke(&ctx, "delegate", held.clone(), "retry").await;
+                    assert_eq!(timeout["work_state"], "working");
+                    assert_ne!(timeout["job"], original["job"]);
+                    release.open();
+                    held["wait_seconds"] = json!(15);
+                    let complete = bus.invoke(&ctx, "delegate", held, "result").await;
+                    assert_eq!(complete["job"], timeout["job"]);
+                    assert_eq!(complete["state"], "done");
+                }
+                Ok("reviewed".into())
+            }
+        }),
+        t1_catalog(),
+        options,
+    );
+    let ticket = fx.begin(fx.params().profile("full").failover(true)).await;
+    fx.finish(ticket, "done").await;
+    assert_eq!(fx.int("SELECT count(*) FROM job_failovers"), 2);
+    assert_eq!(fx.int("SELECT count(*) FROM bus_requests WHERE tool='delegate'"), 2);
+    fx.engine.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn waiting_for_failover_delivers_one_wake_after_the_replacement() {
     use sa_engine::adapter::{AdapterError, ErrorClass};
     use serde_json::json;

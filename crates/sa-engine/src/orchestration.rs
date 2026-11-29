@@ -89,18 +89,27 @@ fn target(q: &Q, who: Who, job: i64, direct: bool, allow_root: bool) -> Result<M
 }
 
 pub(crate) fn claim_receipt(q: &Q, who: Who, id: i64) -> Result<()> {
-    if q.exists(
-        "SELECT 1 FROM receipts WHERE id=? AND parent=? AND ticket=?",
-        &[&id, &who.id, &who.ticket],
+    let claimed = q.run(
+        "UPDATE receipts SET delivered_turn=? WHERE id=? AND parent=? AND ticket=?
+         AND delivered_turn IS NULL AND disposed IS NULL", &[&who.turn, &id, &who.id, &who.ticket],
+    )?;
+    if claimed == 0 && !q.exists(
+        "SELECT 1 FROM receipts WHERE id=? AND parent=? AND ticket=?", &[&id, &who.id, &who.ticket],
     )? {
-        q.run(
-            "UPDATE receipts SET delivered_turn=? WHERE id=? AND delivered_turn IS NULL AND disposed IS NULL",
-            &[&who.turn, &id],
-        )?;
-    } else {
         q.run("INSERT INTO bus_observations(owner,receipt,delivered_turn) VALUES(?,?,?)
             ON CONFLICT(owner,receipt) DO UPDATE SET delivered_turn=excluded.delivered_turn WHERE delivered_turn IS NULL",
             &[&who.id,&id,&who.turn])?;
+    }
+    Ok(())
+}
+
+// A repeated read of an already delivered record stays read-only.
+fn collect_claim(q: &Q, who: Who, receipt: i64, claims: &mut Vec<i64>) -> Result<()> {
+    if q.exists("SELECT 1 FROM receipts r WHERE r.id=? AND r.ticket=? AND
+        CASE WHEN r.parent=?3 THEN r.delivered_turn IS NULL AND r.disposed IS NULL
+        ELSE NOT EXISTS(SELECT 1 FROM bus_observations WHERE owner=?3 AND receipt=r.id AND delivered_turn IS NOT NULL) END",
+        &[&receipt, &who.ticket, &who.id])? {
+        claims.push(receipt);
     }
     Ok(())
 }
@@ -162,13 +171,14 @@ impl Turn {
             let wait = args["mode"] == "wait";
             let seconds = args["wait_seconds"].as_u64().unwrap_or(30);
             ensure!(seconds <= 45, "[limit] wait_seconds exceeds 45");
-            let id = crate::dispatch::bus_delegate(self, args, key).await?;
+            let original = crate::dispatch::bus_delegate(self, args, key).await?;
             let deadline = tokio::time::Instant::now() + Duration::from_secs(seconds);
             loop {
-                let state = inner.db.with(|q| {
+                let (id, state) = inner.db.with(|q| {
                     check_live(q, self)?;
+                    let id = current_replacement(q, original)?;
                     let row = target(q, who, id, true, false)?;
-                    Ok(work_state(str_of(&row, "state")))
+                    Ok((id, work_state(str_of(&row, "state"))))
                 })?;
                 if state == "result_available" {
                     if !wait {
@@ -176,6 +186,7 @@ impl Turn {
                     }
                     let result = inner.db.tx(|q| {
                         check_live(q, self)?;
+                        if current_replacement(q, original)? != id { return Ok(None); }
                         let row = target(q, who, id, true, false)?;
                         if !p::is_terminal(str_of(&row, "state")) {
                             return Ok(None);
@@ -191,6 +202,7 @@ impl Turn {
                     if let Some(result) = result {
                         return Ok(result);
                     }
+                    continue;
                 }
                 if !wait || tokio::time::Instant::now() >= deadline {
                     return Ok(json!({"job":id,"work_state":if wait {"working"} else {state},"next":NEXT}));
@@ -206,13 +218,23 @@ impl Turn {
             inner.db.with(|q| check_live(q, self))?;
             return self.bus_capabilities(args["search"].as_str().unwrap_or(""));
         }
-        if name == "read_task" && args["view"] == "activity" {
+        if name == "read_task" {
             return inner.db.with(|q| {
                 let tx = q.conn().unchecked_transaction()?;
                 let snapshot = Q(&tx);
                 check_live(&snapshot, self)?;
-                let result = read(&snapshot, who, args)?;
+                let mut claims = Vec::new();
+                let result = read_page(&snapshot, who, args, &mut claims)?;
                 tx.commit()?;
+                if !claims.is_empty() {
+                    // Immutable receipt ids tie the handoff to the page even if a job reopens.
+                    // Close the read snapshot before taking a write lock for this short batch.
+                    let tx = q.conn().unchecked_transaction()?;
+                    let delivery = Q(&tx);
+                    for id in claims { claim_receipt(&delivery, who, id)?; }
+                    check_live(&delivery, self)?;
+                    tx.commit()?;
+                }
                 Ok(result)
             });
         }
@@ -221,7 +243,6 @@ impl Turn {
             check_live(q, self)?;
             let job = args["job"].as_i64().unwrap_or_default();
             match name {
-                "read_task" => read(q, who, args),
                 "background_wait" => background_wait(q, who, args),
                 "continue_task" | "cancel_task" => {
                     if let Some(saved) = replay(q, who.id, name, args)? {
@@ -292,7 +313,7 @@ fn cancel_task(q: &Q, who: Who, job: i64, args: &Value) -> Result<Vec<i64>> {
     let stopped = q.cancel_subtree_by(job, reason, &json!(who.id))?;
     if !stopped.is_empty() {
         q.run(
-            "UPDATE receipts SET disposed='cancelled_by_parent' WHERE parent=? AND id>? AND state='cancelled'",
+            "UPDATE receipts SET disposed='cancelled_by_parent' WHERE parent=? AND id>? AND state='cancelled' AND reply_seq IS NULL",
             &[&who.id, &before],
         )?;
         for id in &stopped {
@@ -307,6 +328,12 @@ fn cancel_task(q: &Q, who: Who, job: i64, args: &Value) -> Result<Vec<i64>> {
     Ok(stopped)
 }
 
+fn current_replacement(q: &Q, original: i64) -> Result<i64> {
+    q.int("WITH RECURSIVE chain(id) AS (SELECT ? UNION ALL SELECT f.replacement
+        FROM job_failovers f JOIN chain c ON f.original=c.id)
+        SELECT id FROM chain WHERE NOT EXISTS(SELECT 1 FROM job_failovers WHERE original=id)", &[&original])
+}
+
 fn background_wait(q: &Q, who: Who, args: &Value) -> Result<Value> {
     let jobs = args["jobs"]
         .as_array()
@@ -318,9 +345,7 @@ fn background_wait(q: &Q, who: Who, args: &Value) -> Result<Value> {
         let id = id.as_i64().ok_or_else(|| anyhow!("[invalid] expected job id"))?;
         target(q, who, id, false, false)?;
         // A caller can still hold the original id after one or more replacements.
-        let id = q.int("WITH RECURSIVE chain(id) AS (SELECT ? UNION ALL SELECT f.replacement
-            FROM job_failovers f JOIN chain c ON f.original=c.id)
-            SELECT id FROM chain WHERE NOT EXISTS(SELECT 1 FROM job_failovers WHERE original=id)", &[&id])?;
+        let id = current_replacement(q, id)?;
         if waiting {
             q.run(
                 "INSERT INTO bus_waits(owner,job) VALUES(?,?) ON CONFLICT(owner,job) DO UPDATE SET delivered_turn=NULL",
@@ -378,7 +403,7 @@ fn tool_activity(data: &Value) -> Option<Value> {
 }
 
 // Count every ticket event against the page budget, including other jobs' events.
-const ACTIVITY_SCAN: i64 = 128;
+const EVENT_PAGE_ROWS: i64 = 128;
 const ACTIVITY_PAGE_SQL: &str = "SELECT seq,kind,CASE
     WHEN job IS NOT ?2 THEN NULL
     WHEN kind IN ('job.progress','tool.started','tool.result') THEN payload
@@ -388,9 +413,19 @@ const ACTIVITY_PAGE_SQL: &str = "SELECT seq,kind,CASE
     THEN payload END FROM events
     WHERE ticket=?1 AND seq>?3 ORDER BY seq LIMIT ?4";
 
-fn activity_page(q: &Q, who: Who, job: i64, cursor: i64, limit: u64, terminal: bool) -> Result<Value> {
-    let mut stmt = q.conn().prepare_cached(ACTIVITY_PAGE_SQL)?;
-    let mut rows = stmt.query(rusqlite::params![who.ticket, job, cursor, ACTIVITY_SCAN])?;
+const MESSAGE_PAGE_SQL: &str = "SELECT seq,kind,CASE
+    WHEN kind='note' AND EXISTS(SELECT 1 FROM mailbox m WHERE m.seq=e.seq AND
+        ((m.source=?5 AND m.target=?2) OR (e.job=?2 AND m.target=?5))) THEN payload
+    WHEN kind='reply' AND e.job=?2 AND EXISTS(SELECT 1 FROM jobs WHERE id=?2 AND parent=?5) THEN payload
+    END FROM events e WHERE ticket=?1 AND seq>?3 ORDER BY seq LIMIT ?4";
+
+fn event_page(q: &Q, who: Who, job: i64, messages: bool, cursor: i64, limit: u64, claims: &mut Vec<i64>) -> Result<Value> {
+    let mut stmt = q.conn().prepare_cached(if messages { MESSAGE_PAGE_SQL } else { ACTIVITY_PAGE_SQL })?;
+    let mut rows = if messages {
+        stmt.query(rusqlite::params![who.ticket, job, cursor, EVENT_PAGE_ROWS, who.id])?
+    } else {
+        stmt.query(rusqlite::params![who.ticket, job, cursor, EVENT_PAGE_ROWS])?
+    };
     let mut items = Vec::new();
     let mut used = 0;
     let mut inspected = 0;
@@ -404,12 +439,21 @@ fn activity_page(q: &Q, who: Who, job: i64, cursor: i64, limit: u64, terminal: b
             let data = serde_json::from_str(payload)?;
             let data = if kind == "native" { tool_activity(&data) } else { Some(data) };
             if let Some(data) = data {
-                let item = json!({"seq":seq,"kind":kind,"data":data});
+                let receipt = if kind == "reply" {
+                    q.one("SELECT id,state,outcome FROM receipts WHERE job=? AND reply_seq=?", &[&job, &seq])?
+                } else { None };
+                let mut item = if let Some(r) = &receipt {
+                    terminal_metadata(str_of(r, "state"), &data["text"], r["outcome"].as_str())?
+                } else { json!({}) };
+                item["seq"] = json!(seq);
+                item["kind"] = json!(kind);
+                item["data"] = data;
                 let size = item.to_string().chars().count() as u64;
                 if !items.is_empty() && used + size > limit {
                     more = true;
                     break;
                 }
+                if let Some(r) = receipt { collect_claim(q, who, int_of(&r, "id"), claims)?; }
                 used += size;
                 items.push(item);
             }
@@ -417,14 +461,13 @@ fn activity_page(q: &Q, who: Who, job: i64, cursor: i64, limit: u64, terminal: b
         last = seq;
     }
     let mut out = json!({"items":items});
-    if more || inspected == ACTIVITY_SCAN {
+    if more || inspected == EVENT_PAGE_ROWS {
         out["next_cursor"] = json!(last);
     }
-    if !terminal { out["next"] = json!(NEXT); }
     Ok(out)
 }
 
-fn read(q: &Q, who: Who, args: &Value) -> Result<Value> {
+fn read_page(q: &Q, who: Who, args: &Value, claims: &mut Vec<i64>) -> Result<Value> {
     let job = args["job"].as_i64().ok_or_else(|| anyhow!("[invalid] job required"))?;
     let row = target(q, who, job, false, true)?;
     let view = args["view"].as_str().unwrap_or("summary");
@@ -432,9 +475,12 @@ fn read(q: &Q, who: Who, args: &Value) -> Result<Value> {
     let limit = args["max_chars"].as_u64().unwrap_or(8000);
     ensure!((1..=32000).contains(&limit), "[limit] max_chars outside 1..32000");
     let terminal = p::is_terminal(str_of(&row, "state"));
-    if view == "activity" {
-        return activity_page(q, who, job, cursor, limit, terminal);
+    if matches!(view, "activity" | "messages") {
+        let mut page = event_page(q, who, job, view == "messages", cursor, limit, claims)?;
+        if !terminal { page["next"] = json!(NEXT); }
+        return Ok(page);
     }
+    ensure!(view == "summary", "[invalid] unknown view");
     let mut items = vec![];
     let mut used = 0;
     let mut last = cursor;
@@ -451,57 +497,24 @@ fn read(q: &Q, who: Who, args: &Value) -> Result<Value> {
         last = seq;
         true
     };
-    if view == "summary" {
-        if cursor < 0 {
-            let mut item = json!({"seq":0,"job":job,"role":row["role"],"assignment":row["body"],"state":row["state"]});
-            if !terminal && let Some(report) = q.one("SELECT payload FROM job_outcomes WHERE job=? AND turn=?",
-                &[&job,&row["turn"].as_i64()])? {
-                item["outcome"] = serde_json::from_str(str_of(&report,"payload"))?;
-            }
-            append(0,item);
+    if cursor < 0 {
+        let mut item = json!({"seq":0,"job":job,"role":row["role"],"assignment":row["body"],"state":row["state"]});
+        if !terminal && let Some(report) = q.one("SELECT payload FROM job_outcomes WHERE job=? AND turn=?",
+            &[&job,&row["turn"].as_i64()])? {
+            item["outcome"] = serde_json::from_str(str_of(&report,"payload"))?;
         }
+        append(0,item);
+    }
+    if terminal {
         let seq = q.int(
-            "SELECT coalesce(max(seq),1) FROM events WHERE ticket=? AND job=?",
-            &[&who.ticket, &job],
+            "SELECT coalesce(max(seq),1) FROM events WHERE ticket=? AND job=?", &[&who.ticket, &job],
         )?;
-        if terminal && cursor < seq {
+        if cursor < seq {
             let (receipt, mut item) = final_record(q, &row)?;
             item["seq"] = json!(seq);
-            if append(seq, item)
-                && let Some(id) = receipt
-            {
-                claim_receipt(q, who, id)?;
+            if append(seq, item) && let Some(id) = receipt {
+                collect_claim(q, who, id, claims)?;
             }
-        }
-    } else {
-        let predicate = match view {
-            "messages" => {
-                "((e.kind='note' AND EXISTS(SELECT 1 FROM mailbox m WHERE m.seq=e.seq
-                AND ((m.source=?3 AND m.target=?2) OR (e.job=?2 AND m.target=?3)))) OR
-                (e.kind='reply' AND e.job=?2 AND EXISTS(SELECT 1 FROM jobs WHERE id=?2 AND parent=?3)))"
-            }
-            _ => bail!("[invalid] unknown view"),
-        };
-        let sql = format!(
-            "SELECT e.seq,e.kind,e.payload FROM events e WHERE e.ticket=?1 AND e.seq>?4 AND {predicate} ORDER BY e.seq"
-        );
-        let mut stmt = q.conn().prepare_cached(&sql)?;
-        let mut rows = stmt.query(rusqlite::params![who.ticket, job, who.id, cursor])?;
-        while let Some(event) = rows.next()? {
-            let seq: i64 = event.get(0)?;
-            let kind: String = event.get(1)?;
-            let data: Value = serde_json::from_str(event.get_ref(2)?.as_str()?)?;
-            let receipt = if kind == "reply" {
-                q.one("SELECT id,state,outcome FROM receipts WHERE job=? AND reply_seq=?", &[&job, &seq])?
-            } else { None };
-            let mut item = if let Some(r) = &receipt {
-                terminal_metadata(str_of(r, "state"), &data["text"], r["outcome"].as_str())?
-            } else { json!({}) };
-            item["seq"] = json!(seq);
-            item["kind"] = json!(kind);
-            item["data"] = data;
-            if !append(seq, item) { break; }
-            if let Some(r) = receipt { claim_receipt(q, who, int_of(&r, "id"))?; }
         }
     }
     let mut out = json!({"items":items});
@@ -538,7 +551,7 @@ mod tests {
             let mut found = Vec::new();
             let mut empty_pages = 0;
             loop {
-                let page = read(q, who, &json!({"job":2,"view":"activity","cursor":cursor,"max_chars":1}))?;
+                let page = read_page(q, who, &json!({"job":2,"view":"activity","cursor":cursor,"max_chars":1}), &mut vec![])?;
                 let items = page["items"].as_array().unwrap();
                 assert!(items.len() <= 1);
                 empty_pages += usize::from(items.is_empty());
@@ -548,10 +561,10 @@ mod tests {
                     assert_eq!(page["next_cursor"], 128);
                 }
                 let Some(next) = page["next_cursor"].as_i64() else {
-                    assert!(4100 - cursor <= ACTIVITY_SCAN);
+                    assert!(4100 - cursor <= EVENT_PAGE_ROWS);
                     break;
                 };
-                assert!(next > cursor && next - cursor <= ACTIVITY_SCAN);
+                assert!(next > cursor && next - cursor <= EVENT_PAGE_ROWS);
                 cursor = next;
             }
             assert!(empty_pages >= 30);
@@ -566,7 +579,7 @@ mod tests {
         let db = crate::db::Db::open(dir.path()).unwrap();
         db.with(|q| {
             let mut stmt = q.conn().prepare(&format!("EXPLAIN QUERY PLAN {ACTIVITY_PAGE_SQL}"))?;
-            let plan = stmt.query_map(rusqlite::params![1, 2, 1024, ACTIVITY_SCAN], |r| r.get::<_, String>(3))?
+            let plan = stmt.query_map(rusqlite::params![1, 2, 1024, EVENT_PAGE_ROWS], |r| r.get::<_, String>(3))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             assert!(plan.iter().any(|s| s.contains("SEARCH events USING INDEX events_ticket (ticket=? AND seq>?)")), "{plan:?}");
             assert!(!plan.iter().any(|s| s.contains("TEMP B-TREE")), "{plan:?}");
@@ -593,7 +606,13 @@ mod tests {
                 UPDATE jobs SET state='running' WHERE id=2;
                 UPDATE jobs SET state='done',result='second attempt' WHERE id=2;",
             )?;
-            let page = read(q, parent, &json!({"job":2}))?;
+            let deliver = || -> Result<Value> {
+                let mut claims = vec![];
+                let page = read_page(q, parent, &json!({"job":2}), &mut claims)?;
+                for id in claims { claim_receipt(q, parent, id)?; }
+                Ok(page)
+            };
+            let page = deliver()?;
             assert_eq!(page["items"][1]["result"], "second attempt");
             assert_eq!(
                 q.int(
@@ -614,7 +633,7 @@ mod tests {
                 q.int("SELECT count(*) FROM receipts WHERE delivered_turn IS NULL", &[])?,
                 2
             );
-            read(q, parent, &json!({"job":2}))?;
+            deliver()?;
             q.end_turn(parent, "completed", false)?;
             q.end_turn(parent, "interrupted", false)?;
             assert_eq!(

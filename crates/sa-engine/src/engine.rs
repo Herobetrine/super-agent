@@ -343,6 +343,22 @@ impl Turn {
         lock(&self.menus)
     }
 
+    /// A completed probe supersedes the provisional menu captured at admission.
+    pub(crate) fn delegation_menu(&self, name: &str) -> (Value, Value) {
+        let inner = self.inner();
+        let admitted = self.menus().get(name).cloned();
+        let cached = lock(&inner.catalog_cache).get(name).map(|e| e.value.clone());
+        let probed = cached.is_some();
+        let adapter = inner.adapters.get(name);
+        let catalog = cached.or_else(|| adapter.map(|a| a.local_catalog())).unwrap_or(Value::Null);
+        let menu = admitted.filter(|m| !(probed && m["partial"] == true)).unwrap_or_else(|| {
+            let selected = catalog_selection(&self.job, &parse(Some(&self.job.agent_routes)), name, Some(&catalog));
+            p::delegate_options(Some(&catalog), selected.as_ref(), adapter.map(Arc::as_ref))
+                .ok().flatten().unwrap_or(Value::Null)
+        });
+        (menu, catalog)
+    }
+
     pub(crate) fn bus_capabilities(&self, search: &str) -> Result<Value> {
         use crate::adapter::OptionKind;
         let inner = self.inner();
@@ -353,21 +369,8 @@ impl Turn {
         let mut omitted = 0;
         for name in AGENTS {
             let adapter = inner.adapters.get(name);
-            let cached = lock(&inner.catalog_cache).get(name).map(|e| e.value.clone());
-            let catalog = cached
-                .or_else(|| adapter.map(|a| a.local_catalog()))
-                .unwrap_or(Value::Null);
+            let (menu, catalog) = self.delegation_menu(name);
             let selection = catalog_selection(&self.job, &selected, name, Some(&catalog));
-            let menu = self
-                .menus()
-                .get(name)
-                .cloned()
-                .or_else(|| {
-                    p::delegate_options(Some(&catalog), selection.as_ref(), adapter.map(Arc::as_ref))
-                        .ok()
-                        .flatten()
-                })
-                .unwrap_or(Value::Null);
             let mut reason = if adapter.is_none() {
                 Some("not_installed")
             } else if menu["models"].is_null() {
@@ -3546,7 +3549,7 @@ impl Inner {
         // A bounced completion claim has no accepted agent outcome yet.
         let outcome = if bounce { None } else { p::last_final_control(text, "SA_REPORT") };
         let ask = p::last_final_control(text, "SA_ASK");
-        q.record_outcome(job.who(), outcome.as_ref())?;
+        q.record_outcome(job.who(), outcome.as_ref(), !check_failed)?;
         let reports = &turn.reports;
         let seen: HashMap<i64, &Value> = reports
             .iter()

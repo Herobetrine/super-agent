@@ -266,6 +266,9 @@ fn check(q: &Q, turn: &Turn, cmd: &Value) -> Result<Option<Child>> {
     if (has_model || has_effort || has_options || has_profile) && (job.parent.is_some() || !routing) {
         return Err(forbidden("只有当前获授权的主控可指定子任务模型、思考强度、路由选项和权限"));
     }
+    if !job.is_root() && body.trim() == job.body.trim() {
+        return Err(rejected("[invalid] Do your assignment yourself, or report that you cannot."));
+    }
     let requested = o.get("permission_profile").and_then(Value::as_str);
     if has_profile && !requested.is_some_and(|r| p::child_profiles(&job.profile).contains(&r)) {
         return Err(forbidden("子任务权限不能超出上级范围"));
@@ -277,12 +280,13 @@ fn check(q: &Q, turn: &Turn, cmd: &Value) -> Result<Option<Child>> {
         return Err(rejected("思考强度无效"));
     }
     let effort = o.get("reasoning_effort").and_then(Value::as_str);
+    let menu = (has_model || has_effort || has_options).then(|| turn.delegation_menu(to).0);
     let default_model = if (has_effort || has_options) && !has_model {
-        turn.menus().get(to).and_then(|menu| menu["default_model"].as_str()).map(str::to_string)
+        menu.as_ref().and_then(|menu| menu["default_model"].as_str())
     } else {
         None
     };
-    let model = o.get("model").and_then(Value::as_str).or(default_model.as_deref());
+    let model = o.get("model").and_then(Value::as_str).or(default_model);
     if (has_effort || has_options) && model.is_none() {
         return Err(rejected("所选执行端没有可用模型目录"));
     }
@@ -341,8 +345,7 @@ fn check(q: &Q, turn: &Turn, cmd: &Value) -> Result<Option<Child>> {
     }
     let mut selection = None;
     if let Some(model) = model {
-        let menus = turn.menus();
-        let menu = menus.get(to);
+        let menu = menu.as_ref();
         let listed = menu
             .and_then(|m| m.get("models"))
             .and_then(Value::as_array)
