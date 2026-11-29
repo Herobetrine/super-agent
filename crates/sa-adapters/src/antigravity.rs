@@ -624,7 +624,15 @@ async fn discover_sources(
     })
 }
 
+fn mounts_account_bus(high: bool, provider: &str, settings: &Value) -> bool {
+    high && provider == "google" && image_account_settings(settings).is_ok()
+}
+
 impl Adapter for Antigravity {
+    fn mounts_bus(&self, profile: &str, route: &Route) -> bool {
+        mounts_account_bus(sa_engine::protocol::is_full(profile), &route.provider, &native_settings(&self.sys))
+    }
+
     fn capabilities(&self, _route: Option<&Route>) -> AdapterCapabilities {
         // agy's thinking level is the same native setting as reasoning_effort,
         // which the catalog already validates per model and maps to --effort
@@ -786,10 +794,7 @@ async fn run(
         .ok_or_else(|| route_gone("本机未安装所选原生执行端"))?;
     // `--settings` rejects `mcpServers`; only ACP `session/new` mounts a server
     // for one session. The ACP path is wired for the Google account source.
-    let bus = high
-        && req.bus.is_some()
-        && s.provider == "google"
-        && image_account_settings(&native_settings(sys)).is_ok();
+    let bus = req.bus.is_some() && mounts_account_bus(high, &s.provider, &native_settings(sys));
     if !req.images.is_empty() || bus {
         // ACP reads permissions from its actual settings file. Root
         // --settings overrides are not propagated into the ACP server.
@@ -1042,6 +1047,18 @@ pub(crate) use tests::fixture_sys;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bus_requires_full_google_route_with_compatible_account_settings() {
+        use super::mounts_account_bus;
+        use serde_json::json;
+        let account = json!({"auth":{"type":"oauth-personal"}});
+        assert!(mounts_account_bus(true, "google", &account));
+        assert!(!mounts_account_bus(false, "google", &account));
+        assert!(!mounts_account_bus(true, "adc", &account));
+        assert!(!mounts_account_bus(true, "google", &json!({"modelProvider":"gemini"})));
+        assert!(!mounts_account_bus(true, "google", &json!({"auth":{"type":"api-key"}})));
+    }
+
     use super::*;
 
     struct Allow;

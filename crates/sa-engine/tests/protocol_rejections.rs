@@ -199,7 +199,7 @@ async fn corrected_send_in_the_same_native_turn_creates_one_child() {
         let (corrected, reply) = (corrected.clone(), reply.clone());
         async move {
             if c.depth() == 0 {
-                return Ok(if c.turn() == 1 { send(json!({"to": "claude"})) } else { "父任务汇总".into() });
+                return Ok(if c.turn() == 1 { send(json!({"to": "claude", "body": "组织审计并汇总核对结果"})) } else { "父任务汇总".into() });
             }
             if c.depth() == 2 {
                 return Ok("合法孙任务完成".into());

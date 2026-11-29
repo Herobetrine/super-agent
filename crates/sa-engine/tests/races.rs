@@ -237,7 +237,7 @@ impl Race {
 }
 
 fn complete(id: &str) -> String {
-    send(json!({"id":id,"wake":"complete","body":"fixture complete work"}))
+    send(json!({"id":id,"wake":"complete","body":format!("Complete the {id} task")}))
 }
 
 fn ask() -> String {

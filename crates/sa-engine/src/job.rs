@@ -221,14 +221,22 @@ pub fn envelope(q: &Q, j: &JobCtx, harness_health: Value, native_images: impl Fn
         .unwrap_or_default();
     let c = q.one("SELECT * FROM continuous_runs WHERE ticket=?", &[&j.ticket])?;
     let floor = c.as_ref().map(|c| int_of(c, "boundary_job")).unwrap_or(0);
+    let withheld: std::collections::HashSet<i64> = q.all(
+        "SELECT job FROM bus_grouped_jobs WHERE owner=?", &[&j.id],
+    )?.iter().map(|r| int_of(r,"job")).collect();
     let mut reports = vec![];
     for r in q.all(
         "SELECT j.id,j.agent AS sender,j.role,j.body AS assignment,j.state,j.result,f.replacement,o.turn AS outcome_turn,o.payload AS outcome,k.turn AS checks_turn,k.payload AS checks,j.turn AS child_turn,
         CASE WHEN j.state='cancelled' THEN (SELECT r.outcome FROM receipts r WHERE r.job=j.id AND r.turn=j.turn AND r.state='cancelled' ORDER BY r.id DESC LIMIT 1) END AS cancellation,
-        EXISTS(SELECT 1 FROM receipts r WHERE r.parent=?1 AND r.delivered_turn IS NULL AND r.disposed IS NULL AND r.job=j.id) AS fresh
+        EXISTS(SELECT 1 FROM receipts r WHERE r.parent=?1 AND r.delivered_turn IS NULL AND r.disposed IS NULL AND r.job=j.id
+          AND NOT EXISTS(SELECT 1 FROM bus_grouped_jobs w WHERE w.owner=?1 AND w.job=j.id)) AS fresh
       FROM jobs j LEFT JOIN job_failovers f ON f.original=j.id LEFT JOIN job_outcomes o ON o.job=j.id LEFT JOIN job_checks k ON k.job=j.id WHERE j.parent=?1 AND (j.id>?2 OR fresh) ORDER BY j.id",
         &[&j.id, &floor],
     )? {
+        if withheld.contains(&int_of(&r, "id")) {
+            reports.push(json!({"id":r["id"],"state":"pending"}));
+            continue;
+        }
         let failure = failure_of(q, j.ticket, int_of(&r, "id"), str_of(&r, "state"))?;
         let mut r = r;
         let fresh = r.remove("fresh").and_then(|v| v.as_i64()) == Some(1);
@@ -326,7 +334,10 @@ pub fn envelope(q: &Q, j: &JobCtx, harness_health: Value, native_images: impl Fn
             &[&j.ticket, &floor],
         )?
         .into_iter()
-        .map(Value::Object)
+        .map(|mut row| {
+            if withheld.contains(&int_of(&row, "job")) { row.insert("state".into(), json!("pending")); }
+            Value::Object(row)
+        })
         .collect();
     let autonomy = match &c {
         Some(c) => json!({
@@ -349,6 +360,9 @@ pub fn envelope(q: &Q, j: &JobCtx, harness_health: Value, native_images: impl Fn
     m.insert("project".into(), t.get("cwd").cloned().unwrap_or(Value::Null));
     m.insert("goal".into(), t.get("goal").cloned().unwrap_or(Value::Null));
     m.insert("assignment".into(), json!(j.body));
+    if let Some(contract) = q.one("SELECT schema FROM bus_outputs WHERE job=?", &[&j.id])? {
+        m.insert("output_schema".into(), serde_json::from_str(str_of(&contract,"schema"))?);
+    }
     m.insert("objective".into(), objective);
     m.insert("previous_reply".into(), json!(j.result));
     // A job row is the current projection. A receipt is one immutable
@@ -357,7 +371,13 @@ pub fn envelope(q: &Q, j: &JobCtx, harness_health: Value, native_images: impl Fn
     for row in q.all("SELECT r.id,r.job,r.turn,r.state,r.outcome,r.reply_seq,
             CASE WHEN r.reply_seq IS NULL THEN r.result ELSE json_extract(e.payload,'$.text') END AS result
         FROM receipts r LEFT JOIN events e ON e.seq=r.reply_seq
-        WHERE r.parent=? AND r.delivered_turn IS NULL AND r.disposed IS NULL ORDER BY r.job,r.id", &[&j.id])? {
+        WHERE r.id IN (SELECT pending.id FROM receipts pending WHERE pending.parent=?1
+            AND pending.delivered_turn IS NULL AND pending.disposed IS NULL
+            AND NOT EXISTS(SELECT 1 FROM bus_grouped_jobs WHERE owner=?1 AND job=pending.job)
+            UNION ALL SELECT o.receipt FROM bus_observations o JOIN receipts observed ON observed.id=o.receipt
+              WHERE o.owner=?1 AND o.delivered_turn IS NULL
+              AND NOT EXISTS(SELECT 1 FROM bus_grouped_jobs w WHERE w.owner=?1 AND w.job=observed.job))
+        ORDER BY r.job,r.id", &[&j.id])? {
         anyhow::ensure!(row["reply_seq"].is_null() || row["result"].is_string(), "missing receipt reply {}", row["id"]);
         let job = int_of(&row, "job");
         let outcome = row["outcome"].as_str().map(serde_json::from_str::<Value>).transpose()?.unwrap_or(Value::Null);

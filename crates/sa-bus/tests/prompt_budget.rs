@@ -11,6 +11,7 @@ macro_rules! guide_lengths {
 fn guide_and_tool_json_stay_within_the_reviewed_budget() {
     let guides = guide_lengths!(
         BASE,
+        CONTROL_DISPATCH,
         CONCISE_HANDOFFS,
         CONTINUOUS,
         LEGACY_AUTO,

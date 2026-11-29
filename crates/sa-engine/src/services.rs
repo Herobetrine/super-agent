@@ -67,6 +67,8 @@ pub trait Extensions: Send + Sync {
 /// admission and revokes it when the turn ends.
 pub trait Bus: Send + Sync {
     fn grant(&self, ticket: i64, job: i64, turn: i64, agent: &str) -> Option<crate::adapter::BusGrant>;
+    /// Couple orchestration to the admitted turn and its permission ceiling.
+    fn bind_turn(&self, _token: &str, _turn: std::sync::Weak<crate::engine::Turn>) {}
     fn revoke(&self, token: &str);
 }
 

@@ -15,6 +15,34 @@ use std::net::TcpListener;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
+#[path = "../../sa-engine/tests/common/mod.rs"]
+mod common;
+
+const ORCHESTRATION: [&str; 7] = [
+    "capabilities",
+    "delegate",
+    "continue_task",
+    "cancel_task",
+    "read_task",
+    "background_wait",
+    "submit_output",
+];
+
+fn has_job_receipt(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => {
+            (map.get("job").and_then(Value::as_i64).is_some_and(|id| id > 0)
+                && map.get("work_state").is_some_and(Value::is_string))
+                || map.values().any(has_job_receipt)
+        }
+        Value::Array(items) => items.iter().any(has_job_receipt),
+        Value::String(s) if s.starts_with(['{', '[']) => {
+            serde_json::from_str(s).ok().as_ref().is_some_and(has_job_receipt)
+        }
+        _ => false,
+    }
+}
+
 struct Host;
 
 impl TurnHost for Host {
@@ -28,7 +56,7 @@ impl TurnHost for Host {
 }
 
 /// Anthropic Messages stub: asks for `mcp__sa_bus__send` once, then ends.
-fn model() -> u16 {
+fn model(delegate: bool) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || {
@@ -52,7 +80,15 @@ fn model() -> u16 {
                 let mut body = vec![0; length];
                 reader.read_exact(&mut body).unwrap();
                 let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-                let has_bus = req["tools"].as_array().into_iter().flatten().any(|t| t["name"] == "mcp__sa_bus__send");
+                let tools = req["tools"].as_array().into_iter().flatten().collect::<Vec<_>>();
+                let has_bus = if delegate {
+                    ORCHESTRATION.iter().all(|name|tools.iter().any(|t|t["name"]==format!("mcp__sa_bus__{name}")))
+                } else { tools.iter().any(|t|t["name"]=="mcp__sa_bus__send") };
+                let (name,args) = if delegate {
+                    ("mcp__sa_bus__delegate",json!({"to":"deepseek","body":"loopback child","client_request_id":"stub"}))
+                } else {
+                    ("mcp__sa_bus__send",json!({"to":"lead","body":"hello from claude"}))
+                };
                 let answered = body.windows(11).any(|w| w == b"tool_result");
                 let model = req["model"].as_str().unwrap_or("m").to_string();
                 let (kind, payload) = if head.starts_with("GET") {
@@ -60,13 +96,14 @@ fn model() -> u16 {
                 } else {
                     let block = if has_bus && !answered {
                         vec![
-                            json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_bus","name":"mcp__sa_bus__send","input":{}}}),
-                            json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"to\":\"lead\",\"body\":\"hello from claude\"}"}}),
+                            json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_bus","name":name,"input":{}}}),
+                            json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":args.to_string()}}),
                         ]
                     } else {
                         vec![
                             json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
-                            json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"done"}}),
+                            json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":
+                                if delegate && has_job_receipt(&req["messages"]) {"stub received job id"} else {"done"}}}),
                         ]
                     };
                     let stop = if has_bus && !answered { "tool_use" } else { "end_turn" };
@@ -99,6 +136,137 @@ fn sys(home: &std::path::Path) -> Sys {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cold_claude_lead_joins_discovery_for_its_persisted_route() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    const MODEL: &str = "claude-haiku-5-5";
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let requests = Arc::new(AtomicUsize::new(0));
+    let refreshing = common::Gate::new();
+    let release = common::Gate::new();
+    let overlap = common::Gate::new();
+    let server = tokio::spawn({
+        let (requests, refreshing, release, overlap) =
+            (requests.clone(), refreshing.clone(), release.clone(), overlap.clone());
+        async move {
+            loop {
+                let (socket, _) = listener.accept().await.unwrap();
+                let (refreshing, release, overlap) = (refreshing.clone(), release.clone(), overlap.clone());
+                let n = requests.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut reader = tokio::io::BufReader::new(socket);
+                    let mut line = String::new();
+                    reader.read_line(&mut line).await.unwrap();
+                    assert!(line.starts_with("GET /v1/models"));
+                    loop {
+                        line.clear();
+                        if reader.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                            break;
+                        }
+                    }
+                    // First GET primes the original journal. Hold the reopened engine's
+                    // refresh. An independent launch probe would receive an incomplete list.
+                    let model = match n {
+                        0 => MODEL,
+                        1 => {
+                            refreshing.open();
+                            release.wait().await;
+                            MODEL
+                        }
+                        _ => {
+                            overlap.open();
+                            "other-model"
+                        }
+                    };
+                    let body = json!({"data":[{"id":model}],"has_more":false}).to_string();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    reader.into_inner().write_all(response.as_bytes()).await.unwrap();
+                });
+            }
+        }
+    });
+
+    let mut fx = common::Fx::new(
+        common::script(|_| async { panic!("unexpected fake turn") }),
+        common::t1_catalog(),
+    );
+    fx.engine.close().await;
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path();
+    let mut env = sys(path);
+    env.set("PATH", path.to_string_lossy());
+    std::fs::copy(
+        env!("CARGO_BIN_EXE_sa-replay-cli"),
+        path.join(format!("claude{}", std::env::consts::EXE_SUFFIX)),
+    )
+    .unwrap();
+    let script = path.join("turn.jsonl");
+    let transcript = [
+        json!({"expect_args":{"pair":["--model",MODEL],"present":true}}),
+        json!({"expect":{"record":{"type":"user"}}}),
+        json!({"emit":{"type":"system","subtype":"init","session_id":"cold-lead","model":MODEL}}),
+        json!({"emit":{"type":"result","subtype":"success","session_id":"cold-lead","result":"first turn complete","is_error":false}}),
+        json!({"wait_for_close":true}),
+    ];
+    std::fs::write(
+        &script,
+        transcript.iter().map(Value::to_string).collect::<Vec<_>>().join("\n"),
+    )
+    .unwrap();
+    env.set("SA_REPLAY_SCRIPT", script.to_string_lossy());
+    env.set("SA_REPLAY_RECEIPT", path.join("calls").to_string_lossy());
+    std::fs::create_dir(path.join(".claude")).unwrap();
+    std::fs::write(
+        path.join(".claude/settings.json"),
+        json!({"env":{
+            "ANTHROPIC_BASE_URL":base,"ANTHROPIC_AUTH_TOKEN":"fixture-only"
+        }})
+        .to_string(),
+    )
+    .unwrap();
+
+    let open = || sa_engine::Engine::open(&fx.data, vec![Arc::new(Claude::new(env.clone()))], common::quiet()).unwrap();
+    fx.engine = open();
+    let catalog = fx.engine.request_catalog("claude", true).await.unwrap();
+    let provider = catalog["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["catalog_complete"] == true && p["models"].as_array().unwrap().iter().any(|m| m["id"] == MODEL))
+        .unwrap();
+    let mut params = fx.params().lead("claude").profile("readonly");
+    params.selections = Some(json!({"claude":{"provider":provider["id"],"mode":"cli","model":MODEL}}));
+    let ticket = fx.create(params).await;
+    fx.engine.close().await;
+    fx.engine = open();
+    let (_, refresh) = fx.engine.catalog_updates("claude", true);
+    tokio::time::timeout(std::time::Duration::from_secs(10), refreshing.wait())
+        .await
+        .unwrap();
+    fx.engine.start().unwrap();
+    fx.until(|| fx.int("SELECT count(*) FROM events WHERE kind='context.selection'") == 1)
+        .await;
+    let early = tokio::time::timeout(std::time::Duration::from_millis(300), overlap.wait()).await;
+    release.open();
+    refresh.unwrap().await.unwrap();
+    assert!(early.is_err(), "launch issued a competing model probe");
+    fx.finish(ticket, "done").await;
+    assert_eq!(fx.int("SELECT count(*) FROM events WHERE kind='turn.admitted'"), 1);
+    assert_eq!(
+        fx.int("SELECT count(*) FROM events WHERE kind='turn.retry_scheduled'"),
+        0
+    );
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
+    fx.engine.close().await;
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn claude_full_access_turn_sends_through_the_bus() {
     if std::env::var("SA_LOCAL_GATEWAY_CLI").is_err() {
         eprintln!("set SA_LOCAL_GATEWAY_CLI=1 to run the installed Claude CLI against loopback stubs");
@@ -119,7 +287,7 @@ async fn claude_full_access_turn_sends_through_the_bus() {
     let grant = bus.grant(1, 2, 1, "claude");
 
     let home = tempfile::tempdir().unwrap();
-    let base = format!("http://127.0.0.1:{}", model());
+    let base = format!("http://127.0.0.1:{}", model(false));
     std::fs::create_dir_all(home.path().join(".claude")).unwrap();
     std::fs::write(
         home.path().join(".claude/settings.json"),
@@ -162,7 +330,7 @@ async fn claude_full_access_turn_sends_through_the_bus() {
 }
 
 /// OpenAI Responses stub: asks for the bus `send` function once, then ends.
-fn responses() -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
+fn responses(delegate: bool) -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let seen: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
@@ -197,13 +365,20 @@ fn responses() -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
                     ("application/json", json!({"object":"list","data":[{"id":"stub-model","object":"model"}],"models":[]}).to_string())
                 } else {
                     // Codex 0.169 exposes an MCP server as one `namespace` tool.
-                    let mounted = names.iter().any(|n| n == "mcp__sa_bus");
+                    let mounted = req["tools"].as_array().into_iter().flatten().any(|ns|
+                        ns["name"]=="mcp__sa_bus" && (!delegate || ORCHESTRATION.iter().all(|name|
+                            ns["tools"].as_array().into_iter().flatten().any(|tool| tool["name"]==*name))));
+                    let (name,args) = if delegate {
+                        ("delegate",json!({"to":"deepseek","body":"loopback child","client_request_id":"stub"}))
+                    } else {
+                        ("send",json!({"to":"lead","body":"hello from codex"}))
+                    };
                     let answered = body.windows(20).any(|w| w == b"function_call_output");
                     let item = match (mounted, answered) {
-                        (true, false) => json!({"type":"function_call","id":"fc_1","call_id":"call_1","namespace":"mcp__sa_bus","name":"send",
-                            "arguments":"{\"to\":\"lead\",\"body\":\"hello from codex\"}","status":"completed"}),
+                        (true, false) => json!({"type":"function_call","id":"fc_1","call_id":"call_1","namespace":"mcp__sa_bus","name":name,
+                            "arguments":args.to_string(),"status":"completed"}),
                         _ => json!({"type":"message","id":"msg_1","role":"assistant","status":"completed",
-                            "content":[{"type":"output_text","text":"done","annotations":[]}]}),
+                            "content":[{"type":"output_text","text":if delegate && has_job_receipt(&req["input"]) {"stub received job id"} else {"done"},"annotations":[]}]}),
                     };
                     let usage = json!({"input_tokens":1,"input_tokens_details":{"cached_tokens":0},"output_tokens":1,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":2});
                     let events = [
@@ -241,7 +416,7 @@ async fn codex_full_access_turn_sends_through_the_bus() {
     .unwrap();
     let bus = CollabBus::start(data.path(), None).await.unwrap();
     let grant = bus.grant(1, 2, 1, "codex");
-    let (port, seen) = responses();
+    let (port, seen) = responses(false);
     let home = tempfile::tempdir().unwrap();
     let mut sys = sys(home.path());
     sys.set("CODEX_HOME", home.path().join(".codex").to_string_lossy());
@@ -284,6 +459,126 @@ async fn codex_full_access_turn_sends_through_the_bus() {
     assert_eq!(notes.len(), 1, "the lead must hold the bus message");
     assert_eq!(notes[0]["body"], "hello from codex");
     assert_eq!(notes[0]["sender"], "codex (#2)");
+}
+
+/// Only the lead uses the installed CLI. Dispatch, the returned job id and
+/// the child's admission use the real engine and real HTTP bus.
+async fn delegate_through_cli(adapter: Arc<dyn Adapter>, route: Route) {
+    let agent = adapter.agent();
+    let mut fx = common::Fx::new(
+        common::script(move |ctx| {
+            let adapter = adapter.clone();
+            let route = route.clone();
+            async move {
+                if ctx.depth() > 0 || ctx.turn() > 1 {
+                    return Ok("reviewed".into());
+                }
+                let mut req = ctx.req;
+                req.route = route;
+                let outcome = adapter.run(req, ctx.host, ctx.events, ctx.cancel).await?;
+                assert!(
+                    outcome.text.contains("stub received job id"),
+                    "CLI did not return a delegate result"
+                );
+                Ok(outcome.text)
+            }
+        }),
+        common::t1_catalog(),
+    );
+    let bus = CollabBus::start(&fx.data, None).await.unwrap();
+    fx.restart(sa_engine::EngineOptions {
+        bus: Some(bus),
+        ..common::quiet()
+    })
+    .await;
+    let ticket = fx.begin(fx.params().profile("full").lead(agent)).await;
+    fx.finish(ticket, "done").await;
+    assert_eq!(
+        fx.int("SELECT count(*) FROM jobs WHERE parent IS NOT NULL AND body='loopback child' AND state='done'"),
+        1
+    );
+    assert_eq!(
+        fx.int("SELECT count(*) FROM bus_requests WHERE tool='delegate' AND request='stub'"),
+        1
+    );
+    fx.engine.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn claude_lists_orchestration_and_receives_delegate_job_id() {
+    if std::env::var("SA_LOCAL_GATEWAY_CLI").as_deref() != Ok("1") {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let base = format!("http://127.0.0.1:{}", model(true));
+    std::fs::create_dir_all(home.path().join(".claude")).unwrap();
+    std::fs::write(
+        home.path().join(".claude/settings.json"),
+        json!({"env":{"ANTHROPIC_BASE_URL":base,"ANTHROPIC_AUTH_TOKEN":"dummy"}}).to_string(),
+    )
+    .unwrap();
+    let adapter = Arc::new(Claude::new(sys(home.path())));
+    let cat = adapter.catalog().await.unwrap().value;
+    let provider = cat["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["available"] == true && p["label"].as_str().is_some_and(|s| s.ends_with("native")))
+        .unwrap();
+    delegate_through_cli(
+        adapter,
+        Route {
+            provider: provider["id"].as_str().unwrap().into(),
+            model: "claude-opus-5-5".into(),
+            mode: "cli".into(),
+            options: Default::default(),
+            reasoning_effort: None,
+        },
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn codex_lists_orchestration_and_receives_delegate_job_id() {
+    if std::env::var("SA_LOCAL_GATEWAY_CLI").as_deref() != Ok("1") {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let (port, _) = responses(true);
+    let mut env = sys(home.path());
+    env.set("CODEX_HOME", home.path().join(".codex").to_string_lossy());
+    std::fs::create_dir_all(home.path().join(".codex")).unwrap();
+    let provider = sa_store::providers::CustomProvider {
+        id: "stub".into(),
+        agent: "codex".into(),
+        name: "stub".into(),
+        base_url: format!("http://127.0.0.1:{port}/v1"),
+        key_env: String::new(),
+        models: vec!["stub-model".into()],
+        enabled: true,
+    };
+    let adapter = Arc::new(sa_adapters::codex::Codex::with_registry(
+        env,
+        sa_adapters::custom::registry(vec![provider]),
+    ));
+    let cat = adapter.catalog().await.unwrap().value;
+    let provider = cat["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["label"].as_str().is_some_and(|s| s.contains("stub")))
+        .unwrap();
+    delegate_through_cli(
+        adapter,
+        Route {
+            provider: provider["id"].as_str().unwrap().into(),
+            model: "stub-model".into(),
+            mode: "cli".into(),
+            options: Default::default(),
+            reasoning_effort: None,
+        },
+    )
+    .await;
 }
 
 /// Engine-like host: hands unread mailbox notes to adapters that can steer
