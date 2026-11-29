@@ -1,0 +1,4 @@
+{"expect":{"method":"initialize","params":{"capabilities":{}}}}
+{"respond":{"userAgent":"replay-cli"}}
+{"expect":{"method":"initialized","params":{},"notification":true}}
+{"expect":{"params":{"approvalPolicy":{"granular":{"sandbox_approval":false,"rules":false,"mcp_elicitations":true,"request_permissions":false,"skill_approval":false}}}}}

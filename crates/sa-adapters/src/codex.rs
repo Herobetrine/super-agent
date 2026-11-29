@@ -63,8 +63,12 @@ struct Policy {
 }
 
 impl Policy {
+    fn uses_granular(&self) -> bool {
+        self.native && self.granular
+    }
+
     fn wire_review(&self) -> Value {
-        if self.native && self.granular {
+        if self.uses_granular() {
             json!({"granular":{"sandbox_approval":false,"rules":false,"mcp_elicitations":true,
                 "request_permissions":false,"skill_approval":false}})
         } else {
@@ -73,7 +77,9 @@ impl Policy {
     }
 
     fn confirms_review(&self, value: &Value) -> bool {
-        if !self.native || !self.granular { return value.as_str() == Some(self.review); }
+        if !self.uses_granular() {
+            return value.as_str() == Some(self.review);
+        }
         let mut actual = value.clone();
         if let Some(fields) = actual.get_mut("granular").and_then(Value::as_object_mut) {
             for optional in ["request_permissions", "skill_approval"] {
@@ -619,7 +625,10 @@ impl Turn {
         let mut cancelling = false;
         let mut poll = tokio::time::interval(STEER_POLL);
         poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut capabilities = json!({"experimentalApi": self.perm.review == "on-request"});
+        let mut capabilities = json!({});
+        if self.perm.uses_granular() {
+            capabilities["experimentalApi"] = json!(true);
+        }
         if self.perm.opt_out_diff {
             capabilities["optOutNotificationMethods"] = json!(["turn/diff/updated"]);
         }
