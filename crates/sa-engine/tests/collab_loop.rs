@@ -227,7 +227,7 @@ async fn root_question_parks_until_answer_and_answer_is_delivered_once() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn asking_child_keeps_parent_asleep_when_its_sibling_finishes() {
+async fn escalated_child_question_keeps_parent_asleep_when_its_sibling_finishes() {
     let sibling = Gate::new();
     let fx = Fx::new(script({
         let sibling = sibling.clone();
@@ -241,6 +241,10 @@ async fn asking_child_keeps_parent_asleep_when_its_sibling_finishes() {
                             send(json!({"id": "asker", "body": "asker"})),
                             send(json!({"id": "sibling", "body": "sibling"})),
                         ].join("\n"));
+                    }
+                    if c.turn() == 2 {
+                        let note = packet["notes"].as_array().unwrap().iter().find(|n| n["question"].is_i64()).unwrap();
+                        return Ok(wire("SA_ESCALATE",json!({"question":note["question"]})));
                     }
                     assert_eq!(packet["reports"].as_array().unwrap().len(), 2);
                     assert!(packet["reports"].as_array().unwrap().iter().all(|row| row["state"] == "done"));
@@ -257,17 +261,17 @@ async fn asking_child_keeps_parent_asleep_when_its_sibling_finishes() {
         }
     }), t1_catalog());
     let ticket = fx.begin(fx.params()).await;
-    fx.until(|| fx.engine.questions(ticket).unwrap().len() == 1
+    fx.until(|| event_count(&fx, "question.escalated") == 1
         && fx.shared.count(|call| call.packet["depth"] == 1) == 2).await;
     sibling.open();
     fx.until(|| state(&fx, child(&fx, "sibling")) == "done" && fx.engine.active_count() == 0).await;
     for _ in 0..24 { fx.engine.step(); tokio::task::yield_now().await; }
-    assert_eq!(fx.shared.count(|call| call.packet["depth"] == 0), 1);
+    assert_eq!(fx.shared.count(|call| call.packet["depth"] == 0), 2);
     assert_eq!(state(&fx, child(&fx, "asker")), "waiting");
     let question = fx.engine.questions(ticket).unwrap()[0]["id"].as_i64().unwrap();
     fx.engine.answer(question, "采用现有范围").unwrap();
     fx.finish(ticket, "done").await;
-    assert_eq!(fx.shared.count(|call| call.packet["depth"] == 0), 2);
+    assert_eq!(fx.shared.count(|call| call.packet["depth"] == 0), 3);
     fx.engine.close().await;
 }
 
@@ -656,6 +660,10 @@ async fn parked_question_outcome_and_unmet_dependency_survive_restart() {
                     send(json!({"id": "review", "body": "review", "after": ["impl"]})),
                 ].join("\n"));
             }
+            if c.turn() == 2 {
+                let id = packet["notes"].as_array().unwrap().iter().find_map(|n| n["question"].as_i64()).unwrap();
+                return Ok(wire("SA_ESCALATE",json!({"question":id})));
+            }
             assert!(packet["reports"].as_array().unwrap().iter().all(|row| row["state"] == "done"));
             return Ok("重启后完成完整闭环".into());
         }
@@ -671,7 +679,7 @@ async fn parked_question_outcome_and_unmet_dependency_survive_restart() {
         Ok("回答后完成实现".into())
     }), t1_catalog());
     let ticket = fx.begin(fx.params()).await;
-    fx.until(|| fx.engine.questions(ticket).unwrap().len() == 1 && fx.engine.active_count() == 0).await;
+    fx.until(|| event_count(&fx,"question.escalated") == 1 && fx.engine.active_count() == 0).await;
     let implementer = child(&fx, "impl");
     let reviewer = child(&fx, "review");
     let pending = fx.engine.questions(ticket).unwrap();
@@ -686,11 +694,11 @@ async fn parked_question_outcome_and_unmet_dependency_survive_restart() {
     assert_eq!(fx.all("SELECT * FROM job_deps"), deps);
     fx.engine.start().unwrap();
     for _ in 0..32 { fx.engine.step(); tokio::task::yield_now().await; }
-    assert_eq!(fx.shared.count(|_| true), 2);
+    assert_eq!(fx.shared.count(|_| true), 3);
     assert_eq!(fx.int("SELECT parked FROM questions WHERE state='pending'"), 1);
     fx.engine.answer(pending[0]["id"].as_i64().unwrap(), "继续现有范围").unwrap();
     fx.finish(ticket, "done").await;
-    assert_eq!(fx.shared.count(|call| call.packet["depth"] == 0), 2);
+    assert_eq!(fx.shared.count(|call| call.packet["depth"] == 0), 3);
     assert_eq!(state(&fx, reviewer), "done");
     assert_eq!(fx.int(&format!("SELECT count(*) FROM job_outcomes WHERE job={implementer}")), 0);
     assert_eq!(fx.int("SELECT count(*) FROM questions WHERE state='answered'"), 1);
@@ -732,7 +740,8 @@ async fn waiting_dependencies_use_neither_the_collaborator_slot_nor_reader_slice
         ..quiet()
     });
     let ticket = fx.begin(fx.params()).await;
-    fx.until(|| fx.shared.count(|call| call.packet["assignment"] == "independent") == 1).await;
+    fx.until(|| fx.shared.count(|call| call.packet["assignment"] == "independent") == 1
+        && event_count(&fx,"question.escalated") == 1).await;
     assert_eq!(fx.int("SELECT count(*) FROM job_deps"), 12);
     assert_eq!(fx.int("SELECT count(*) FROM jobs WHERE parent IS NOT NULL AND state='queued'"), 12);
     assert_eq!(fx.shared.count(|call| call.packet["assignment"] == "review"), 0);
@@ -742,7 +751,7 @@ async fn waiting_dependencies_use_neither_the_collaborator_slot_nor_reader_slice
     independent.open();
     fx.finish(ticket, "done").await;
     assert_eq!(fx.shared.count(|call| call.packet["assignment"] == "review"), 12);
-    assert_eq!(fx.shared.count(|call| call.packet["depth"] == 0), 2);
+    assert_eq!(fx.shared.count(|call| call.packet["depth"] == 0), 3);
     fx.engine.close().await;
 }
 

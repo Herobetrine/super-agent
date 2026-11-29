@@ -190,7 +190,40 @@ const MIGRATIONS: &[Migration] = &[
         needs_snapshot: true,
         apply: crate::follow_queue::migrate,
     },
+    Migration {
+        to: 3,
+        needs_snapshot: false,
+        apply: migrate_receipts,
+    },
 ];
+
+fn migrate_receipts(conn: &Connection) -> Result<()> {
+    // Engine-opened v2 journals already have this side table. Store-only
+    // journals and fresh databases reach this migration before engine setup.
+    conn.execute_batch(crate::schema::QUESTIONS)?;
+    conn.execute_batch("ALTER TABLE questions ADD COLUMN holder INTEGER;
+        ALTER TABLE questions ADD COLUMN holder_note INTEGER;
+        ALTER TABLE questions ADD COLUMN resolution_event INTEGER;
+        CREATE INDEX questions_held ON questions(holder,asked) WHERE holder IS NOT NULL AND state='pending';
+        ALTER TABLE jobs ADD COLUMN wake_on TEXT;
+        CREATE TABLE receipts(id INTEGER PRIMARY KEY, ticket INTEGER NOT NULL, parent INTEGER NOT NULL,
+          job INTEGER NOT NULL, turn INTEGER NOT NULL, state TEXT NOT NULL, created REAL NOT NULL,
+          delivered_turn INTEGER, disposed TEXT, committed INTEGER, UNIQUE(job,turn));
+        CREATE INDEX receipts_pending ON receipts(parent) WHERE delivered_turn IS NULL AND disposed IS NULL;
+        CREATE INDEX receipts_delivery ON receipts(parent,delivered_turn) WHERE delivered_turn IS NOT NULL;
+        CREATE TRIGGER job_terminal_receipt AFTER UPDATE OF state ON jobs
+        WHEN NEW.state IN ('done','partial','failed','cancelled')
+         AND OLD.state NOT IN ('done','partial','failed','cancelled')
+        BEGIN
+          INSERT INTO receipts(ticket,parent,job,turn,state,created,disposed)
+            SELECT NEW.ticket,p.id,NEW.id,NEW.turn,NEW.state,unixepoch('subsec'),
+              CASE WHEN p.state IN ('done','partial','failed','cancelled') THEN 'parent_ended' END
+            FROM jobs p WHERE p.id=NEW.parent ON CONFLICT(job,turn) DO NOTHING;
+          UPDATE receipts SET disposed='parent_ended'
+            WHERE parent=NEW.id AND delivered_turn IS NULL AND disposed IS NULL;
+        END;")?;
+    Ok(())
+}
 
 fn open_with_migrations(dir: &Path, migrations: &[Migration]) -> Result<Connection> {
     fs::create_dir_all(dir)?;

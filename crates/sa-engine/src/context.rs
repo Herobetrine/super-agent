@@ -90,6 +90,8 @@ fn preview(v: &Value, budget: usize) -> Option<Value> {
     let mut row = Map::new();
     for key in [
         "id",
+        "seq",
+        "new",
         "sender",
         "state",
         "job",
@@ -164,7 +166,7 @@ pub fn compact(
     max_bytes: usize,
 ) -> Result<Map<String, Value>> {
     // The native helper received the packet already key-sorted.
-    let packet = sorted_map(packet);
+    let mut packet = sorted_map(packet);
     let raw = serde_json::to_vec(&packet)?;
     let budget = max_bytes.saturating_sub(guide.len() + 1);
     if raw.len() <= budget {
@@ -186,9 +188,38 @@ pub fn compact(
     for &k in HISTORY {
         out.insert(k.into(), json!([]));
     }
-    let used = serde_json::to_vec(&out)?.len();
+    // A committed reply acknowledges its entire cohort, even when the full
+    // context has to live in the archive. Keep every report identity and
+    // freshness flag on the wire, and spend spare space on report previews.
+    let mut question_notes = Vec::new();
+    if let Some(notes) = packet.get_mut("notes").and_then(Value::as_array_mut) {
+        notes.retain(|note| {
+            if note["question"].is_i64() { question_notes.push(note.clone()); false } else { true }
+        });
+    }
+    let reports = packet.get("reports").and_then(Value::as_array)
+        .filter(|rows| rows.iter().any(|r| r.get("new").is_some()));
+    if let Some(rows) = reports {
+        let minimal: Vec<_> = rows.iter().map(|r| json!({"id":r["id"],"state":r["state"],"new":r["new"]})).collect();
+        out.insert("reports".into(), json!(minimal));
+    }
+    let reserved_history = |key: &str| key == "reports" && reports.is_some();
+    let note_bytes: usize = question_notes.iter().map(|n| bytes(n) + 1).sum();
+    let used = serde_json::to_vec(&out)?.len() + note_bytes;
     ensure!(used <= budget, "当前上限容不下授权范围及完整上下文引用");
     let mut left = budget - used;
+    if let Some(rows) = reports {
+        let share = left / 2 / rows.len();
+        for (row, short) in rows.iter().zip(out["reports"].as_array_mut().expect("report array")) {
+            let before = bytes(short);
+            if let Some(expanded) = preview(row, before + share)
+                && expanded.get("id") == row.get("id") && expanded.get("new") == row.get("new")
+                && expanded.get("state") == row.get("state") {
+                left -= bytes(&expanded).saturating_sub(before);
+                *short = expanded;
+            }
+        }
+    }
     let current = [
         "user_updates",
         "mcp_results",
@@ -211,6 +242,7 @@ pub fn compact(
     let entries: Vec<_> = current
         .into_iter()
         .filter_map(|k| {
+            if reserved_history(k) { return None; }
             let v = packet.get(k)?;
             if HISTORY.contains(&k) {
                 Some((k, v.as_array()?.last()?, true))
@@ -235,6 +267,7 @@ pub fn compact(
         }
     }
     for &k in HISTORY {
+        if reserved_history(k) { continue; }
         let Some(rows) = packet.get(k).and_then(Value::as_array) else {
             continue;
         };
@@ -257,6 +290,11 @@ pub fn compact(
         earlier.reverse();
         earlier.append(newest);
         *newest = earlier;
+    }
+    if !question_notes.is_empty() {
+        let notes = out["notes"].as_array_mut().expect("notes array");
+        notes.append(&mut question_notes);
+        notes.sort_by_key(|n| n["seq"].as_i64());
     }
     Ok(sorted_map(&out))
 }

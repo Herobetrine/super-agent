@@ -66,7 +66,7 @@ static TRANSIENT: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid regex")
 });
 static CONTROL_LINE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^SA_(SEND|NOTE|ROLE|TOOL|PROGRESS|MEMO|CANCEL|REPORT|ASK) ").expect("valid regex"));
+    LazyLock::new(|| Regex::new(r"^SA_(SEND|NOTE|ROLE|TOOL|PROGRESS|MEMO|CANCEL|REPORT|ASK|ANSWER|ESCALATE) ").expect("valid regex"));
 
 /// Admission-loop status, independent of ticket pause and model activity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -107,6 +107,25 @@ impl Drop for TimerExit {
     }
 }
 
+#[derive(Debug)]
+pub enum CancelJobError {
+    NotFound,
+    IsRoot,
+    AlreadyEnded,
+    Store(anyhow::Error),
+}
+
+impl std::fmt::Display for CancelJobError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Store(error) => write!(f, "{error}"),
+            other => write!(f, "{other:?}"),
+        }
+    }
+}
+
+impl std::error::Error for CancelJobError {}
+
 /// Pluggable engine services.
 pub struct EngineOptions {
     pub runner: Arc<dyn TurnRunner>,
@@ -119,6 +138,8 @@ pub struct EngineOptions {
     pub efficiency: sa_store::efficiency::Shared,
     /// Admission interval (80 ms in the JS engine).
     pub tick: Duration,
+    pub receipt_window: Duration,
+    pub question_hold_limit: Duration,
     /// Test-only fault injection around operation receipts; `None` in production.
     pub failpoints: Option<Arc<crate::operations::Failpoints>>,
 }
@@ -133,6 +154,8 @@ impl Default for EngineOptions {
             snapshotter: Arc::new(FsSnapshotter),
             efficiency: sa_store::efficiency::shared(Default::default()),
             tick: Duration::from_millis(80),
+            receipt_window: Duration::from_secs(3),
+            question_hold_limit: Duration::from_secs(600),
             failpoints: None,
         }
     }
@@ -695,6 +718,21 @@ impl Engine {
         Ok(())
     }
 
+    pub fn cancel_job(&self, job: i64, reason: Option<&str>) -> Result<Vec<i64>, CancelJobError> {
+        let ids = self.inner.db.tx(|q| {
+            let row = q.one("SELECT * FROM jobs WHERE id=?", &[&job])?.ok_or(CancelJobError::NotFound)?;
+            if row["parent"].is_null() { return Err(CancelJobError::IsRoot.into()); }
+            if p::is_terminal(str_of(&row,"state")) { return Err(CancelJobError::AlreadyEnded.into()); }
+            let message = format!("你取消了任务 #{job}");
+            let ids = q.cancel_subtree(job, reason.unwrap_or(&message))?;
+            for id in &ids { follow_queue::clear_queue(q, *id)?; }
+            q.log(who_of(&row), "job.cancelled", &json!({"by":"user","reason":reason,"descendants":ids.len()-1}))?;
+            Ok(ids)
+        }).map_err(|err| err.downcast::<CancelJobError>().unwrap_or_else(CancelJobError::Store))?;
+        self.inner.abort_jobs(&ids);
+        Ok(ids)
+    }
+
     /// Finish the current root turn, drain its children and make at most one
     /// final consolidation turn before blocking further ticket admissions.
     pub fn request_pause_after_handoff(&self, ticket: i64) -> Result<PauseStatus> {
@@ -1204,9 +1242,8 @@ impl Engine {
                 WHERE a.id=? AND a.state='pending'", &[&question])?
                 .filter(|row| !p::is_terminal(str_of(row, "state")))
                 .ok_or_else(|| anyhow!("问题已关闭或提问任务已结束"))?;
-            q.run("UPDATE questions SET state='answered',parked=0,answer=?,closed=? WHERE id=?", &[&body, &now(), &question])?;
+            q.save_answer(&row, question, body, json!("user"))?;
             let key = str_of(&row, "question_key");
-            q.log(who_of(&row), "answer", &json!({"id":question,"key":key,"answer":body}))?;
             let ticket = int_of(&row, "ticket");
             let platform = str_of(&row, "question_origin") == "platform";
             if platform && body.trim() == "停止" {
@@ -1990,7 +2027,8 @@ impl Inner {
                 return Ok(vec![]);
             }
             q.skip_dependents()?;
-            q.wake()?;
+            q.expire_held(self.opts.question_hold_limit)?;
+            q.wake_with_window(self.opts.receipt_window)?;
             pause::reconcile(q)?;
             let mut collaborators = HashMap::new();
             if efficiency.max_collaborators > 0 {
@@ -2100,6 +2138,8 @@ impl Inner {
                     q.run("UPDATE tickets SET auto_cycles=auto_cycles+1 WHERE id=?", &[&job.ticket])?;
                 }
                 q.run("UPDATE questions SET parked=0 WHERE job=? AND state='pending'", &[&job.id])?;
+                q.run("UPDATE receipts SET delivered_turn=? WHERE parent=? AND delivered_turn IS NULL AND disposed IS NULL",
+                    &[&job.turn, &job.id])?;
                 let mut packet = envelope(q, &job, health.clone(), |agent| self.capabilities(agent, None).native_images)?;
                 // Keep the ordinary fresh-session envelope (previous reply,
                 // reports and outstanding work), including progress reported
@@ -3205,6 +3245,10 @@ impl Inner {
         }
         // External effects and shared knowledge require the authoritative
         // final reply.
+        if line.starts_with("SA_ANSWER ") || line.starts_with("SA_ESCALATE ") {
+            // Both validation and authority checks belong to the reply transaction.
+            return;
+        }
         if streaming && (line.starts_with("SA_TOOL ") || line.starts_with("SA_MEMO ") || line.starts_with("SA_REPORT ") || line.starts_with("SA_ASK ")) {
             return;
         }
@@ -3321,6 +3365,8 @@ impl Inner {
         if !q.live(job.who())? {
             return Ok(());
         }
+        q.commit_question_controls(job.who(), text)?;
+        q.escalate_held(job.id, "unhandled", Some(job.turn))?;
         let check_failed = checked.is_some_and(checks::Outcome::failed);
         q.end_turn(job.who(), "completed", false)?;
         if job.is_root() { follow_queue::restore_steering(q, job.id)?; }
@@ -3350,7 +3396,8 @@ impl Inner {
       WHERE j.parent=? AND j.id>?",
             &[&job.id, &job.floor],
         )?;
-        let outstanding = children.iter().any(|c| {
+        let pending_receipts = q.exists("SELECT 1 FROM receipts WHERE parent=? AND delivered_turn IS NULL AND disposed IS NULL", &[&job.id])?;
+        let outstanding = pending_receipts || children.iter().any(|c| {
             let old = seen.get(&int_of(c, "id"));
             !p::is_terminal(str_of(c, "state"))
                 || old.and_then(|o| o.get("state")) != c.get("state")
@@ -3468,7 +3515,10 @@ impl Inner {
             "UPDATE jobs SET result=?,session=?,state=?,dispatch_turn=NULL,turn=turn+? WHERE id=?",
             &[&text, &session, &state, &(redirect as i64), &job.id],
         )?;
-        if p::is_terminal(state) { q.withdraw_question(job.who())?; }
+        if p::is_terminal(state) {
+            q.escalate_held(job.id, "holder_ended", None)?;
+            q.withdraw_question(job.who())?;
+        }
         q.log(
             job.who(),
             "reply",
@@ -3640,7 +3690,10 @@ impl Inner {
     fn give_up(&self, q: &Q, job: &JobCtx, reason: &str) -> Result<()> {
         let state = if q.pending_children(job.id)? { "draining" } else { "failed" };
         q.run("UPDATE jobs SET state=?,result=? WHERE id=?", &[&state, &reason, &job.id])?;
-        if p::is_terminal(state) { q.withdraw_question(job.who())?; }
+        if p::is_terminal(state) {
+            q.escalate_held(job.id, "holder_ended", None)?;
+            q.withdraw_question(job.who())?;
+        }
         q.log(job.who(), state, &json!(reason))?;
         if job.is_root() { follow_queue::hold(q, job.id, sa_store::HoldReason::Failed)?; }
         Ok(())
@@ -4191,8 +4244,8 @@ pub(crate) async fn approve(turn: Arc<Turn>, action: Value) -> bool {
             return Ok(None);
         }
         let id = q.insert(
-            "INSERT INTO approvals(ticket,job,turn,action) VALUES(?,?,?,?)",
-            &[&job.ticket, &job.id, &job.turn, &stringify(&action)],
+            "INSERT INTO approvals(id,ticket,job,turn,action) VALUES(?,?,?,?,?)",
+            &[&q.next_request_id()?, &job.ticket, &job.id, &job.turn, &stringify(&action)],
         )?;
         q.log(job.who(), "approval.request", &json!({"approval": id, "action": action}))?;
         Ok(Some(id))

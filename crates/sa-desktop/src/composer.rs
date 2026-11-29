@@ -442,7 +442,9 @@ impl App {
                 }
                 (ActionKind::Answer { question }, result) => {
                     crate::conversation::answer_finished(&self.ctx, question, result.is_ok());
-                    if let Err(error) = result {
+                    if let Err(error) = result
+                        && !(error.contains("问题已关闭或提问任务已结束")
+                            && self.view.as_ref().is_some_and(|v| v.question_cards.contains_key(&question))) {
                         self.composer.message = Some((error, true));
                     }
                 }

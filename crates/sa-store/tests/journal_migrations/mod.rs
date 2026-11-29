@@ -34,6 +34,29 @@ fn value(conn: &Connection) -> i64 {
 }
 
 #[test]
+fn receipt_upgrade_preserves_v2_rows_without_a_snapshot_or_backfill() {
+    let dir = tempfile::tempdir().unwrap();
+    let v2 = open_with_migrations(dir.path(), &super::MIGRATIONS[..2]).unwrap();
+    v2.execute_batch(crate::schema::QUESTIONS).unwrap();
+    v2.execute_batch("INSERT INTO tickets(id,goal,cwd,writes,lead,created) VALUES(1,'goal','.',0,'codex',0);
+        INSERT INTO jobs(id,ticket,parent,agent,body,writing,depth,state) VALUES
+            (1,1,NULL,'codex','root',0,0,'waiting'), (2,1,1,'claude','done',0,1,'done');
+        INSERT INTO questions(id,ticket,job,turn,msgkey,question,asked) VALUES(7,1,1,1,'key','choice?',10);").unwrap();
+    drop(v2);
+    let v3 = open_journal(dir.path()).unwrap();
+    assert_eq!(v3.pragma_query_value(None,"user_version",|r| r.get::<_,i64>(0)).unwrap(),3);
+    for sql in [
+        "SELECT count(*) FROM jobs WHERE id=2 AND parent=1 AND body='done' AND state='done' AND wake_on IS NULL",
+        "SELECT count(*) FROM jobs WHERE id=1 AND state='waiting' AND wake_on IS NULL",
+        "SELECT count(*) FROM questions WHERE id=7 AND msgkey='key' AND question='choice?' AND asked=10 AND state='pending' AND holder IS NULL",
+        "SELECT NOT EXISTS(SELECT 1 FROM receipts)",
+    ] {
+        assert_eq!(v3.query_row(sql,[],|r| r.get::<_,i64>(0)).unwrap(),1);
+    }
+    assert!(backup::latest_snapshot(dir.path()).is_none());
+}
+
+#[test]
 fn follow_queue_upgrade_snapshots_the_v1_journal_once() {
     let dir = tempfile::tempdir().unwrap();
     let v1 = fixture(dir.path());
@@ -51,7 +74,7 @@ fn follow_queue_upgrade_snapshots_the_v1_journal_once() {
         upgraded
             .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
-        2
+        3
     );
     assert_eq!(tables(&upgraded), 2);
     assert_eq!(value(&upgraded), 42);

@@ -77,6 +77,7 @@ pub struct TicketView {
     pub id: i64,
     pub snap: Option<Arc<Snapshot>>,
     pub events: Vec<EventView>,
+    pub question_cards: crate::conversation::question_cards::Cards,
     pub feed: Arc<Feed>,
     /// Markdown parsed by earlier feed builds.
     pub parsed: feed::ParseCache,
@@ -336,6 +337,7 @@ impl App {
             id,
             snap: None,
             events: Vec::new(),
+            question_cards: Default::default(),
             feed: Arc::default(),
             parsed: Default::default(),
             error: None,
@@ -381,6 +383,11 @@ impl App {
                 Msg::SourceError(e) => {
                     self.source.error = Some(e);
                     self.history_loaded = true;
+                }
+                Msg::Questions { epoch, ticket, cards } => {
+                    if epoch == self.epoch && let Some(view) = self.view.as_mut().filter(|v| v.id == ticket) {
+                        view.question_cards = cards;
+                    }
                 }
                 Msg::History { query, rows } => {
                     if query != self.search {

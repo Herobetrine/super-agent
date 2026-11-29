@@ -194,6 +194,7 @@ async fn tool(turn: &Arc<Turn>, cmd: &Value) -> Result<()> {
 
 /// A validated SA_SEND that creates a child (D:56-67).
 struct Child {
+    wake: Option<&'static str>,
     selection: Option<Value>,
     effective: String,
     override_: Option<String>,
@@ -221,6 +222,12 @@ fn check(q: &Q, turn: &Turn, cmd: &Value) -> Result<Option<Child>> {
         return Err(rejected("不可通过派工更换供应商或执行端"));
     }
     let bad = || rejected("派工参数无效");
+    let wake = match o.get("wake") {
+        None => None,
+        Some(v) if v == "settle" => None,
+        Some(v) if v == "complete" => Some("complete"),
+        Some(_) => return Err(bad()),
+    };
     let write = match o.get("write") {
         None => false,
         Some(Value::Bool(b)) => *b,
@@ -312,6 +319,7 @@ fn check(q: &Q, turn: &Turn, cmd: &Value) -> Result<Option<Child>> {
             || old_route.as_ref().and_then(|r| r.get("options")).and_then(Value::as_object)
                 != options.filter(|map| !map.is_empty())
             || old_override != override_.as_deref()
+            || old["wake_on"].as_str() != wake
             || old_needs != needs
             || stringify(&files_value) != stringify(&Value::Array(names))
         {
@@ -373,6 +381,7 @@ fn check(q: &Q, turn: &Turn, cmd: &Value) -> Result<Option<Child>> {
         .collect::<Option<Vec<_>>>()
         .ok_or_else(|| rejected("附件需要最多 16 个项目相对路径"))?;
     Ok(Some(Child {
+        wake,
         selection,
         effective,
         override_,
@@ -437,7 +446,7 @@ fn dependencies(q: &Q, job: &crate::job::JobCtx, after: Option<&Value>, replay: 
 fn continue_child(q: &Q, turn: &Turn, cmd: &Value) -> Result<()> {
     let job = &turn.job;
     let Some(fields) = cmd.as_object() else { return Err(rejected("SA_SEND 需要 JSON 对象")) };
-    if ["to", "role", "write", "files", "model", "reasoning_effort", "options", "permission_profile", "after",
+    if ["to", "role", "write", "files", "model", "reasoning_effort", "options", "permission_profile", "after", "wake",
         "provider", "mode", "selection", "route", "route_override", "permission_override"]
         .iter().any(|key| fields.contains_key(*key))
     {
@@ -540,7 +549,7 @@ async fn dispatch(turn: &Arc<Turn>, cmd: &Value) -> Result<()> {
         let selection = c.selection.as_ref().map(stringify);
         let child = q.insert(
             "INSERT INTO jobs(ticket,parent,sender,agent,body,writing,depth,source_turn,
-      msgkey,state,role,assigned_role,route_override,permission_override) VALUES(?,?,?,?,?,?,?,?,?,'queued',?,?,?,?)",
+      msgkey,state,role,assigned_role,route_override,permission_override,wake_on) VALUES(?,?,?,?,?,?,?,?,?,'queued',?,?,?,?,?)",
             &[
                 &job.ticket,
                 &job.id,
@@ -555,6 +564,7 @@ async fn dispatch(turn: &Arc<Turn>, cmd: &Value) -> Result<()> {
                 &c.role,
                 &selection,
                 &c.override_,
+                &c.wake,
             ],
         )?;
         for needs in &c.needs {

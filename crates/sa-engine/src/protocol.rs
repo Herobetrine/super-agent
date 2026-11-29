@@ -480,6 +480,22 @@ pub fn final_control(tag: &str, text: &str) -> Result<Value, String> {
             }
             &["status", "summary", "verified", "unverified", "artifacts", "resolved"]
         }
+        "SA_ANSWER" | "SA_ESCALATE" => {
+            if safe_int(cmd.get("question")).is_none() {
+                return Err("派工参数无效".into());
+            }
+            if tag == "SA_ANSWER" {
+                if !valid_text(cmd.get("answer"), 4000) {
+                    return Err("回答不能为空且不得超过 4000 个 UTF-16 单位".into());
+                }
+                &["question", "answer"]
+            } else {
+                if cmd.get("note").is_some_and(|v| !v.as_str().is_some_and(|s| utf16_len(s) <= 300)) {
+                    return Err("派工参数无效".into());
+                }
+                &["question", "note"]
+            }
+        }
         "SA_ASK" => {
             if !valid_text(cmd.get("id"), 96) || !valid_text(cmd.get("question"), 500) {
                 return Err("SA_ASK 的 ID 或问题无效".into());

@@ -58,13 +58,17 @@ pub fn recovery(
         let mut retained = Vec::new();
         let mut archived = Vec::new();
         for (position, row) in rows.iter().enumerate() {
-            let handled = row["id"].as_i64().is_some()
+            let handled = row["new"] != true && row["id"].as_i64().is_some()
                 && row["state"] == "done"
                 && row.get("failure").is_none_or(Value::is_null)
                 && before.is_some_and(|before| before.iter().any(|previous| previous == row));
             if handled {
                 if let (Some(sender), Some(id)) = (row["sender"].as_str(), row["id"].as_i64()) {
                     handled_senders.insert(format!("{sender} (#{id})"));
+                }
+                if row.get("new").is_some() {
+                    retained.push(row.clone());
+                    continue;
                 }
                 let mut reference = history_reference(row, format!("/reports/{position}"));
                 reference["id"] = row["id"].clone();
@@ -317,6 +321,12 @@ pub fn delta(packet: &Map<String, Value>, guide: &str, old: &Baseline) -> (Map<S
         if key == "previous_reply" && value.as_str() == Some(old.reply.as_str()) {
             continue;
         }
+        // M1.2 presents every child's freshness on this admission. Older
+        // archived packets keep their original delta encoding on replay.
+        if key == "reports" && value.as_array().is_some_and(|rows| rows.iter().any(|r| r.get("new").is_some())) {
+            out.insert(key.clone(), value.clone());
+            continue;
+        }
         if key != "previous_reply" && previous == Some(value) { continue; }
         let rows = value.as_array().zip(previous.and_then(Value::as_array));
         if let Some((rows, before)) = rows {
@@ -375,6 +385,9 @@ pub fn delta(packet: &Map<String, Value>, guide: &str, old: &Baseline) -> (Map<S
     } else {
         format!("{guide}\n{DELTA_GUIDE}")
     };
+    if packet.get("reports").and_then(Value::as_array).is_some_and(|rows| rows.iter().any(|r| r.get("new").is_some())) {
+        delivered_guide = delivered_guide.replace("reports 只含变化项，不能据此认定其他任务消失。", "");
+    }
     if !knowledge_guide.is_empty() {
         delivered_guide.push('\n');
         delivered_guide.push_str(knowledge_guide);

@@ -76,6 +76,9 @@ impl Server {
                     "follow" => {
                         engine.follow(ticket, text(&args["body"])?, true)?;
                     }
+                    "cancel_job" => {
+                        cancel_job(&engine, ticket, args)?;
+                    }
                     "stop" => {
                         engine.cancel(ticket)?;
                     }
@@ -206,6 +209,13 @@ fn owned(engine: &Engine, table: &str, id: Option<i64>, ticket: i64) -> Result<i
     Ok(id)
 }
 
+fn cancel_job(engine: &Engine, ticket: i64, args: &Value) -> Result<()> {
+    let job = owned(engine, "jobs", args["job"].as_i64(), ticket)?;
+    let reason = args.get("reason").map(|v| v.as_str().ok_or_else(|| anyhow::anyhow!("invalid request"))).transpose()?;
+    engine.cancel_job(job, reason)?;
+    Ok(())
+}
+
 fn text(value: &Value) -> Result<&str> {
     value.as_str().map(str::trim).filter(|t| !t.is_empty()).ok_or_else(|| anyhow::anyhow!("invalid request"))
 }
@@ -227,14 +237,14 @@ fn read_request(path: &Path, expected_id: &str, generation: &str) -> Result<(Str
     let command = value["command"].as_str().unwrap_or_default();
     let ticket = value["ticket"].as_i64().unwrap_or_default();
     // Operator actions carry one `args` object; status and pause requests have none.
-    let operator = matches!(command, "answer" | "decide" | "retry" | "follow" | "confirm" | "revalidate");
+    let operator = matches!(command, "cancel_job" | "answer" | "decide" | "retry" | "follow" | "confirm" | "revalidate");
     let args = value.get("args").cloned().unwrap_or(Value::Null);
     if object.len() != if operator { 6 } else { 5 }
         || (operator && !args.is_object())
         || value["generation"] != generation
         || value["version"] != 1
         || value["id"] != expected_id
-        || !matches!(command, "status" | "pause_after_handoff" | "resume" | "answer" | "decide" | "retry" | "follow" | "stop" | "confirm" | "revalidate")
+        || !matches!(command, "status" | "pause_after_handoff" | "resume" | "cancel_job" | "answer" | "decide" | "retry" | "follow" | "stop" | "confirm" | "revalidate")
         || ticket <= 0
     {
         bail!("invalid request");
@@ -297,6 +307,31 @@ mod tests {
         let ready = server.root.join("ready.json");
         drop(server);
         assert!(!ready.exists());
+    }
+
+    #[tokio::test]
+    async fn cancel_job_request_reaches_the_engine() {
+        let data = tempfile::tempdir().unwrap();
+        let engine = Engine::open(data.path(), Vec::new(), Default::default()).unwrap();
+        engine.db().tx(|q| Ok(q.conn().execute_batch(
+            "INSERT INTO tickets(id,goal,cwd,writes,lead,created) VALUES(1,'fixture','.',0,'codex',0);
+             INSERT INTO jobs(id,ticket,parent,agent,body,writing,depth,state) VALUES
+             (1,1,NULL,'codex','root',0,0,'waiting'),(2,1,1,'deepseek','child',0,1,'queued');"
+        )?)).unwrap();
+        let server = Server::open(data.path()).unwrap();
+        let response = server.root.join("responses/job.json");
+        publish(&server.root.join("requests/job.json"), &json!({"generation":server.generation,
+            "version":1,"id":"job","command":"cancel_job","ticket":1,"args":{"job":2,"reason":"stop"}})).unwrap();
+        let task = tokio::spawn(server.run(engine.clone(), Arc::new(|| {})));
+        tokio::time::timeout(std::time::Duration::from_secs(10),async {
+            while !response.is_file() { tokio::task::yield_now().await; }
+        }).await.unwrap();
+        let reply: Value = serde_json::from_slice(&fs::read(response).unwrap()).unwrap();
+        assert_eq!(reply["ok"],true);
+        assert_eq!(engine.db().with(|q| q.int("SELECT count(*) FROM receipts WHERE job=2 AND state='cancelled'", &[])).unwrap(),1);
+        task.abort();
+        let _ = task.await;
+        engine.close().await;
     }
 
     #[test]

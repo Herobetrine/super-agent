@@ -223,12 +223,15 @@ pub fn envelope(q: &Q, j: &JobCtx, harness_health: Value, native_images: impl Fn
     let floor = c.as_ref().map(|c| int_of(c, "boundary_job")).unwrap_or(0);
     let mut reports = vec![];
     for r in q.all(
-        "SELECT j.id,j.agent AS sender,j.role,j.body AS assignment,j.state,j.result,f.replacement,o.payload AS outcome,k.payload AS checks
-      FROM jobs j LEFT JOIN job_failovers f ON f.original=j.id LEFT JOIN job_outcomes o ON o.job=j.id LEFT JOIN job_checks k ON k.job=j.id WHERE j.parent=? AND j.id>? ORDER BY j.id",
-        &[&j.id, &floor],
+        "SELECT j.id,j.agent AS sender,j.role,j.body AS assignment,j.state,j.result,f.replacement,o.payload AS outcome,k.payload AS checks,
+        EXISTS(SELECT 1 FROM receipts r WHERE r.parent=?1 AND r.delivered_turn=?3 AND r.committed IS NULL AND r.job=j.id) AS fresh
+      FROM jobs j LEFT JOIN job_failovers f ON f.original=j.id LEFT JOIN job_outcomes o ON o.job=j.id LEFT JOIN job_checks k ON k.job=j.id WHERE j.parent=?1 AND (j.id>?2 OR fresh) ORDER BY j.id",
+        &[&j.id, &floor, &j.turn],
     )? {
         let failure = failure_of(q, j.ticket, int_of(&r, "id"), str_of(&r, "state"))?;
         let mut r = r;
+        let fresh = r.remove("fresh").and_then(|v| v.as_i64()) == Some(1);
+        r.insert("new".into(), json!(fresh));
         let replacement = r.remove("replacement").filter(|v| !v.is_null());
         if let Some(outcome) = r.remove("outcome").and_then(|value| value.as_str().map(parse)) {
             r.insert("outcome".into(), outcome);
