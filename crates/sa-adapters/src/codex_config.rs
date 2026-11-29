@@ -244,8 +244,8 @@ const NATIVE_OPENAI: &str = "native:openai";
 /// enrichment can cross providers, but service tiers belong to the endpoint.
 pub(crate) fn cached_service_tiers(
     sys: &Sys, cache: &ProbeCache, customs: &[crate::custom::CustomProvider], route: &Route,
-) -> Vec<String> {
-    let Ok(settings) = settings(sys) else { return Vec::new() };
+) -> Option<Vec<String>> {
+    let settings = settings(sys).ok()?;
     let config = &settings.config;
     let provider = route.provider.as_str();
     let default = config["model_provider"].as_str().unwrap_or("openai");
@@ -265,14 +265,14 @@ pub(crate) fn cached_service_tiers(
         {
             crate::probe_cache::custom_probe_slot(provider)
         } else {
-            return Vec::new();
+            return None;
         };
         let key = probe_key(sys, executable(sys).as_deref(), customs);
         cache.read(&key, &slot)
     };
-    models.as_deref().unwrap_or_default().iter()
+    models?.iter()
         .find(|m| m["id"] == route.model)
-        .map(crate::catalog::service_tiers).unwrap_or_default()
+        .map(crate::catalog::service_tiers)
 }
 
 struct ProviderProbes {

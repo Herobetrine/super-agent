@@ -408,11 +408,15 @@ fn adapters_declare_their_native_capabilities() {
         match agent {
             "claude" => {
                 assert_eq!(keys, ["ultracode"]);
-                assert_eq!(caps.options[0].kind, OptionKind::Bool { default: false, can_enable: false });
+                assert_eq!(caps.options[0].kind, OptionKind::Bool { default: false, can_enable: None });
                 route.options.insert("ultracode".into(), json!("true"));
                 assert_eq!(caps.validate_options(&route), Err(RouteOptionError::WrongType("ultracode".into())));
             }
-            "codex" | "antigravity" | "deepseek" | "acp" => assert!(keys.is_empty()),
+            "codex" => {
+                assert_eq!(keys, ["serviceTier"]);
+                assert_eq!(caps.options[0].kind, OptionKind::Select { values: None, default: None });
+            }
+            "antigravity" | "deepseek" | "acp" => assert!(keys.is_empty()),
             _ => panic!("unexamined adapter {agent}"),
         }
         route.mode = "desktop".into();
@@ -422,29 +426,53 @@ fn adapters_declare_their_native_capabilities() {
 
 #[tokio::test]
 async fn claude_ultracode_requires_xhigh_to_enable_in_memory_and_after_reopen() {
-    use sa_engine::adapter::RouteOptionError;
+    use sa_engine::adapter::{OptionKind, RouteOptionError};
     let fixture = replay_fixture(Harness::Claude, false).await;
-    let sys = fixture.sys.clone().with_data_dir(fixture.dir.path().join("data"));
-    let check = |adapter: &dyn Adapter, model: &str, supported: bool| {
+    let mut sys = fixture.sys.clone().with_data_dir(fixture.dir.path().join("data"));
+    sys.set("CLAUDE_CODE_DISABLE_WORKFLOWS", "0");
+    let check = |adapter: &dyn Adapter, model: &str, supported: Option<bool>| {
         let mut route = Harness::Claude.route();
         route.model = model.into();
         let caps = adapter.capabilities(Some(&route));
+        assert_eq!(caps.options[0].kind, OptionKind::Bool { default: false, can_enable: supported });
         route.options.insert("ultracode".into(), json!(false));
         assert_eq!(caps.validate_options(&route), Ok(()));
         route.options.insert("ultracode".into(), json!(true));
-        let expected = if supported { Ok(()) } else { Err(RouteOptionError::DisallowedValue("ultracode".into())) };
+        let expected = if supported == Some(false) { Err(RouteOptionError::DisallowedValue("ultracode".into())) } else { Ok(()) };
         assert_eq!(caps.validate_options(&route), expected, "{model}");
     };
     let adapter = Claude::new(sys.clone());
-    check(&adapter, "claude-fixture", false);
+    check(&adapter, "claude-fixture", None);
     adapter.catalog().await.unwrap();
-    check(&adapter, "claude-fixture", true);
-    check(&adapter, "claude-plain", false);
+    check(&adapter, "claude-fixture", Some(true));
+    check(&adapter, "claude-plain", Some(false));
     drop(adapter);
     let reopened = Claude::new(sys);
-    check(&reopened, "claude-fixture", true);
-    check(&reopened, "claude-plain", false);
-    check(&reopened, "missing", false);
+    check(&reopened, "claude-fixture", Some(true));
+    check(&reopened, "claude-plain", Some(false));
+    check(&reopened, "missing", None);
+}
+
+#[tokio::test]
+async fn workflows_disabled_rejects_ultracode_even_with_xhigh() {
+    use sa_engine::adapter::{OptionKind, RouteOptionError};
+    let fixture = replay_fixture(Harness::Claude, false).await;
+    let mut sys = fixture.sys.clone();
+    sys.set("CLAUDE_CODE_DISABLE_WORKFLOWS", "true");
+    let adapter = Claude::new(sys);
+    let mut route = Harness::Claude.route();
+    assert_eq!(adapter.capabilities(Some(&route)).options[0].kind, OptionKind::Bool { default: false, can_enable: Some(false) });
+    let catalog = adapter.catalog().await.unwrap().value;
+    let provider = catalog["providers"].as_array().unwrap().iter().find(|p| p["id"] == route.provider).unwrap();
+    let model = provider["models"].as_array().unwrap().iter().find(|m| m["id"] == route.model).unwrap();
+    assert!(model["reasoningEfforts"].as_array().unwrap().contains(&json!("xhigh")));
+    let caps = adapter.capabilities(Some(&route));
+    assert_eq!(caps.options[0].kind, OptionKind::Bool { default: false, can_enable: Some(false) });
+    assert_eq!(adapter.catalog_options(&route, model), caps.options);
+    route.options.insert("ultracode".into(), json!(true));
+    assert_eq!(caps.validate_options(&route), Err(RouteOptionError::DisallowedValue("ultracode".into())));
+    route.options.insert("ultracode".into(), json!(false));
+    assert_eq!(caps.validate_options(&route), Ok(()));
 }
 
 #[tokio::test]
@@ -457,19 +485,33 @@ async fn codex_service_tiers_belong_to_the_selected_provider_and_model() {
     let sys = fixture.sys.clone().with_data_dir(fixture.dir.path().join("data"));
     let adapter = Codex::new(sys.clone());
     let mut route = Harness::Codex.route();
-    assert!(adapter.capabilities(Some(&route)).options.is_empty());
+    assert_eq!(adapter.capabilities(Some(&route)).options[0].kind, OptionKind::Select { values: None, default: None });
     adapter.catalog().await.unwrap();
     drop(adapter);
-    let adapter = Codex::new(sys);
+    let adapter = Codex::new(sys.clone());
     let options = adapter.capabilities(Some(&route)).options;
     assert_eq!(options.len(), 1);
     assert_eq!(options[0].key, "serviceTier");
-    assert_eq!(options[0].kind, OptionKind::Select { values: vec!["priority".into()], default: None });
+    assert_eq!(options[0].kind, OptionKind::Select { values: Some(vec!["priority".into()]), default: None });
     route.model = "codex-plain".into();
     assert!(adapter.capabilities(Some(&route)).options.is_empty());
     route = Harness::Codex.route();
     route.provider = "custom".into();
-    assert!(adapter.capabilities(Some(&route)).options.is_empty());
+    assert_eq!(adapter.capabilities(Some(&route)).options[0].kind, OptionKind::Select { values: None, default: None });
+
+    drop(adapter);
+    let file = fixture.dir.path().join("data/cache/probes-v1.json");
+    let mut cache: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    let entries = cache["entries"].as_array_mut().unwrap();
+    let count = entries.len();
+    entries.retain(|entry| entry["slot"] != "native:selected");
+    assert!(entries.len() < count);
+    fs::write(file, cache.to_string()).unwrap();
+    let mut route = Harness::Codex.route();
+    route.options.insert("serviceTier".into(), json!("priority"));
+    let caps = Codex::new(sys).capabilities(Some(&route));
+    assert_eq!(caps.options[0].kind, OptionKind::Select { values: None, default: None });
+    assert_eq!(caps.validate_options(&route), Ok(()));
 }
 
 #[tokio::test]

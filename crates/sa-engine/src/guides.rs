@@ -33,7 +33,7 @@ pub const BASE: &str = concat!(
     "and \"reasoning_effort\":\"<supported value from delegate_models.reasoning_efforts[model]>\" to SA_SEND.\n",
     "Choose the least costly authorized collaborator model and effort that can reliably do the assignment; escalate on evidence.\n",
     "Your own model stays fixed. Omit effort to use the harness default.\n",
-    "An authorized lead may also pass an options object with keys and values declared by the recipient's delegate_models.options. Omit options on a continue or when lead routing is disabled.\n",
+    "For SA_SEND, use options declared in delegate_models[recipient].options_by_model[model]. Omit options on a continue or when lead routing is disabled.\n",
     "If allow_lead_routing is false, omit model, reasoning_effort and permission_profile; inherit the fixed route and permissions.\n",
     "Only when allow_lead_routing is true may you add \"permission_profile\":\"<one of allowed_child_permissions>\" to SA_SEND.\n",
     "Grant only needed access. Use readonly for unrestricted-ticket checks that need no edits.\n",
@@ -217,9 +217,9 @@ mod tests {
     #[test]
     fn guides_are_byte_exact() {
         assert_eq!(digest(super::CHECKS), "56a85fc022b6880263a5ec1d3469bdbd968305f3c446862337ff3f08e3d0324f");
-        assert_eq!(digest(super::BASE), "7301bcb9630ad3742342ac14ed7c19abc46a36f7b142f3b009ca5d51c14b06c7");
+        assert_eq!(digest(super::BASE), "576c4bedf2195aa5338e1282c0f1de1f675058c3a9b908589b4faff8f38051a2");
         assert_eq!(digest(super::ECONOMY), "27202ffff9c2aac80b67ca52438217fa081dfd86c017134f00b4c817f2420b39");
-        assert_eq!(super::BASE.len(), 8836);
+        assert_eq!(super::BASE.len(), 8800);
         assert_eq!(super::ECONOMY.len(), 1436);
         assert_eq!(super::base(false), super::BASE);
         assert!(super::base(true).ends_with(super::CONCISE_HANDOFFS));

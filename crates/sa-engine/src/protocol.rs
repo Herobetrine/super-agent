@@ -223,6 +223,12 @@ pub(crate) fn model_listing_failed(cat: &Value, selected: &Route) -> bool {
 
 /// `options(cat, picked)` (PR:33-66). `Err` mirrors `route()` throwing.
 pub fn options(cat: Option<&Value>, picked: Option<&Value>) -> Result<Option<Value>, String> {
+    delegate_options(cat, picked, None)
+}
+
+pub(crate) fn delegate_options(
+    cat: Option<&Value>, picked: Option<&Value>, adapter: Option<&dyn crate::adapter::Adapter>,
+) -> Result<Option<Value>, String> {
     let Some(Value::Object(cat)) = cat else {
         return Ok(None);
     };
@@ -239,8 +245,12 @@ pub fn options(cat: Option<&Value>, picked: Option<&Value>) -> Result<Option<Val
     let mut positions = HashMap::new();
     let mut efforts = Map::new();
     let mut defaults = Map::new();
-    for m in source.get("models").and_then(Value::as_array).into_iter().flatten() {
-        let Some(m) = m.as_object() else { continue };
+    let mut by_model = Map::new();
+    let mut model_route = adapter.map(|_| Route {
+        reasoning_effort: None, options: Default::default(), ..selected.clone()
+    });
+    for row in source.get("models").and_then(Value::as_array).into_iter().flatten() {
+        let Some(m) = row.as_object() else { continue };
         if !ident(m.get("id")) {
             continue;
         }
@@ -253,10 +263,18 @@ pub fn options(cat: Option<&Value>, picked: Option<&Value>) -> Result<Option<Val
                 entry.1 = entry.1 && ok;
                 efforts.remove(&id);
                 defaults.remove(&id);
+                by_model.remove(&id);
             }
             None => {
                 positions.insert(id.clone(), ids.len());
                 ids.push((id.clone(), ok));
+                if ok && let (Some(adapter), Some(route)) = (adapter, model_route.as_mut()) {
+                    route.model.clone_from(&id);
+                    let options = adapter.catalog_options(route, row);
+                    if !options.is_empty() {
+                        by_model.insert(id.clone(), json!(options));
+                    }
+                }
                 if let Some(values) = m.get("reasoningEfforts").and_then(Value::as_array)
                     && values.iter().all(|value| ident(Some(value)))
                 {
@@ -298,6 +316,9 @@ pub fn options(cat: Option<&Value>, picked: Option<&Value>) -> Result<Option<Val
     }
     if !defaults.is_empty() {
         menu["default_reasoning_efforts"] = json!(defaults);
+    }
+    if !by_model.is_empty() {
+        menu["options_by_model"] = Value::Object(by_model);
     }
     Ok(Some(menu))
 }

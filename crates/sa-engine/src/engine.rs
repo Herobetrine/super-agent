@@ -431,7 +431,7 @@ impl Engine {
                 let Some(options) = value.get("options") else { continue };
                 let ignored = if options.is_object() {
                     let mut route = p::route(Some(value)).map_err(anyhow::Error::msg)?;
-                    let ignored = self.capabilities(agent, Some(&route)).sanitize_stored_options(&mut route);
+                    let ignored = self.inner.sanitize_stored_options(agent, &mut route);
                     *value = p::route_value(&route);
                     ignored
                 } else {
@@ -1015,7 +1015,16 @@ impl Engine {
         // Reject invalid requests before changing a previously non-Git directory.
         // The transaction repeats these checks against the final journal state.
         inner.db.with(|q| {
-            self.creation_routes(q, params.selections.as_ref())?;
+            if let Some(raw) = &params.selections {
+                for (agent, value) in p::routes(raw).map_err(anyhow::Error::msg)? {
+                    if value.get("options").is_some() {
+                        let route = p::route(Some(&value)).map_err(anyhow::Error::msg)?;
+                        self.capabilities(&agent, None).validate_option_types(&route)?;
+                    }
+                }
+            } else {
+                self.creation_routes(q, None)?;
+            }
             if let Some((ticket, seq)) = params.checkpoint { crate::checkpoints::capture(q, ticket, seq)?; }
             Ok(())
         })?;
@@ -2205,9 +2214,19 @@ impl Inner {
                 continue;
             }
             let Ok(route) = p::route(Some(value)) else { continue };
-            if self.cached_route(agent, value).is_some() { continue; }
-            let Ok(cat) = self.catalog_request(agent, Some(route.clone())).await else { continue };
-            self.capabilities(agent, Some(&route)).validate_options(&route)?;
+            if self.cached_route(agent, value).is_some() {
+                if route.options.is_empty() { continue; }
+                let caps = self.capabilities(agent, Some(&route));
+                if caps.options_resolved(&route) {
+                    caps.validate_options(&route)?;
+                    continue;
+                }
+            }
+            let catalog = self.catalog_request(agent, Some(route.clone())).await;
+            if !route.options.is_empty() {
+                self.capabilities(agent, Some(&route)).validate_options(&route)?;
+            }
+            let Ok(cat) = catalog else { continue };
             match p::options(Some(&cat), Some(value)) {
                 Ok(Some(_)) => {}
                 Ok(None) if p::model_listing_failed(&cat, &route) => continue,
@@ -2225,11 +2244,16 @@ impl Inner {
         self.adapters.get(agent).map(|a| a.capabilities(route)).unwrap_or_default()
     }
 
+    fn sanitize_stored_options(&self, agent: &str, route: &mut Route) -> Vec<String> {
+        self.adapters.get(agent).map(|a| a.capabilities(Some(route)).sanitize_stored_options(route))
+            .unwrap_or_default()
+    }
+
     fn stored_route(&self, q: &Q, who: Who, agent: &str, mut route: Route) -> Result<Route> {
         if route.options.is_empty() {
             return Ok(route);
         }
-        let ignored = self.capabilities(agent, Some(&route)).sanitize_stored_options(&mut route);
+        let ignored = self.sanitize_stored_options(agent, &mut route);
         if !ignored.is_empty() {
             q.log(who, "route.options_ignored", &json!({"agent": agent, "keys": ignored}))?;
         }
@@ -2940,7 +2964,8 @@ impl Inner {
                     own_is_local = provisional;
                 }
                 let picked = pick(name, Some(&catalog));
-                let mut menu = match p::options(Some(&catalog), picked.as_ref()) {
+                let adapter = self.adapters.get(name).map(Arc::as_ref);
+                let mut menu = match p::delegate_options(Some(&catalog), picked.as_ref(), adapter) {
                     Ok(Some(menu)) => menu,
                     Ok(None) => {
                         let mut entry = json!({"available":false,"reason":"unavailable"});
@@ -2953,12 +2978,6 @@ impl Inner {
                     Err(_) if provisional => json!({"available":false,"reason":"unavailable"}),
                     Err(_) => continue,
                 };
-                if menu.get("default_model").is_some() && let Ok(route) = p::route(picked.as_ref()) {
-                    let caps = self.capabilities(name, Some(&route));
-                    if !caps.options.is_empty() {
-                        menu["options"] = json!(caps.options);
-                    }
-                }
                 if provisional { menu["partial"] = json!(true); }
                 menus.insert(name.into(), menu);
             }
@@ -3011,7 +3030,7 @@ impl Inner {
                     // invoking the adapter, then journal the dropped keys when binding.
                     let mut probe = route;
                     if !probe.options.is_empty() {
-                        let _ = self.capabilities(&job.agent, Some(&probe)).sanitize_stored_options(&mut probe);
+                        let _ = self.sanitize_stored_options(&job.agent, &mut probe);
                     }
                     self.catalog_request(&job.agent, Some(probe)).await.map_err(probe_error)?
                 }

@@ -62,7 +62,7 @@ impl Claude {
         Self { sys, registry, efficiency, probes }
     }
 
-    fn supports_ultracode(&self, route: &Route) -> bool {
+    fn cached_xhigh(&self, route: &Route) -> Option<bool> {
         let customs = custom::snapshot(&self.registry, "claude");
         let exe = executable(&self.sys);
         let key = probe_key(&self.sys, exe.as_deref(), &customs);
@@ -81,10 +81,28 @@ impl Claude {
             }
             let provider = d.catalog["providers"].as_array()?.iter().find(|p| p["id"] == route.provider)?;
             let model = provider["models"].as_array()?.iter().find(|m| m["id"] == route.model)?;
-            Some(model["reasoningEfforts"].as_array()?.iter().any(|level| level == "xhigh"))
+            model_xhigh(model)
         };
-        cached.now_or_never().flatten().unwrap_or(false)
+        cached.now_or_never().flatten()
     }
+
+    fn ultracode_options(&self, xhigh: impl FnOnce() -> Option<bool>) -> Vec<OptionDescriptor> {
+        let disabled = self.sys.get("CLAUDE_CODE_DISABLE_WORKFLOWS").is_some_and(|value| {
+            ["1", "true", "yes", "on"].iter().any(|flag| value.trim().eq_ignore_ascii_case(flag))
+        });
+        vec![OptionDescriptor {
+            key: "ultracode".into(),
+            label: "Ultracode".into(),
+            kind: OptionKind::Bool {
+                default: false,
+                can_enable: if disabled { Some(false) } else { xhigh() },
+            },
+        }]
+    }
+}
+
+fn model_xhigh(model: &Value) -> Option<bool> {
+    Some(model["reasoningEfforts"].as_array()?.iter().any(|level| level == "xhigh"))
 }
 
 pub(crate) fn native_file(sys: &Sys) -> PathBuf {
@@ -971,16 +989,14 @@ impl Adapter for Claude {
             ..Default::default()
         };
         if route.is_none_or(|r| r.mode == "cli") {
-            caps.options.push(OptionDescriptor {
-                key: "ultracode".into(),
-                label: "Ultracode".into(),
-                kind: OptionKind::Bool {
-                    default: false,
-                    can_enable: route.is_some_and(|r| self.supports_ultracode(r)),
-                },
-            });
+            caps.options = self.ultracode_options(|| route.and_then(|r| self.cached_xhigh(r)));
         }
         caps
+    }
+
+    fn catalog_options(&self, route: &Route, model: &Value) -> Vec<OptionDescriptor> {
+        if route.mode != "cli" { return Vec::new(); }
+        self.ultracode_options(|| model_xhigh(model))
     }
 
     fn agent(&self) -> &'static str {

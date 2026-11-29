@@ -43,8 +43,9 @@ pub struct OptionDescriptor {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub enum OptionKind {
-    Select { values: Vec<String>, default: Option<String> },
-    Bool { default: bool, can_enable: bool },
+    /// None means the adapter has no current probe for this model.
+    Select { values: Option<Vec<String>>, default: Option<String> },
+    Bool { default: bool, can_enable: Option<bool> },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,18 +68,37 @@ impl std::fmt::Display for RouteOptionError {
 impl std::error::Error for RouteOptionError {}
 
 impl AdapterCapabilities {
-    fn check_option(&self, key: &str, value: &Value) -> Result<(), RouteOptionError> {
+    /// Unknown keys and incorrect types are conclusive even before a probe.
+    /// A well-typed choice has either a known support decision or no data yet.
+    fn option_support(&self, key: &str, value: &Value) -> Result<Option<bool>, RouteOptionError> {
         let descriptor = self.options.iter().find(|option| option.key == key)
             .ok_or_else(|| RouteOptionError::Unknown(key.into()))?;
-        match (&descriptor.kind, value) {
-            (OptionKind::Bool { can_enable: false, .. }, Value::Bool(true)) => {
-                Err(RouteOptionError::DisallowedValue(key.into()))
+        Ok(match (&descriptor.kind, value) {
+            (OptionKind::Bool { .. }, Value::Bool(false)) => Some(true),
+            (OptionKind::Bool { can_enable, .. }, Value::Bool(true)) => *can_enable,
+            (OptionKind::Select { values, .. }, Value::String(s)) => {
+                values.as_ref().map(|values| values.contains(s))
             }
-            (OptionKind::Bool { .. }, Value::Bool(_)) => Ok(()),
-            (OptionKind::Select { values, .. }, Value::String(s)) if values.contains(s) => Ok(()),
-            (OptionKind::Select { .. }, Value::String(_)) => Err(RouteOptionError::DisallowedValue(key.into())),
-            _ => Err(RouteOptionError::WrongType(key.into())),
+            _ => return Err(RouteOptionError::WrongType(key.into())),
+        })
+    }
+
+    fn check_option(&self, key: &str, value: &Value) -> Result<(), RouteOptionError> {
+        if self.option_support(key, value)? == Some(false) {
+            return Err(RouteOptionError::DisallowedValue(key.into()));
         }
+        Ok(())
+    }
+
+    pub(crate) fn validate_option_types(&self, route: &Route) -> Result<(), RouteOptionError> {
+        for (key, value) in &route.options {
+            let _ = self.option_support(key, value)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn options_resolved(&self, route: &Route) -> bool {
+        route.options.iter().all(|(key, value)| self.option_support(key, value) != Ok(None))
     }
 
     pub fn validate_options(&self, route: &Route) -> Result<(), RouteOptionError> {
@@ -242,8 +262,14 @@ pub struct Catalog {
 /// `cancel` fires they interrupt natively, then kill the process tree.
 pub trait Adapter: Send + Sync {
     fn agent(&self) -> &'static str;
+    /// Without a route, declare the adapter's option keys and types. Model
+    /// restrictions can remain unknown until a route has been probed.
     fn capabilities(&self, _route: Option<&Route>) -> AdapterCapabilities {
         AdapterCapabilities::default()
+    }
+    /// Describe a model in a published catalog without re-probing each row.
+    fn catalog_options(&self, route: &Route, _model: &Value) -> Vec<OptionDescriptor> {
+        self.capabilities(Some(route)).options
     }
     fn catalog(&self) -> BoxFuture<'static, anyhow::Result<Catalog>>;
     /// Subprocess-free description of locally configured defaults.

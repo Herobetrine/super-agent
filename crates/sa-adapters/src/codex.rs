@@ -203,6 +203,17 @@ fn is_tool_item(item: &Value) -> bool {
     )
 }
 
+fn tier_options(values: Option<Vec<String>>) -> Vec<OptionDescriptor> {
+    if values.as_ref().is_some_and(Vec::is_empty) {
+        return Vec::new();
+    }
+    vec![OptionDescriptor {
+        key: "serviceTier".into(),
+        label: "服务等级".into(),
+        kind: OptionKind::Select { values, default: None },
+    }]
+}
+
 impl Adapter for Codex {
     fn capabilities(&self, route: Option<&sa_engine::adapter::Route>) -> AdapterCapabilities {
         let mut caps = AdapterCapabilities {
@@ -210,19 +221,18 @@ impl Adapter for Codex {
             native_images: true,
             ..Default::default()
         };
-        if let Some(route) = route.filter(|r| r.mode == "cli") {
-            let customs = custom::snapshot(&self.registry, "codex");
-            let values = codex_config::cached_service_tiers(&self.sys, &self.probes, &customs, route);
-            if values.is_empty() {
-                return caps;
-            }
-            caps.options.push(OptionDescriptor {
-                key: "serviceTier".into(),
-                label: "服务等级".into(),
-                kind: OptionKind::Select { values, default: None },
-            });
+        if route.is_none_or(|r| r.mode == "cli") {
+            caps.options = tier_options(route.and_then(|route| {
+                let customs = custom::snapshot(&self.registry, "codex");
+                codex_config::cached_service_tiers(&self.sys, &self.probes, &customs, route)
+            }));
         }
         caps
+    }
+
+    fn catalog_options(&self, route: &sa_engine::adapter::Route, model: &Value) -> Vec<OptionDescriptor> {
+        if route.mode != "cli" { return Vec::new(); }
+        tier_options(Some(crate::catalog::service_tiers(model)))
     }
 
     fn agent(&self) -> &'static str {

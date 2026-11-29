@@ -145,24 +145,32 @@ impl Shared {
 
 struct Fake {
     local: Value,
+    probed_options: Arc<Mutex<Value>>,
     original: CatalogFn,
     name: &'static str,
     shared: Arc<Shared>,
 }
 
 impl Adapter for Fake {
-    fn capabilities(&self, _: Option<&sa_engine::adapter::Route>) -> sa_engine::adapter::AdapterCapabilities {
+    fn capabilities(&self, route: Option<&sa_engine::adapter::Route>) -> sa_engine::adapter::AdapterCapabilities {
+        let probed = self.probed_options.lock().unwrap();
+        let options = route.and_then(|route| probed.get(route.model.as_str()))
+            .or_else(|| self.local.get("fixture_options"));
         sa_engine::adapter::AdapterCapabilities {
             mid_turn_input: self.local.get("fixture_mid_turn_input").and_then(Value::as_bool)
                 .unwrap_or(matches!(self.name, "codex" | "claude")),
             native_images: matches!(self.name, "codex" | "claude" | "antigravity"),
-            options: self.local.get("fixture_options").map(|v| serde_json::from_value(v.clone()).unwrap()).unwrap_or_default(),
+            options: options.map(|v| serde_json::from_value(v.clone()).unwrap()).unwrap_or_default(),
             ..Default::default()
         }
     }
 
     fn agent(&self) -> &'static str {
         self.name
+    }
+    fn catalog_options(&self, route: &sa_engine::adapter::Route, model: &Value) -> Vec<sa_engine::adapter::OptionDescriptor> {
+        model.get("fixture_options").map(|v| serde_json::from_value(v.clone()).unwrap())
+            .unwrap_or_else(|| self.capabilities(Some(route)).options)
     }
     fn local_catalog(&self) -> Value {
         if Arc::ptr_eq(&self.original, &self.shared.catalog.lock().unwrap()) {
@@ -173,7 +181,12 @@ impl Adapter for Fake {
     }
     fn catalog(&self) -> BoxFuture<'static, anyhow::Result<Catalog>> {
         let f = self.shared.catalog.lock().unwrap().clone();
-        async move { Ok(Catalog { value: f().await? }) }.boxed()
+        let probed = self.probed_options.clone();
+        async move {
+            let value = f().await?;
+            *probed.lock().unwrap() = value["fixture_options_by_model"].clone();
+            Ok(Catalog { value })
+        }.boxed()
     }
     fn run(
         &self,
@@ -243,6 +256,7 @@ fn adapters_with_local(shared: &Arc<Shared>, local: &Value) -> Vec<Arc<dyn Adapt
         .map(|name| {
             Arc::new(Fake {
                 local: local.clone(),
+                probed_options: Default::default(),
                 original: original.clone(),
                 name,
                 shared: shared.clone(),

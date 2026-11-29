@@ -22,14 +22,166 @@ fn option_catalog() -> Value {
     let tier = OptionDescriptor {
         key: "tier".into(),
         label: "Tier".into(),
-        kind: OptionKind::Select { values: vec!["fast".into()], default: None },
+        kind: OptionKind::Select { values: Some(vec!["fast".into()]), default: None },
     };
     catalog["fixture_options"] = json!([
         &tier,
         OptionDescriptor { key: "old_tier".into(), ..tier.clone() },
-        OptionDescriptor { key: "switch".into(), label: "Switch".into(), kind: OptionKind::Bool { default: false, can_enable: true } }
+        OptionDescriptor { key: "switch".into(), label: "Switch".into(), kind: OptionKind::Bool { default: false, can_enable: Some(true) } }
     ]);
     catalog
+}
+
+fn service_tier(values: Value) -> Value {
+    json!([{"key":"serviceTier","label":"Service tier","kind":{"Select":{"values":values,"default":null}}}])
+}
+
+fn tier_catalog() -> Value {
+    let mut catalog = catalog();
+    catalog["fixture_options"] = service_tier(Value::Null);
+    catalog["fixture_options_by_model"] = json!({
+        "default": service_tier(json!(["priority"])),
+        "review": service_tier(json!(["flex"])),
+        "plain": []
+    });
+    for index in 0..3 {
+        let id = catalog["providers"][0]["models"][index]["id"].as_str().unwrap();
+        let options = catalog["fixture_options_by_model"][id].clone();
+        catalog["providers"][0]["models"][index]["fixture_options"] = options;
+    }
+    catalog
+}
+
+fn priority_route() -> Value {
+    let mut pick = route("default", "low");
+    pick["options"] = json!({"serviceTier":"priority"});
+    pick
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn explicit_priority_probes_a_cold_adapter_even_with_a_cached_engine_catalog() {
+    let mut fx = Fx::new(script(|_| async { Ok("verified".into()) }), tier_catalog());
+    let pick = priority_route();
+    let route: sa_engine::adapter::Route = serde_json::from_value(pick.clone()).unwrap();
+    for invalid in [json!({"serviceTier":true}), json!({"undeclared":true})] {
+        let mut malformed = pick.clone();
+        malformed["options"] = invalid;
+        let mut params = fx.params();
+        params.selections = Some(json!({"codex":malformed}));
+        assert!(fx.engine.create(params).await.is_err());
+        assert_eq!(json!(fx.engine.capabilities("codex", Some(&route)).options), service_tier(Value::Null));
+    }
+    fx.engine.request_catalog("codex", true).await.unwrap();
+    fx.restart(quiet()).await;
+    let options = || json!(fx.engine.capabilities("codex", Some(&route)).options);
+    assert_eq!(options(), service_tier(Value::Null));
+    let mut params = fx.params();
+    params.selections = Some(json!({"codex":pick}));
+    fx.engine.create(params).await.unwrap();
+    assert_eq!(options(), service_tier(json!(["priority"])));
+    let rows = fx.all("SELECT agent_routes FROM tickets");
+    let saved: Value = serde_json::from_str(rows[0]["agent_routes"].as_str().unwrap()).unwrap();
+    assert_eq!(saved["codex"], pick);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn explicit_priority_is_checked_against_the_result_of_discovery() {
+    let mut catalog = tier_catalog();
+    // A stale, known value list must not reject the request before discovery.
+    catalog["fixture_options"] = service_tier(json!(["old"]));
+    let fx = Fx::new(script(|_| async { Ok("verified".into()) }), catalog);
+    let mut params = fx.params();
+    params.selections = Some(json!({"codex":priority_route()}));
+    fx.engine.create(params).await.unwrap();
+
+    for (values, allowed) in [(json!(["flex"]), false), (Value::Null, true)] {
+        let mut next = tier_catalog();
+        next["fixture_options_by_model"]["default"] = service_tier(values);
+        let fx = Fx::new(script(|_| async { Ok("verified".into()) }), next);
+        let mut params = fx.params();
+        params.selections = Some(json!({"codex":priority_route()}));
+        let result = fx.engine.create(params).await;
+        if allowed {
+            result.unwrap();
+        } else {
+            assert_eq!(result.unwrap_err().downcast_ref::<sa_engine::adapter::RouteOptionError>(),
+                Some(&sa_engine::adapter::RouteOptionError::DisallowedValue("serviceTier".into())));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stored_priority_survives_eviction_until_confirmed_unsupported() {
+    let mut fx = Fx::new(script(|_| async { Ok("verified".into()) }), tier_catalog());
+    let pick = priority_route();
+    let mut params = fx.params();
+    params.selections = Some(json!({"codex":pick}));
+    let ticket = fx.begin(params).await;
+    fx.finish(ticket, "done").await;
+    fx.restart(quiet()).await;
+    let route: sa_engine::adapter::Route = serde_json::from_value(pick.clone()).unwrap();
+    assert_eq!(json!(fx.engine.capabilities("codex", Some(&route)).options), service_tier(Value::Null));
+    fx.engine.follow(ticket, "cold resume", false).unwrap();
+    fx.engine.start().unwrap();
+    fx.finish(ticket, "done").await;
+    let bound = || {
+        let rows = fx.all("SELECT route FROM native_routes");
+        serde_json::from_str::<Value>(rows[0]["route"].as_str().unwrap()).unwrap()
+    };
+    assert_eq!(bound(), pick);
+    assert_eq!(fx.shared.calls(|call| Some(json!(call.req.route.options))).last(), Some(&pick["options"]));
+    assert_eq!(fx.int("SELECT count(*) FROM events WHERE kind='route.options_ignored'"), 0);
+
+    let mut updated = tier_catalog();
+    updated["fixture_options_by_model"]["default"] = service_tier(json!(["flex"]));
+    fx.shared.set_catalog(catalog_of(updated));
+    fx.engine.request_catalog("codex", true).await.unwrap();
+    fx.engine.follow(ticket, "confirmed change", false).unwrap();
+    fx.finish(ticket, "done").await;
+    assert!(bound().get("options").is_none());
+    assert_eq!(payloads(&fx, "SELECT payload FROM events WHERE kind='route.options_ignored'"),
+        [json!({"agent":"codex","keys":["serviceTier"]})]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inherited_priority_survives_an_unknown_model_capability() {
+    let fx = Fx::new(script(|_| async { Ok("verified".into()) }), tier_catalog());
+    let defaults = json!({"codex":priority_route()});
+    fx.engine.db().tx(|q| {
+        q.run("INSERT OR REPLACE INTO route_defaults(singleton,routes) VALUES(1,?)", &[&defaults.to_string()])?;
+        Ok(())
+    }).unwrap();
+    fx.engine.create(fx.params()).await.unwrap();
+    let rows = fx.all("SELECT agent_routes FROM tickets");
+    assert_eq!(serde_json::from_str::<Value>(rows[0]["agent_routes"].as_str().unwrap()).unwrap(), defaults);
+    assert_eq!(fx.int("SELECT count(*) FROM events WHERE kind='route.options_ignored'"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lead_sees_each_models_tiers_and_cannot_send_a_tier_from_another_model() {
+    let mut fx = Fx::new(script(|ctx| async move {
+        if ctx.depth() == 0 && ctx.turn() == 1 {
+            let menu = &ctx.packet["delegate_models"]["deepseek"];
+            assert!(menu.get("options").is_none());
+            assert_eq!(menu["options_by_model"], json!({
+                "default":service_tier(json!(["priority"])), "review":service_tier(json!(["flex"]))
+            }));
+            return Ok([
+                send(json!({"id":"wrong","model":"review","options":{"serviceTier":"priority"}})),
+                send(json!({"id":"right","model":"review","options":{"serviceTier":"flex"}})),
+            ].join("\n"));
+        }
+        Ok("verified".into())
+    }), tier_catalog());
+    fx.engine.request_catalog("deepseek", true).await.unwrap();
+    fx.restart(quiet()).await;
+    let ticket = fx.begin(fx.params()).await;
+    fx.finish(ticket, "done").await;
+    assert_eq!(fx.shared.calls(|c| (c.name == "deepseek").then(|| json!(c.req.route.options))),
+        [json!({"serviceTier":"flex"})]);
+    let rejections = payloads(&fx, "SELECT payload FROM events WHERE kind='protocol.rejected'");
+    assert_eq!(rejections.len(), 1);
+    assert!(rejections[0]["reason"].as_str().unwrap().contains("serviceTier"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

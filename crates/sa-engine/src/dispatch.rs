@@ -333,7 +333,7 @@ fn check(q: &Q, turn: &Turn, cmd: &Value) -> Result<Option<Child>> {
         if !listed {
             return Err(rejected("所选模型不在此任务的供应商和执行端目录"));
         }
-        let menu = menu.cloned().unwrap_or(Value::Null);
+        let menu = menu.expect("listed model has a menu");
         let mut picked = json!({"provider": menu["provider"], "mode": menu["mode"], "model": model});
         if let Some(effort) = effort {
             let supported = menu["reasoning_efforts"][model].as_array()
@@ -347,7 +347,14 @@ fn check(q: &Q, turn: &Turn, cmd: &Value) -> Result<Option<Child>> {
             picked["options"] = Value::Object(options.clone());
         }
         let route = p::route(Some(&picked)).map_err(rejected)?;
-        turn.inner().capabilities(to, Some(&route)).validate_options(&route)?;
+        if !route.options.is_empty() {
+            let published = menu["options_by_model"].get(model);
+            if published.is_some() || menu["partial"] != true {
+                let options = published.map(|v| serde_json::from_value(v.clone())).transpose()?.unwrap_or_default();
+                crate::adapter::AdapterCapabilities { options, ..Default::default() }.validate_options(&route)?;
+            }
+            turn.inner().capabilities(to, Some(&route)).validate_options(&route)?;
+        }
         let pinned: Value = serde_json::from_str(&job.agent_routes).unwrap_or(Value::Null);
         if let Some(pinned) = pinned.get(to).filter(|v| p::truthy_value(v))
             && (pinned.get("provider").and_then(Value::as_str) != Some(&route.provider)
