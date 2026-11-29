@@ -15,7 +15,7 @@ type ProbeLog = Arc<Mutex<Vec<(String, Option<Route>)>>>;
 struct Counted {
     inner: Arc<dyn Adapter>,
     probes: ProbeLog,
-    reject_selected: bool,
+    remove_review: Option<Gate>,
 }
 
 impl Adapter for Counted {
@@ -29,10 +29,11 @@ impl Adapter for Counted {
             .unwrap()
             .push((self.agent().into(), None));
         let future = self.inner.catalog();
-        let stale = self.reject_selected;
+        let remove_review = self.remove_review.clone();
         Box::pin(async move {
             let mut catalog = future.await?;
-            if stale {
+            if let Some(after_dispatch) = remove_review {
+                after_dispatch.wait().await;
                 catalog.value["providers"][0]["models"] = json!([{"id":"default"}]);
             }
             Ok(catalog)
@@ -51,7 +52,7 @@ impl Adapter for Counted {
             .lock()
             .unwrap()
             .push((self.agent().into(), Some(route)));
-        let reject = self.reject_selected;
+        let reject = self.remove_review.is_some();
         let future = self.inner.catalog();
         Some(Box::pin(async move {
             let mut catalog = future.await?;
@@ -91,16 +92,17 @@ async fn admission_uses_selected_catalog_only_for_complete_collaborator_routes()
         );
         fx.engine.close().await;
         let probes = Arc::new(Mutex::new(Vec::new()));
+        let after_dispatch = Gate::new();
         let counted = adapters(&fx.shared)
             .into_iter()
             .map(|inner| {
                 // Only the collaborator's route is rejected; ticket creation
                 // verifies the lead's explicit codex route against its catalog.
-                let reject_selected = reject && inner.agent() == "deepseek";
+                let remove_review = (reject && inner.agent() == "deepseek").then(|| after_dispatch.clone());
                 Arc::new(Counted {
                     inner,
                     probes: probes.clone(),
-                    reject_selected,
+                    remove_review,
                 }) as Arc<dyn Adapter>
             })
             .collect();
@@ -114,6 +116,12 @@ async fn admission_uses_selected_catalog_only_for_complete_collaborator_routes()
             fx.engine.request_catalog("deepseek", true).await.unwrap();
         }
         fx.engine.start().unwrap();
+        if reject {
+            // Exercise child admission: dispatch while the provisional menu still offers
+            // review. A refresh that removes it earlier would reject the parent's send.
+            fx.until(|| fx.int("SELECT count(*) FROM jobs WHERE parent IS NOT NULL") == 1).await;
+            after_dispatch.open();
+        }
         fx.finish(ticket, if reject { "partial" } else { "done" })
             .await;
         let probes = probes.lock().unwrap();
@@ -164,7 +172,7 @@ async fn bound_collaborator_route_uses_cached_validation_on_its_next_turn() {
                 return Ok(send(json!({"model":"review"})));
             }
             if c.depth() == 1 && c.turn() == 1 {
-                return Ok(send(json!({"to":"claude"})));
+                return Ok(send(json!({"to":"claude","body":"核对所选模型的目录条目"})));
             }
             Ok("verified".into())
         }),
@@ -178,7 +186,7 @@ async fn bound_collaborator_route_uses_cached_validation_on_its_next_turn() {
             Arc::new(Counted {
                 inner,
                 probes: probes.clone(),
-                reject_selected: false,
+                remove_review: None,
             }) as Arc<dyn Adapter>
         })
         .collect();

@@ -654,7 +654,7 @@ async fn nested_checkpoint_followup_and_mail_survive_pause_restart_and_resume() 
                     return Ok("nested final receipt".into());
                 }
                 if c.depth() == 1 && c.turn() == 1 {
-                    c.emit("delta", json!(format!("{}\n", send(json!({"id":"nested"})))));
+                    c.emit("delta", json!(format!("{}\n", send(json!({"id":"nested","body":"核对检查点回执"})))));
                     child_gate.wait().await;
                     return Ok("saved checkpoint, tools settled".into());
                 }

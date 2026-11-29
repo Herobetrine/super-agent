@@ -436,7 +436,7 @@ async fn cancel_job_cancels_the_subtree_and_tells_the_parent() {
     let child_id = child.ctx.job();
     child.finish(&format!(
         "{}\n{}",
-        send(json!({"id":"grandchild"})),
+        send(json!({"id":"grandchild","body":"检查需要审批的操作"})),
         wire("SA_ASK", json!({"id":"cancel-me","question":"continue?"}))
     ));
     let a = h.next().await;
