@@ -35,6 +35,7 @@ pub fn message_for(class: ErrorClass) -> &'static str {
         ErrorClass::Permission => "操作被权限策略拒绝",
         ErrorClass::Protocol => "上游请求或协议错误",
         ErrorClass::InputTooLarge => "输入超出模型上下文上限",
+        ErrorClass::OutputLimit => "已达到本轮输出 Token 上限",
         ErrorClass::SessionMismatch => "原生会话不匹配",
         ErrorClass::Cancelled => "已取消",
         ErrorClass::Other => "执行端返回未分类错误",
@@ -302,7 +303,8 @@ pub fn claude_error_string(error: &str, status: Option<u16>) -> AdapterError {
         "billing_error" | "account_on_hold" => Some(ErrorClass::Billing),
         "model_not_found" | "not_found_error" => Some(ErrorClass::RouteUnavailable),
         "invalid_request" | "invalid_request_error" => Some(ErrorClass::Protocol),
-        "request_too_large" | "max_output_tokens" => Some(ErrorClass::InputTooLarge),
+        "request_too_large" => Some(ErrorClass::InputTooLarge),
+        "max_output_tokens" => Some(ErrorClass::OutputLimit),
         _ => None,
     };
     let code = if error.is_empty() {

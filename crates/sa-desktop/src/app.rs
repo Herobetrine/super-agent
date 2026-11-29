@@ -417,6 +417,11 @@ impl App {
                         v.partial_history = events.iter().filter(|e| e.kind != "delta").count() >= 180;
                         v.events = events;
                     } else {
+                        for replacement in std::mem::take(&mut snap.replaced_activity) {
+                            if let Ok(index) = v.events.binary_search_by_key(&replacement.seq, |e| e.seq) {
+                                v.events[index] = replacement;
+                            }
+                        }
                         let last = v.events.last().map(|e| e.seq).unwrap_or(0);
                         v.events.extend(events.into_iter().filter(|e| e.seq > last));
                         if v.events.len() > KEEP_EVENTS {

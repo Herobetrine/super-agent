@@ -34,6 +34,7 @@ pub fn error_class(class: &str) -> String {
         "permission" => "权限不足".into(),
         "protocol" => "协议错误".into(),
         "input_too_large" => "输入过长".into(),
+        "output_limit" => "已达到输出上限".into(),
         "session_mismatch" => "会话不匹配".into(),
         "cancelled" => "已取消".into(),
         "" => "未知原因".into(),

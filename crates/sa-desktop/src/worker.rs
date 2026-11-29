@@ -357,13 +357,15 @@ impl Reader {
             // must reach the UI even when no journal events were appended.
             let mut meta = snap.clone();
             meta.events.clear();
+            meta.replaced_activity.clear();
             meta.cursor = 0;
             // Observation refreshes alone do not change a window's display.
             // Expiry is still detected when the source drops the row.
             for observed in &mut meta.quota {
                 observed.observed_at = 0.0;
             }
-            let changed = full || !snap.events.is_empty() || self.last_meta.as_ref() != Some(&meta);
+            let changed = full || !snap.events.is_empty() || !snap.replaced_activity.is_empty()
+                || self.last_meta.as_ref() != Some(&meta);
             self.last_meta = Some(meta);
             if changed
                 && !self.send(Msg::Snapshot {
@@ -470,6 +472,7 @@ mod tests {
             total_jobs: 1,
             running_peers: 0,
             queued_peers: 0,
+            replaced_activity: Vec::new(),
             native_activity: Default::default(),
             loading: false,
             lead_resumed: 0,
@@ -500,6 +503,39 @@ mod tests {
             Msg::Snapshot { full, snap, .. } => Some((full, *snap)),
             _ => None,
         }).collect()
+    }
+
+    #[test]
+    fn an_activity_replacement_alone_reaches_the_open_timeline() {
+        let current = Arc::new(std::sync::Mutex::new(quota_snapshot()));
+        let (tx, rx) = mpsc::channel();
+        let mut reader = Reader::new(
+            Box::new(|| anyhow::bail!("fixture is already open")),
+            tx,
+            egui::Context::default(),
+        );
+        reader.source = Some(Box::new(SnapshotSource { current: current.clone() }));
+        reader.handle(Cmd::Select { ticket: Some(1), epoch: 7 });
+        assert!(reader.poll(true));
+        assert_eq!(snapshot_messages(&rx).len(), 1);
+
+        {
+            let mut next = current.lock().unwrap();
+            next.cursor = 2;
+            next.replaced_activity.push(sa_store::EventView {
+                seq: 1, kind: "activity".into(), job: Some(1), turn: Some(1),
+                agent: Some("claude".into()), ts: 1.0,
+                payload: serde_json::json!({"category":"tool","state":"unknown"}),
+            });
+        }
+        assert!(reader.poll(false));
+        let sent = snapshot_messages(&rx);
+        let [(false, update)] = &sent[..] else { panic!("expected one incremental snapshot") };
+        assert!(update.events.is_empty());
+        assert_eq!(update.replaced_activity[0].payload["state"], "unknown");
+        current.lock().unwrap().replaced_activity.clear();
+        assert!(reader.poll(false));
+        assert!(snapshot_messages(&rx).is_empty());
     }
 
     #[test]

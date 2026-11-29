@@ -574,6 +574,11 @@ impl Store {
         } else {
             Default::default()
         };
+        let replaced_activity = if loading {
+            Vec::new()
+        } else {
+            entry.replaced_activity(after, cursor)
+        };
         tx.commit()?;
         Ok(Snapshot {
             queue,
@@ -588,6 +593,7 @@ impl Store {
             queued_peers,
             native_activity: native,
             events,
+            replaced_activity,
             lead_resumed,
             cursor,
             approvals,

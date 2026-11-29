@@ -1008,6 +1008,7 @@ impl DataSource for DemoSource {
             quota: if self.tickets.first().is_some_and(|first| first.detail.id == ticket) { sample_quota() } else { Vec::new() },
             queued_peers: t.jobs.iter().filter(|j| j.parent.is_some() && j.state == "queued" && j.needs.iter().all(|id| t.jobs.iter().any(|p| p.id == *id && p.state == "done"))).count() as i64,
             events,
+            replaced_activity: Vec::new(),
             cursor: cursor.max(after),
             approvals: t.approvals.clone(),
             questions: t.questions.clone(),

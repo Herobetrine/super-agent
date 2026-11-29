@@ -324,6 +324,34 @@ async fn oversized_input_uses_one_fresh_session_with_the_existing_handoff() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn claude_output_limit_keeps_the_native_session_for_manual_retry() {
+    let calls = AtomicUsize::new(0);
+    let fx = Fx::with(script(move |c| {
+        let first = calls.fetch_add(1, Ordering::SeqCst) == 0;
+        async move {
+            assert_eq!(c.req.session_id.as_deref(), Some("same-thread"));
+            if first {
+                return Err(classify::claude_api_retry(&json!({"type":"system","subtype":"api_retry",
+                    "error":"max_output_tokens","error_status":null})));
+            }
+            Ok("continued".into())
+        }
+    }), t1_catalog(), resilient(fast()));
+    let ticket = fx.create(fx.params().lead("claude").profile("full")).await;
+    fx.engine.db().with(|q| q.run("UPDATE jobs SET session='same-thread' WHERE ticket=?", &[&ticket])).unwrap();
+    fx.engine.start().unwrap();
+    fx.finish(ticket, "failed").await;
+    let root = fx.engine.root(ticket).unwrap();
+    assert_eq!(root["session"], "same-thread");
+    assert_eq!(root["result"], classify::message_for(ErrorClass::OutputLimit));
+    assert_eq!(fx.int("SELECT count(*) FROM events WHERE kind='turn.retry_scheduled'"), 0);
+    assert_eq!(fx.int("SELECT count(*) FROM events WHERE kind='turn.ended' AND json_extract(payload,'$.thread_disposition')='reusable'"), 1);
+    fx.engine.retry(root["id"].as_i64().unwrap()).unwrap();
+    fx.finish(ticket, "done").await;
+    fx.engine.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn failed_and_stopped_turns_close_tools_and_approvals() {
     for stop in [false, true] {
         let release = Gate::new();

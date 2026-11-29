@@ -209,6 +209,7 @@ pub enum ErrorClass {
     Permission,
     Protocol,
     InputTooLarge,
+    OutputLimit,
     SessionMismatch,
     Cancelled,
     Other,

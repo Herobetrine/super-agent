@@ -28,6 +28,7 @@ base64 = "0.22"
 toml = { version = "0.9", default-features = false, features = ["parse", "serde"] }
 serde_yaml = "0.9"
 url = "2"
+uuid = { version = "1", features = ["v4"] }
 sa-engine = { path = "../sa-engine" }
 sa-store = { path = "../sa-store" }
 # Catalog and model-list requests to remote HTTPS endpoints. Blocking client

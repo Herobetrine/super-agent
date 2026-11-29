@@ -35,6 +35,36 @@ fn successful_turn_leaves_tool_unconfirmed_until_its_late_result() {
 }
 
 #[test]
+fn incremental_snapshot_revises_the_same_tool_at_turn_end_and_late_receipt() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut reader = Store::open(dir.path()).unwrap();
+    let conn = writer(dir.path());
+    let job = create_ticket(&conn, "C:/proj", "fixture", "claude");
+    let start = log(&conn, job, "native", &tool(1));
+    let open = reader.snapshot(job.ticket, 0).unwrap();
+    assert_eq!(open.cursor, start);
+    assert_eq!(open.events.last().unwrap().payload["state"], "running");
+
+    let end = log(&conn, job, "turn.ended", &json!({"outcome":"completed"}));
+    let settled = reader.snapshot(job.ticket, open.cursor).unwrap();
+    assert_eq!(settled.cursor, end);
+    assert!(settled.events.is_empty());
+    let [replacement] = &settled.replaced_activity[..] else { panic!("expected the open tool") };
+    assert_eq!(replacement.seq, start);
+    assert_eq!(replacement.payload["state"], "unknown");
+
+    let receipt = log(&conn, job, "native", &json!({"type":"user","message":{"content":[
+        {"type":"tool_result","tool_use_id":"u-1","is_error":true,"content":"failed"}
+    ]}}));
+    let late = reader.snapshot(job.ticket, settled.cursor).unwrap();
+    let [replacement] = &late.replaced_activity[..] else { panic!("expected the same tool") };
+    assert_eq!(replacement.seq, start);
+    assert_eq!(replacement.payload["state"], "failed");
+    assert_eq!(late.events.last().unwrap().seq, receipt);
+    assert!(reader.snapshot(job.ticket, late.cursor).unwrap().replaced_activity.is_empty());
+}
+
+#[test]
 fn platform_mcp_start_and_result_share_a_journal_identity_across_snapshots() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = Store::open(dir.path()).unwrap();

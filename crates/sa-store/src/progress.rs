@@ -221,6 +221,8 @@ pub(crate) struct Entry {
     pub rows: BTreeMap<i64, ProgressRow>,
     open_tools: HashMap<(Option<i64>, Option<i64>), OpenTools>,
     unconfirmed_tools: HashMap<(Option<i64>, Option<i64>), OpenTools>,
+    // Journal seq that changed the projection -> older activity seqs it changed.
+    revisions: BTreeMap<i64, Vec<i64>>,
     // Absorbed in seq order by PROGRESS_SCAN. Only supplemental activity
     // belongs in the feed; visible originals already have an SQL row.
     feed_seqs: Vec<i64>,
@@ -262,8 +264,9 @@ pub(crate) struct ScanRow {
 }
 
 impl Entry {
-    fn settle_tool(&mut self, seq: i64, index: usize, state: &'static str) {
+    fn settle_tool(&mut self, changed_at: i64, seq: i64, index: usize, state: &'static str) {
         let Some(row) = self.rows.get_mut(&seq) else { return };
+        self.revisions.entry(changed_at).or_default().push(seq);
         let item = &mut row.item;
         let mut state = state;
         if let Some(steps) = &mut item.steps {
@@ -289,7 +292,7 @@ impl Entry {
                 let open = self.open_tools.get_mut(&scope).and_then(|calls| calls.remove(&key));
                 let unconfirmed = self.unconfirmed_tools.get_mut(&scope).and_then(|calls| calls.remove(&key));
                 let state = item.steps.as_ref().and_then(|s| s.get(index)).map_or(item.state, |s| s.state);
-                for (seq, i) in open.into_iter().chain(unconfirmed).flatten() { self.settle_tool(seq, i, state); }
+                for (seq, i) in open.into_iter().chain(unconfirmed).flatten() { self.settle_tool(row.seq, seq, i, state); }
             }
         }
     }
@@ -315,7 +318,7 @@ impl Entry {
         if let Some(state) = end
             && let Some(open) = self.open_tools.remove(&scope) {
             for (key, positions) in open {
-                for &(seq, index) in &positions { self.settle_tool(seq, index, state); }
+                for &(seq, index) in &positions { self.settle_tool(row.seq, seq, index, state); }
                 if state == "unknown" && key.starts_with("call:") {
                     // Only a real result may resolve this call now.
                     self.unconfirmed_tools.entry(scope).or_default().entry(key).or_default().extend(positions);
@@ -364,6 +367,20 @@ impl Entry {
             );
         }
         self.seq = row.seq;
+    }
+
+    pub fn replaced_activity(&self, after: i64, cursor: i64) -> Vec<EventView> {
+        if after == 0 || cursor <= after {
+            return Vec::new();
+        }
+        let mut changed: Vec<_> = self.revisions
+            .range((Bound::Excluded(after), Bound::Included(cursor)))
+            .flat_map(|(_, rows)| rows.iter().copied())
+            .filter(|seq| *seq <= after)
+            .collect();
+        changed.sort_unstable();
+        changed.dedup();
+        changed.into_iter().map(|seq| self.rows[&seq].view(seq)).collect()
     }
 
     pub fn newer_feed(&self, after: i64, end: i64, resumed: i64) -> &[i64] {
