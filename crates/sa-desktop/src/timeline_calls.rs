@@ -3,6 +3,8 @@ use crate::feed::{Item, ProgressRow, completed_state, failed_state};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 type Source = (i64, usize);
+/// Platform receipts are plain feed lines. Their ids are scoped to a job and turn.
+pub type McpResults = HashMap<(Option<i64>, Option<i64>), HashMap<String, bool>>;
 
 fn running(state: &str) -> bool {
     matches!(state, "running" | "started" | "waiting" | "queued")
@@ -45,7 +47,7 @@ pub enum Display {
 }
 
 impl Calls {
-    pub fn collect(items: &[Item]) -> Self {
+    pub fn collect(items: &[Item], mcp_results: &McpResults) -> Self {
         let mut calls = Self::default();
         let mut keyed = HashMap::new();
         let mut pending: HashMap<_, VecDeque<(Source, bool)>> = HashMap::new();
@@ -54,6 +56,13 @@ impl Calls {
                 continue;
             };
             for row in rows.iter().filter(|r| r.is_call()) {
+                if let Some(done) = mcp_results
+                    .get(&(row.job, row.turn))
+                    .and_then(|results| results.get(&row.call_key))
+                {
+                    calls.settled.insert((row.seq, 0), *done);
+                    continue;
+                }
                 for (slot, tool, state) in slots(row) {
                     let source = (row.seq, slot);
                     let key = if slot == 0 {

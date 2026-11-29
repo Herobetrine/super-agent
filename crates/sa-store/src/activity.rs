@@ -6,6 +6,11 @@ use crate::delivery::sha256;
 use serde::Serialize;
 use serde_json::Value;
 
+/// Correlate platform MCP journal rows separately from native adapter calls.
+pub fn mcp_call_key(id: &str) -> Option<String> {
+    (!id.is_empty()).then(|| format!("mcp:{}", sha256(id.as_bytes())))
+}
+
 /// Correlate phases without exposing an adapter's raw identifier in the feed.
 pub(crate) fn call_key(id: Option<&Value>) -> Option<String> {
     match id? {

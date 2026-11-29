@@ -34,7 +34,8 @@ impl Stream {
         }
         if self.pending_closer
             && src.strip_prefix(&self.source).is_some_and(|next| {
-                let next = next.trim_start_matches([' ', '\t']);
+                // Reuse the parser's EOF decision only if that exact line
+                // ends here. If its contents change, let the parser decide.
                 next.starts_with('\n') || next.starts_with("\r\n")
             })
         {
@@ -247,6 +248,19 @@ mod tests {
     }
 
     #[test]
+    fn tab_appended_to_a_pending_tilde_closer_keeps_the_tail_in_code() {
+        let mut stream = Stream::default();
+        let prefix = "~~~rust\nfirst\n~~~";
+        stream.update(prefix);
+        let tail = format!("{prefix}\t\nsecond\n");
+        let actual = blocks(&stream.update(&tail));
+        assert_eq!(actual, full(&tail));
+        assert!(matches!(actual.as_slice(), [Block::Code { text, .. }] if text.contains("second")));
+        let finished = format!("{tail}~~~\nafter");
+        assert_eq!(blocks(&stream.update(&finished)), full(&finished));
+    }
+
+    #[test]
     fn keeps_blank_lines_and_shorter_closers_inside_an_open_fence() {
         let mut stream = Stream::default();
         stream.update("一\n\n````\na\n\n```\n");
@@ -313,6 +327,7 @@ mod tests {
             "- 列表\n  ```rs\n  a\n\n  b\n  ```\n\n  后续\n\n尾",
             "> 引用\n> ~~~\n> a\n>\n> b\n> ~~~\n> 尾\n\n后",
             "   ~~~~rs\r\na\r\n~~~\r\n  ~~~~\r\n尾",
+            "~~~rust\nfirst\n~~~\t\nsecond\n~~~\nafter",
             "\u{feff}## 标题\r\n\r\n正文\r\n\r\n表\n---\n",
             "甲\n\n```rs\na[i]\n```\n\n未完\n\n尾",
             "见 [甲][k]。\n\n```\nx\n```\n\n[k]: /one\n\n尾",

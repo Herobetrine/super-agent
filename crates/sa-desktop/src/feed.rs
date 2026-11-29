@@ -552,6 +552,7 @@ pub fn build_with(
     let by_id: HashMap<i64, &JobView> = jobs.iter().map(|j| (j.id, j)).collect();
     let dispatches = dispatch_keys(jobs, events);
     let mut items: Vec<Item> = Vec::new();
+    let mut mcp_results = crate::timeline_calls::McpResults::new();
     let mut latest: Option<Latest> = None;
     let mut goal = false;
     let mut root_reply = false;
@@ -803,6 +804,9 @@ pub fn build_with(
             }
             "mcp.result" => {
                 let done = s(p, "state") == "done";
+                if let Some(call_key) = p["id"].as_str().and_then(sa_store::mcp_call_key) {
+                    mcp_results.entry((e.job, e.turn)).or_default().insert(call_key, done);
+                }
                 let what = [s(p, "server"), s(p, "tool")]
                     .into_iter()
                     .filter(|x| !x.is_empty())
@@ -1002,7 +1006,7 @@ pub fn build_with(
         }
     }
     cache.sweep();
-    let calls = crate::timeline_calls::Calls::collect(&items);
+    let calls = crate::timeline_calls::Calls::collect(&items, &mcp_results);
     Feed { items, latest, calls }
 }
 

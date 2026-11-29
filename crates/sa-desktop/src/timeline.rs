@@ -145,6 +145,7 @@ pub enum Row<'a> {
     /// `折叠成功调用`: consecutive records without a failure, as one line.
     Folded {
         key: (i64, usize),
+        first_result: i64,
         calls: usize,
         open: bool,
     },
@@ -253,21 +254,23 @@ type Open<'r> = dyn Fn((i64, usize), bool) -> bool + 'r;
 #[derive(Default)]
 struct PendingFold<'a> {
     parts: Vec<Part<'a>>,
-    calls: usize,
+    /// First receipt that made the header visible, and total completed calls.
+    completion: Option<(i64, usize)>,
 }
 
 impl<'a> PendingFold<'a> {
     fn push(&mut self, part: Part<'a>, calls: usize) {
         self.parts.push(part);
-        self.calls += calls;
+        if calls > 0 {
+            self.completion.get_or_insert((part.source().0, 0)).1 += calls;
+        }
     }
 
     fn finish(&mut self, rows: &mut Vec<Row<'a>>, open: &Open<'_>) {
         let Some(first) = self.parts.first() else {
             return;
         };
-        let calls = std::mem::take(&mut self.calls);
-        if calls == 0 {
+        let Some((first_result, calls)) = self.completion.take() else {
             // A paired start with its receipt in a later run is already
             // complete. Do not resurrect it as a standalone running call.
             rows.extend(
@@ -277,10 +280,15 @@ impl<'a> PendingFold<'a> {
                     .map(Row::Activity),
             );
             return;
-        }
+        };
         let key = first.source();
         let open = open(key, false);
-        rows.push(Row::Folded { key, calls, open });
+        rows.push(Row::Folded {
+            key,
+            first_result,
+            calls,
+            open,
+        });
         if open {
             rows.extend(self.parts.drain(..).map(Row::Detail));
         } else {
@@ -451,8 +459,8 @@ impl<'a> Projection<'a> {
                 .all(|r| matches!(r, Row::Body(Item::User { key: i64::MIN, .. }, _)))
     }
 
-    /// Visible rows that arrived after `since`. A group header and its first
-    /// record are one arrival; records inside a closed group are not visible.
+    /// Count visible arrivals since the last read. A completion header arrives
+    /// with its first receipt; later receipts inside a closed group stay hidden.
     pub fn unread(&self, since: i64, level: Level) -> usize {
         fn add(seqs: &mut HashSet<i64>, since: i64, seq: i64) {
             if seq > since && seq != i64::MAX {
@@ -483,7 +491,7 @@ impl<'a> Projection<'a> {
                         add(&mut seqs, since, r.seq);
                     }
                 }
-                Row::Folded { key, .. } => add(&mut seqs, since, key.0),
+                Row::Folded { first_result, .. } => add(&mut seqs, since, first_result),
             }
         }
         seqs.len()

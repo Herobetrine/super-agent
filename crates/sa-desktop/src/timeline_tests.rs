@@ -470,6 +470,110 @@ fn replay_failure_retries_and_then_shows_the_beginning() {
 }
 
 #[test]
+fn platform_mcp_receipts_settle_only_the_matching_start() {
+    use crate::timeline_calls::Display;
+    const RUNNING: &str = "正在调用已授权的 MCP 工具";
+    let start = |seq, id| {
+        let mut e = event(
+            seq,
+            "activity",
+            json!({"label":RUNNING, "category":"tool", "state":"running",
+            "callKey":sa_store::mcp_call_key(id).unwrap()}),
+        );
+        e.turn = Some(2);
+        e
+    };
+    let receipt = |seq, id, state| {
+        let mut e = event(
+            seq,
+            "mcp.result",
+            json!({"id":id, "server":"s", "tool":"read", "state":state}),
+        );
+        e.turn = Some(2);
+        e
+    };
+    let mut w = Window::new(false);
+    let mut s = snapshot();
+    w.ui.state_mut().timeline_level = Level::Collapse;
+    let mut other_turn = receipt(1, "a", "error");
+    other_turn.turn = Some(1);
+    other_turn.payload["tool"] = json!("other");
+    s.events = vec![other_turn, start(2, "a"), start(3, "b")];
+    w.show(s.clone(), true);
+    w.ui.run_steps(2);
+    assert_eq!(w.ui.get_all_by_label(RUNNING).count(), 2);
+
+    s.events = vec![receipt(4, "b", "done")];
+    w.show(s.clone(), false);
+    w.ui.run_steps(2);
+    assert_eq!(w.ui.get_all_by_label(RUNNING).count(), 1);
+    let calls = &w.ui.state().view.as_ref().unwrap().feed.calls;
+    assert!(calls.display((2, 0), "running") == Display::Direct);
+    assert!(calls.display((3, 0), "running") == Display::Fold(0));
+    assert!(w.ui.query_by_label("已完成 1 次调用").is_some());
+    assert!(w.ui.query_by_label("工具调用完成 · s / read").is_none());
+
+    s.events = vec![receipt(5, "a", "error")];
+    w.show(s, false);
+    w.ui.run_steps(2);
+    let calls = &w.ui.state().view.as_ref().unwrap().feed.calls;
+    assert!(calls.display((2, 0), "running") == Display::Superseded);
+    assert!(w.ui.query_by_label(RUNNING).is_none());
+    assert!(w.ui.query_by_label("已完成 1 次调用").is_some());
+    assert!(w.ui.query_by_label("工具调用失败 · s / read").is_some());
+    w.ui.get_by_label("已完成 1 次调用").click();
+    w.ui.run_steps(2);
+    assert_eq!(
+        w.ui.get_all_by_label(RUNNING).count(),
+        1,
+        "only the successful start belongs in the fold"
+    );
+    assert!(w.ui.query_by_label("工具调用完成 · s / read").is_some());
+    assert!(w.ui.query_by_label("工具调用失败 · s / read").is_some());
+}
+
+#[test]
+fn a_fold_header_becomes_unread_when_its_first_result_arrives() {
+    let mut w = Window::new(false);
+    let mut s = snapshot();
+    w.ui.state_mut().opts.at_top = false;
+    w.ui.state_mut().timeline_level = Level::Collapse;
+    s.events = (1..=30)
+        .map(|seq| event(seq, "reply", json!({"text":format!("回复 {seq}")})))
+        .collect();
+    s.events.push(act(31, "tool", "running", "调用 Read"));
+    w.show(s.clone(), true);
+    w.ui.run_steps(4);
+    assert!(w.ui.query_by_label("调用 Read").is_some());
+    w.wheel(600.);
+    w.ui.run_steps(10);
+    assert!(w.ui.query_by_label("↓ 跳到最新").is_some());
+
+    s.events = vec![act(32, "tool", "completed", "Read已返回")];
+    w.show(s.clone(), false);
+    w.ui.run_steps(3);
+    w.ui.get_by_label("↓ 1 条新消息").click();
+    w.ui.run_steps(4);
+    assert!(w.ui.query_by_label("已完成 1 次调用").is_some());
+    // The start still anchors the group and its expand/collapse state.
+    let feed = &w.ui.state().view.as_ref().unwrap().feed;
+    let projection = crate::timeline::Projection::new(feed, Level::Collapse, w.reading(), false);
+    assert!(
+        projection
+            .rows
+            .iter()
+            .any(|row| matches!(row, crate::timeline::Row::Folded { key: (31, 0), .. }))
+    );
+    w.wheel(600.);
+    w.ui.run_steps(10);
+    s.events = vec![act(33, "tool", "completed", "Grep已返回")];
+    w.show(s, false);
+    w.ui.run_steps(3);
+    // Updating an already-read, closed header does not create another visible item.
+    assert!(w.ui.query_by_label("↓ 跳到最新").is_some());
+}
+
+#[test]
 fn scrolled_up_counts_only_visible_arrivals_and_jumps_to_latest() {
     let mut w = Window::new(false);
     let mut s = mixed_ticket();

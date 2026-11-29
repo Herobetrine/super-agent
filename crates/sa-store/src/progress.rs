@@ -261,7 +261,11 @@ impl Entry {
                 })
             })
         };
-        if let Some(item) = item {
+        if let Some(mut item) = item {
+            if row.kind == "mcp.started" {
+                // The scan selected only the journal id for this kind.
+                item.call_key = row.payload.as_deref().and_then(crate::mcp_call_key);
+            }
             let visible_original = VISIBLE.contains(&row.kind.as_str());
             if !visible_original {
                 self.feed_seqs.push(row.seq);
