@@ -395,7 +395,21 @@ impl Q<'_> {
         Ok(())
     }
 
-    pub(crate) fn stop_job(&self, who: Who, reason: &str) -> Result<()> {
+    /// Keep the legacy event body, and bind its sequence and actor to this
+    /// transition before a later admission can inspect or confirm the receipt.
+    fn record_cancelled(&self, who: Who, reason: &str, by: &Value) -> Result<()> {
+        let event = self.log(who, "cancelled", &json!(reason))?;
+        let outcome = stringify(&json!({"status":"cancelled","reason":reason,"by":by,"event_seq":event}));
+        self.run("UPDATE receipts SET result=CASE WHEN reply_seq IS NULL THEN ?1 ELSE result END,
+            outcome=CASE WHEN reply_seq IS NOT NULL AND outcome IS NOT NULL
+                THEN json_set(?2,'$.reply_seq',reply_seq,'$.reply_outcome',json(outcome))
+                WHEN reply_seq IS NOT NULL THEN json_set(?2,'$.reply_seq',reply_seq) ELSE ?2 END
+            WHERE id=(SELECT max(id) FROM receipts WHERE job=?3 AND turn=?4 AND state='cancelled')",
+            &[&reason,&outcome,&who.id,&who.turn])?;
+        Ok(())
+    }
+
+    pub(crate) fn stop_job(&self, who: Who, reason: &str, by: &Value) -> Result<()> {
         let running = self.live(who)?;
         let mut final_record = None;
         if running {
@@ -424,10 +438,13 @@ impl Q<'_> {
             self.record_outcome(who, p::last_final_control(text, "SA_REPORT").as_ref())?;
             self.log_reply(who, &json!({"text":text,"sha256":digest(text),"session":session,"state":"cancelled"}))?;
             self.end_turn(who, "completed", false)?;
+            if self.exists("SELECT 1 FROM jobs WHERE id=? AND parent IS NOT NULL", &[&who.id])? {
+                self.record_cancelled(who, reason, by)?;
+            }
         } else {
             if running { self.end_turn(who, "cancelled", false)?; }
             self.run("UPDATE jobs SET state='cancelled' WHERE id=?", &[&who.id])?;
-            self.log(who, "cancelled", &json!(reason))?;
+            self.record_cancelled(who, reason, by)?;
         }
         self.escalate_held(who.id, "holder_ended", None)?;
         self.withdraw_question(who)
@@ -439,6 +456,10 @@ impl Q<'_> {
     /// Returns the cancelled job ids; the caller aborts their running turns
     /// after the transaction commits.
     pub fn cancel_subtree(&self, root: i64, reason: &str) -> Result<Vec<i64>> {
+        self.cancel_subtree_by(root, reason, &json!("platform"))
+    }
+
+    pub(crate) fn cancel_subtree_by(&self, root: i64, reason: &str, by: &Value) -> Result<Vec<i64>> {
         let rows = self.all(
             &format!(
                 "WITH RECURSIVE sub(id) AS (SELECT ? UNION ALL SELECT j.id FROM jobs j JOIN sub ON j.parent=sub.id)
@@ -453,9 +474,13 @@ impl Q<'_> {
                 "UPDATE approvals SET decision='expired' WHERE job=? AND decision='pending'",
                 &[&id],
             )?;
-            self.stop_job(who_of(&job), reason)?;
+            self.stop_job(who_of(&job), reason, by)?;
             ids.push(id);
         }
+        // An already-failed descendant is not stopped twice, but cancellation
+        // of its ancestor also closes its route back to execution.
+        self.run("WITH RECURSIVE sub(id) AS (SELECT ? UNION ALL SELECT j.id FROM jobs j JOIN sub ON j.parent=sub.id)
+            UPDATE receipts SET disposed='parent_ended' WHERE parent IN sub AND delivered_turn IS NULL AND disposed IS NULL", &[&root])?;
         Ok(ids)
     }
 
@@ -765,6 +790,7 @@ impl Q<'_> {
             if self.run("UPDATE jobs SET state='cancelled',result=? WHERE id=? AND state='queued'", &[&result, &who.id])? > 0 {
                 self.escalate_held(who.id, "holder_ended", None)?;
                 self.withdraw_question(who)?;
+                self.record_cancelled(who, &result, &json!("platform"))?;
                 self.log(who, "skipped", &json!({"needs":needs,"state":state}))?;
             }
         }

@@ -57,6 +57,38 @@ fn receipt_upgrade_preserves_v2_rows_without_a_snapshot_or_backfill() {
 }
 
 #[test]
+fn review_v3_reopen_restores_only_redeliverable_receipts() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_journal(dir.path()).unwrap();
+    db.execute_batch("INSERT INTO tickets(id,goal,cwd,writes,lead,created) VALUES(1,'g','.',0,'codex',0);
+        INSERT INTO jobs(id,ticket,parent,agent,body,writing,depth,state) VALUES
+          (1,1,NULL,'codex','root',0,0,'failed'),(2,1,1,'claude','partial',0,1,'partial'),
+          (3,1,1,'claude','cancelled',0,1,'cancelled'),(4,1,2,'codex','child',0,2,'done'),
+          (5,1,3,'codex','stopped child',0,2,'cancelled');
+        DROP TRIGGER job_terminal_receipt_v3;
+        CREATE TRIGGER job_terminal_receipt AFTER UPDATE OF state ON jobs BEGIN SELECT 1; END;
+        INSERT INTO receipts(ticket,parent,job,turn,state,created,disposed) VALUES
+          (1,1,2,1,'partial',0,'parent_ended'),(1,2,4,1,'done',0,'parent_ended'),
+          (1,3,5,1,'done',0,'parent_ended'),(1,1,3,1,'cancelled',0,'parent_ended');
+        INSERT INTO events(ts,ticket,job,turn,kind,payload,sha256) VALUES
+          (0,1,3,1,'cancelled',json_quote('older cancellation'),''),
+          (0,1,3,1,'job.cancelled',json_object('by','user','reason','older cancellation'),'');").unwrap();
+    drop(db);
+    let db = open_journal(dir.path()).unwrap();
+    let pending = || db.query_row("SELECT count(*) FROM receipts WHERE disposed IS NULL",[],|r|r.get::<_,i64>(0)).unwrap();
+    assert_eq!(db.query_row("SELECT count(*) FROM receipts WHERE job=3 AND result='older cancellation'
+        AND json_extract(outcome,'$.by')='user' AND json_extract(outcome,'$.action_seq')=2",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+    assert_eq!(pending(),3);
+    db.execute("UPDATE jobs SET state='queued' WHERE id=1",[]).unwrap();
+    db.execute("UPDATE jobs SET state='failed' WHERE id=1",[]).unwrap();
+    assert_eq!(pending(),3);
+    db.execute("UPDATE jobs SET state='queued' WHERE id=1",[]).unwrap();
+    db.execute("UPDATE jobs SET state='done' WHERE id=1",[]).unwrap();
+    assert_eq!(pending(),0);
+    assert!(backup::latest_snapshot(dir.path()).is_none());
+}
+
+#[test]
 fn follow_queue_upgrade_snapshots_the_v1_journal_once() {
     let dir = tempfile::tempdir().unwrap();
     let v1 = fixture(dir.path());

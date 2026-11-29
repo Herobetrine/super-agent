@@ -766,7 +766,7 @@ fn cancel(turn: &Turn, text: &str, streaming: bool) -> Result<Vec<i64>> {
             ),
             Some(_) => {
                 let reason = format!("上级任务 #{} 取消了此任务", job.id);
-                let ids = q.cancel_subtree(target, &reason)?;
+                let ids = q.cancel_subtree_by(target, &reason, &json!(job.id))?;
                 let seq = q.log(who, "child.cancelled", &json!({"id": id, "job": target, "cancelled": ids}))?;
                 (seq, ids)
             }

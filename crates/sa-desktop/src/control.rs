@@ -334,6 +334,51 @@ mod tests {
         engine.close().await;
     }
 
+    #[tokio::test]
+    async fn python_cancel_job_client_forwards_the_target_and_optional_reason() {
+        use std::ffi::OsString;
+        use std::process::Command;
+        let data = tempfile::tempdir().unwrap();
+        let engine = Engine::open(data.path(),Vec::new(),Default::default()).unwrap();
+        engine.db().tx(|q| Ok(q.conn().execute_batch(
+            "INSERT INTO tickets(id,goal,cwd,writes,lead,created) VALUES(1,'fixture','.',0,'codex',0);
+             INSERT INTO jobs(id,ticket,parent,agent,body,writing,depth,state) VALUES
+             (1,1,NULL,'codex','root',0,0,'waiting'),(2,1,1,'deepseek','a',0,1,'queued'),(3,1,1,'deepseek','b',0,1,'queued');")?)).unwrap();
+        let server = Server::open(data.path()).unwrap();
+        let task = tokio::spawn(server.run(engine.clone(),Arc::new(|| {})));
+        let directory = data.path().to_owned();
+        tokio::task::spawn_blocking(move || {
+            let mut candidates: Vec<_> = std::env::var_os("PYTHON").into_iter()
+                .chain(["python", "python3", "py"].map(OsString::from)).collect();
+            // A Windows all-users install can omit both PATH and launcher registration.
+            if cfg!(windows) && let Some(root) = std::env::var_os("ProgramFiles")
+                && let Ok(entries) = std::fs::read_dir(root) {
+                candidates.extend(entries.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("Python3"))
+                    .map(|e| e.path().join("python.exe").into_os_string()));
+            }
+            let python = candidates.into_iter()
+                .find(|p| Command::new(p).args(["-I","-c","import sys; sys.exit(sys.version_info < (3, 8))"])
+                    .output().is_ok_and(|o| o.status.success())).expect("Python 3 is required to exercise agent-control.py (PYTHON or PATH)");
+            let client = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/agent-control.py");
+            for args in [json!({"job":2,"reason":"operator request"}),json!({"job":3})] {
+                let output = Command::new(&python).args(["-I","-X","utf8"]).arg(&client).arg("--data").arg(&directory)
+                    .args(["--ticket","1","cancel-job","--args"]).arg(args.to_string()).output().unwrap();
+                assert!(output.status.success(),"client exit {}: {}",output.status,String::from_utf8_lossy(&output.stderr));
+                let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert_eq!(response["ok"],true);
+            }
+        }).await.unwrap();
+        engine.db().with(|q| {
+            assert_eq!(q.int("SELECT count(*) FROM jobs WHERE id IN (2,3) AND state='cancelled'",&[])?,2);
+            assert_eq!(q.int("SELECT count(*) FROM events WHERE kind='job.cancelled' AND
+                ((job=2 AND json_extract(payload,'$.reason')='operator request') OR (job=3 AND json_type(payload,'$.reason')='null'))",&[])?,2);
+            Ok(())
+        }).unwrap();
+        task.abort();
+        let _ = task.await;
+        engine.close().await;
+    }
+
     #[test]
     fn invalid_schema_and_oversized_requests_never_execute() {
         let data = tempfile::tempdir().unwrap();

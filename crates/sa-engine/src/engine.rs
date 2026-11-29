@@ -724,9 +724,14 @@ impl Engine {
             if row["parent"].is_null() { return Err(CancelJobError::IsRoot.into()); }
             if p::is_terminal(str_of(&row,"state")) { return Err(CancelJobError::AlreadyEnded.into()); }
             let message = format!("你取消了任务 #{job}");
-            let ids = q.cancel_subtree(job, reason.unwrap_or(&message))?;
+            let ids = q.cancel_subtree_by(job, reason.unwrap_or(&message), &json!("user"))?;
             for id in &ids { follow_queue::clear_queue(q, *id)?; }
-            q.log(who_of(&row), "job.cancelled", &json!({"by":"user","reason":reason,"descendants":ids.len()-1}))?;
+            let action = q.log(who_of(&row), "job.cancelled", &json!({"by":"user","reason":reason,"descendants":ids.len()-1}))?;
+            // All subtree receipts share the operator action; event_seq remains
+            // the individual transition's cancelled event (including its reason).
+            q.run("UPDATE receipts SET outcome=json_set(outcome,'$.action_seq',?1)
+                WHERE id IN (SELECT (SELECT max(r.id) FROM receipts r WHERE r.job=j.id AND r.turn=j.turn AND r.state='cancelled')
+                  FROM json_each(?2) ids JOIN jobs j ON j.id=ids.value)", &[&action, &stringify(&json!(ids))])?;
             Ok(ids)
         }).map_err(|err| err.downcast::<CancelJobError>().unwrap_or_else(CancelJobError::Store))?;
         self.inner.abort_jobs(&ids);
@@ -3398,7 +3403,9 @@ impl Inner {
             let old = seen.get(&int_of(c, "id"));
             !p::is_terminal(str_of(c, "state"))
                 || old.and_then(|o| o.get("state")) != c.get("state")
-                || old.map(|o| o.get("result").unwrap_or(&Value::Null)) != Some(&c["result"])
+                // Cancellation is irreversible. Its report shows the stop reason,
+                // while jobs.result may still be the previous turn's reply.
+                || (c["state"] != "cancelled" && old.map(|o| o.get("result").unwrap_or(&Value::Null)) != Some(&c["result"]))
         });
         let mail = q.exists(
             "SELECT 1 FROM mailbox WHERE target=? AND consumed_turn IS NULL LIMIT 1",
@@ -4148,8 +4155,9 @@ fn cancel_ticket(q: &Q, ticket: i64) -> Result<()> {
     follow_queue::hold(q, int_of(&root, "id"), sa_store::HoldReason::Stopped)?;
     q.run("UPDATE approvals SET decision='expired' WHERE ticket=? AND decision='pending'", &[&ticket])?;
     for job in q.all(&format!("SELECT * FROM jobs WHERE ticket=? AND state NOT IN {END_SQL}"), &[&ticket])? {
-        q.stop_job(who_of(&job), "用户停止了工单")?;
+        q.stop_job(who_of(&job), "用户停止了工单", &json!("user"))?;
     }
+    q.run("UPDATE receipts SET disposed='parent_ended' WHERE ticket=? AND delivered_turn IS NULL AND disposed IS NULL", &[&ticket])?;
     Ok(())
 }
 

@@ -537,8 +537,7 @@ async fn platform_park_escalates_a_child_question_without_waking_the_holder() {
     h.fx.engine.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn two_terminal_turns_of_one_child_arrive_in_the_same_cohort() {
+async fn two_terminal_turns() -> (Harness, Call, i64) {
     let mut h = Harness::new("readonly").await;
     let child = h.dispatch(1, false).await.pop().unwrap();
     let id = child.ctx.job();
@@ -560,6 +559,13 @@ async fn two_terminal_turns_of_one_child_arrive_in_the_same_cohort() {
     h.await_count("SELECT count(*) FROM receipts", 2).await;
     holding.finish(&command);
     let reviewing = h.next().await;
+    (h, reviewing, id)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_terminal_turns_of_one_child_arrive_in_the_same_cohort() {
+    let (h, reviewing, id) = two_terminal_turns().await;
+    let report = |summary: &str| wire("SA_REPORT", json!({"status":"done","summary":summary}));
     let packet = &reviewing.ctx.packet;
     let receipts = packet["new_receipts"].as_array().unwrap();
     assert_eq!(receipts.len(), 2);
@@ -681,6 +687,98 @@ async fn follow_up_delta_omits_unchanged_report_bodies() {
     assert!(follow.ctx.packet.get("new_receipts").is_none());
     follow.finish("follow-up complete");
     h.await_count("SELECT count(*) FROM jobs WHERE state='done'", 2)
+        .await;
+    h.fx.engine.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn operator_retry_redelivers_the_failed_parents_unconfirmed_cohort() {
+    let (mut h, reviewing, child) = two_terminal_turns().await;
+    let root = reviewing.ctx.job();
+    let cohort = reviewing.ctx.packet["new_receipts"].clone();
+    assert_eq!(cohort.as_array().unwrap().len(), 2);
+    assert_eq!(cohort[0]["outcome"]["summary"], "first");
+    reviewing
+        .reply
+        .send(Err(AdapterError::new(
+            ErrorClass::Permission,
+            "executor failed",
+        )))
+        .unwrap();
+    h.await_count(
+        "SELECT count(*) FROM jobs WHERE parent IS NULL AND state='failed'",
+        1,
+    )
+    .await;
+    assert_eq!(h.fx.int("SELECT count(*) FROM receipts WHERE delivered_turn IS NULL AND disposed IS NULL AND committed IS NULL"),2);
+    assert_eq!(h.fx.engine.step(), 0);
+    h.fx.engine.retry(root).unwrap();
+    let retry = h.next().await;
+    assert_eq!(retry.ctx.packet["new_receipts"], cohort);
+    assert_eq!(retry.fresh(), [child]);
+    assert_eq!(
+        h.fx.int("SELECT count(*) FROM receipts WHERE committed IS NOT NULL"),
+        0
+    );
+    retry.finish("reviewed both child turns");
+    h.await_count("SELECT count(*) FROM receipts WHERE committed=1", 2)
+        .await;
+    h.fx.engine.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_after_continue_delivers_the_reason_and_labels_the_previous_conclusion() {
+    let mut h = Harness::new("readonly").await;
+    let child = h.dispatch(1, false).await.pop().unwrap();
+    let id = child.ctx.job();
+    let previous = wire(
+        "SA_REPORT",
+        json!({"status":"done","summary":"first conclusion"}),
+    );
+    child.finish(&previous);
+    let lead = h.next().await;
+    assert_eq!(lead.fresh(), [id]);
+    lead.finish(&wire(
+        "SA_SEND",
+        json!({"id":"more","continue":id,"body":"second pass"}),
+    ));
+    let again = h.next().await;
+    assert_eq!(again.ctx.job(), id);
+    h.await_count(
+        "SELECT count(*) FROM jobs WHERE parent IS NULL AND state='waiting'",
+        1,
+    )
+    .await;
+    h.fx.engine
+        .cancel_job(id, Some("operator changed scope"))
+        .unwrap();
+    assert!(again.ctx.cancel.is_cancelled());
+    let lead = h.next().await;
+    assert_eq!(lead.fresh(), [id]);
+    let receipt = &lead.ctx.packet["new_receipts"][0];
+    assert_eq!(receipt["turn"], 2);
+    assert_eq!(receipt["by"], "user");
+    assert_eq!(receipt["reason"], "operator changed scope");
+    assert_eq!(receipt["report_job"], id);
+    let report = &lead.ctx.packet["reports"][0];
+    assert_eq!(report["state"], "cancelled");
+    assert_eq!(report["result"], "operator changed scope");
+    assert_eq!(report["outcome"]["status"], "cancelled");
+    assert_eq!(report["outcome"]["by"], "user");
+    assert_eq!(report["outcome"]["reason"], receipt["reason"]);
+    assert!(report["outcome"].get("summary").is_none());
+    assert_eq!(report["previous_outcome"]["turn"], 1);
+    assert_eq!(report["previous_outcome"]["result"], previous);
+    assert_eq!(
+        report["previous_outcome"]["outcome"]["summary"],
+        "first conclusion"
+    );
+    let seq = report["outcome"]["event_seq"].as_i64().unwrap();
+    assert_eq!(h.fx.int(&format!("SELECT count(*) FROM events WHERE seq={seq} AND job={id} AND turn=2 AND kind='cancelled' AND json_extract(payload,'$')='operator changed scope'")),1);
+    let action = report["outcome"]["action_seq"].as_i64().unwrap();
+    assert_eq!(h.fx.int(&format!("SELECT count(*) FROM events WHERE seq={action} AND job={id} AND turn=2 AND kind='job.cancelled' AND json_extract(payload,'$.by')='user' AND json_extract(payload,'$.reason')='operator changed scope'")),1);
+    lead.finish("cancellation acknowledged");
+    h.await_count("SELECT count(*) FROM receipts WHERE committed=1", 2)
         .await;
     h.fx.engine.close().await;
 }

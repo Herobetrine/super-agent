@@ -206,6 +206,10 @@ pub fn compact(
     if let Some(rows) = packet.get("new_receipts").and_then(Value::as_array) {
         let refs: Vec<_> = rows.iter().enumerate().map(|(i,r)| {
             let mut item = json!({"id":r["id"],"job":r["job"],"turn":r["turn"],"state":r["state"]});
+            if let Some(by) = r.get("by") {
+                item["by"] = by.clone();
+                if let Some(reason) = preview(&r["reason"], 320) { item["reason"] = reason; }
+            }
             if let Some(job) = r.get("report_job") {
                 item["report_job"] = job.clone();
                 if let Some(index) = reports.and_then(|rows| rows.binary_search_by_key(&job.as_i64(),

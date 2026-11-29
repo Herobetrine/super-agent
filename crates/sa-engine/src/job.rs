@@ -223,7 +223,8 @@ pub fn envelope(q: &Q, j: &JobCtx, harness_health: Value, native_images: impl Fn
     let floor = c.as_ref().map(|c| int_of(c, "boundary_job")).unwrap_or(0);
     let mut reports = vec![];
     for r in q.all(
-        "SELECT j.id,j.agent AS sender,j.role,j.body AS assignment,j.state,j.result,f.replacement,o.payload AS outcome,k.payload AS checks,
+        "SELECT j.id,j.agent AS sender,j.role,j.body AS assignment,j.state,j.result,f.replacement,o.turn AS outcome_turn,o.payload AS outcome,k.turn AS checks_turn,k.payload AS checks,j.turn AS child_turn,
+        CASE WHEN j.state='cancelled' THEN (SELECT r.outcome FROM receipts r WHERE r.job=j.id AND r.turn=j.turn AND r.state='cancelled' ORDER BY r.id DESC LIMIT 1) END AS cancellation,
         EXISTS(SELECT 1 FROM receipts r WHERE r.parent=?1 AND r.delivered_turn IS NULL AND r.disposed IS NULL AND r.job=j.id) AS fresh
       FROM jobs j LEFT JOIN job_failovers f ON f.original=j.id LEFT JOIN job_outcomes o ON o.job=j.id LEFT JOIN job_checks k ON k.job=j.id WHERE j.parent=?1 AND (j.id>?2 OR fresh) ORDER BY j.id",
         &[&j.id, &floor],
@@ -238,6 +239,27 @@ pub fn envelope(q: &Q, j: &JobCtx, harness_health: Value, native_images: impl Fn
         }
         if let Some(checks) = r.remove("checks").and_then(|value| value.as_str().map(parse)) {
             r.insert("checks".into(), checks);
+        }
+        let child_turn = r.remove("child_turn").and_then(|v| v.as_i64());
+        let outcome_turn = r.remove("outcome_turn");
+        let checks_turn = r.remove("checks_turn").and_then(|v| v.as_i64());
+        if let Some(cancel) = r.remove("cancellation").and_then(|v| v.as_str().map(parse))
+            && cancel["status"] == "cancelled" {
+            let previous = q.one("SELECT e.turn,json_extract(e.payload,'$.text') AS result,old.outcome AS saved_outcome
+                FROM events e LEFT JOIN receipts old ON old.job=e.job AND old.turn=e.turn AND old.reply_seq=e.seq
+                WHERE e.ticket=? AND e.job=? AND e.kind='reply' AND e.turn<? ORDER BY e.seq DESC LIMIT 1",
+                &[&j.ticket,&int_of(&r,"id"),&child_turn])?;
+            if let Some(mut previous) = previous {
+                let saved = previous.remove("saved_outcome").and_then(|v| v.as_str().map(parse));
+                let prior = saved.or_else(|| r.get("outcome").filter(|_| outcome_turn.as_ref() == previous.get("turn")).cloned());
+                if let Some(outcome) = prior { previous.insert("outcome".into(), outcome); }
+                r.insert("previous_outcome".into(),Value::Object(previous));
+            }
+            // jobs.result continues to hold the last real reply. Unless one
+            // committed in the stop transaction, it belongs to an older turn.
+            if cancel["reply_seq"].is_null() { r.insert("result".into(), cancel["reason"].clone()); }
+            r.insert("outcome".into(),cancel);
+            if checks_turn != child_turn { r.remove("checks"); }
         }
         if let Some(f) = failure {
             r.insert("failure".into(), f);
@@ -340,6 +362,10 @@ pub fn envelope(q: &Q, j: &JobCtx, harness_health: Value, native_images: impl Fn
         let job = int_of(&row, "job");
         let outcome = row["outcome"].as_str().map(serde_json::from_str::<Value>).transpose()?.unwrap_or(Value::Null);
         let mut receipt = json!({"id":row["id"],"job":job,"turn":row["turn"],"state":row["state"]});
+        if outcome["status"] == "cancelled" {
+            receipt["by"] = outcome["by"].clone();
+            receipt["reason"] = outcome["reason"].clone();
+        }
         let current = reports.binary_search_by_key(&job, |r| r["id"].as_i64().expect("job id"))
             .ok().map(|i| &reports[i]);
         if current.is_some_and(|r| r["state"] == row["state"] && r["result"] == row["result"] && r["outcome"] == outcome) {

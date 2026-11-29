@@ -28,6 +28,7 @@ pub const BASE: &str = concat!(
     "and internal reasoning. Skip repetitive updates when nothing has changed.\n",
     "To ask a peer for work or send it information, OUTPUT a separate plain-text line starting at column one:\n",
     "SA_SEND {\"id\":\"unique-short-key\",\"to\":\"<harness from harness_capabilities>\",\"role\":\"<chosen function>\",\"body\":\"full exact instruction\",\"write\":false}\n",
+    "By default wait for all children; \"wake\":\"complete\" wakes you as this child finishes.\n",
     "The role field is optional. You can also start a separate task using your own harness.\n",
     "If allow_lead_routing is true, you may add \"model\":\"<exact ID from this recipient's delegate_models.models>\"\n",
     "and \"reasoning_effort\":\"<supported value from delegate_models.reasoning_efforts[model]>\" to SA_SEND.\n",
@@ -217,9 +218,9 @@ mod tests {
     #[test]
     fn guides_are_byte_exact() {
         assert_eq!(digest(super::CHECKS), "56a85fc022b6880263a5ec1d3469bdbd968305f3c446862337ff3f08e3d0324f");
-        assert_eq!(digest(super::BASE), "576c4bedf2195aa5338e1282c0f1de1f675058c3a9b908589b4faff8f38051a2");
+        assert_eq!(digest(super::BASE), "d23faa13870ef2d586a1c6801091b6d3b03d2fda26477d1846764bccd1ffb789");
         assert_eq!(digest(super::ECONOMY), "27202ffff9c2aac80b67ca52438217fa081dfd86c017134f00b4c817f2420b39");
-        assert_eq!(super::BASE.len(), 8800);
+        assert_eq!(super::BASE.len(), 8886);
         assert_eq!(super::ECONOMY.len(), 1436);
         assert_eq!(super::base(false), super::BASE);
         assert!(super::base(true).ends_with(super::CONCISE_HANDOFFS));
@@ -227,6 +228,13 @@ mod tests {
         assert_eq!(digest(super::LEGACY_AUTO), "af975831015ac95d04194f2bb0603b54aedf64f2730c192687db56fe3ec58074");
         assert_eq!(digest(super::DISCOVERY), "bb7595c92c9dd3570e2b40426a820b01e76392745a6fcb095d41a7bdbd7e8fe2");
         assert_eq!(digest(super::MCP), "d352596fbd3bf3e23c021982b7db4c1fc09835c6e8fd266b1e2f66c4676b9daa");
+    }
+
+    #[test]
+    fn dispatch_guide_explains_both_wake_policies() {
+        for concise in [false, true] {
+            assert!(super::base(concise).contains(r#"By default wait for all children; "wake":"complete" wakes you as this child finishes."#));
+        }
     }
 
     #[test]
