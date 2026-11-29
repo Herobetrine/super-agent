@@ -54,7 +54,7 @@ impl From<anyhow::Error> for CmdError {
 /// Only explicit protocol/authority checks use this marker. Journal,
 /// filesystem and extension failures retain their original error type.
 #[derive(Debug)]
-struct Rejection(String);
+struct Rejection(String, &'static str);
 
 impl std::fmt::Display for Rejection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -65,7 +65,16 @@ impl std::fmt::Display for Rejection {
 impl std::error::Error for Rejection {}
 
 pub(crate) fn rejected(message: impl Into<String>) -> anyhow::Error {
-    Rejection(message.into()).into()
+    Rejection(message.into(), "invalid").into()
+}
+
+fn forbidden(message: &str) -> anyhow::Error { Rejection(message.into(), "forbidden").into() }
+
+pub fn bus_error(error: anyhow::Error) -> anyhow::Error {
+    if error.to_string().starts_with('[') { return error; }
+    let code = error.downcast_ref::<Rejection>().map(|r|r.1)
+        .unwrap_or(if error.is::<RouteOptionError>() { "invalid" } else { "internal" });
+    anyhow!("[{code}] {error}")
 }
 
 /// Control, line/paragraph separator and bidi-override characters (D:152).
@@ -100,7 +109,7 @@ pub async fn command(turn: &Arc<Turn>, line: &str, streaming: bool) -> Result<()
     }
     let cmd: Value = serde_json::from_str(rest).map_err(|e| CmdError::Syntax(e.to_string()))?;
     match tag {
-        "SA_SEND" => dispatch(turn, &cmd).await.map_err(CmdError::from),
+        "SA_SEND" => dispatch(turn, &cmd, None).await.map(|_| ()).map_err(CmdError::from),
         "SA_TOOL" => tool(turn, &cmd).await.map_err(CmdError::from),
         _ => {
             let job = &turn.job;
@@ -255,11 +264,11 @@ fn check(q: &Q, turn: &Turn, cmd: &Value) -> Result<Option<Child>> {
     let has_profile = o.contains_key("permission_profile");
     let routing = q.int("SELECT allow_lead_routing FROM tickets WHERE id=?", &[&job.ticket])? != 0;
     if (has_model || has_effort || has_options || has_profile) && (job.parent.is_some() || !routing) {
-        return Err(rejected("只有当前获授权的主控可指定子任务模型、思考强度、路由选项和权限"));
+        return Err(forbidden("只有当前获授权的主控可指定子任务模型、思考强度、路由选项和权限"));
     }
     let requested = o.get("permission_profile").and_then(Value::as_str);
     if has_profile && !requested.is_some_and(|r| p::child_profiles(&job.profile).contains(&r)) {
-        return Err(rejected("子任务权限不能超出上级范围"));
+        return Err(forbidden("子任务权限不能超出上级范围"));
     }
     if has_model && !p::ident(o.get("model")) {
         return Err(rejected("模型标识无效"));
@@ -373,7 +382,7 @@ fn check(q: &Q, turn: &Turn, cmd: &Value) -> Result<Option<Child>> {
         selection = Some(p::route_value(&route));
     }
     if write && (!job.writes || effective == "readonly" || !p::can_write(to, &effective)) {
-        return Err(rejected("该子任务没有所请求的写权限"));
+        return Err(forbidden("该子任务没有所请求的写权限"));
     }
     let files = files_list
         .iter()
@@ -443,7 +452,7 @@ fn dependencies(q: &Q, job: &crate::job::JobCtx, after: Option<&Value>, replay: 
 }
 
 /// Continuing uses the mailbox receipt as its logical-turn idempotency key.
-fn continue_child(q: &Q, turn: &Turn, cmd: &Value) -> Result<()> {
+pub(crate) fn continue_child(q: &Q, turn: &Turn, cmd: &Value) -> Result<()> {
     let job = &turn.job;
     let Some(fields) = cmd.as_object() else { return Err(rejected("SA_SEND 需要 JSON 对象")) };
     if ["to", "role", "write", "files", "model", "reasoning_effort", "options", "permission_profile", "after", "wake",
@@ -504,6 +513,7 @@ fn continue_child(q: &Q, turn: &Turn, cmd: &Value) -> Result<()> {
         return Err(rejected("工单正在最后一次暂停交接，请汇总已有结果并结束本轮"));
     }
     q.run("UPDATE jobs SET state='queued',turn=turn+1,ready_after=0,dispatch_turn=NULL WHERE id=?", &[&target])?;
+    q.run("UPDATE bus_outputs SET turn=NULL,payload=NULL WHERE job=?", &[&target])?;
     let source = NoteSource { who: job.who(), agent: job.agent.clone(), logical };
     let seq = q.record_note(job.ticket, Some(&json!(target)), cmd.get("body"), Some(&source), Some(key))?;
     // A mailbox-budget refusal must roll back the requeue as well.
@@ -514,40 +524,107 @@ fn continue_child(q: &Q, turn: &Turn, cmd: &Value) -> Result<()> {
     Ok(())
 }
 
-/// `dispatch(store, ctx, cmd)` (D:70-124).
-async fn dispatch(turn: &Arc<Turn>, cmd: &Value) -> Result<()> {
+/// Text controls and MCP both enter the same dispatch transaction.
+async fn dispatch(turn: &Arc<Turn>, cmd: &Value, request: Option<&Value>) -> Result<Option<i64>> {
+    use crate::orchestration::{check_live, remember, replay};
+    use std::ops::ControlFlow::{Break, Continue};
+
     let job = &turn.job;
     let inner = turn.inner();
-    let superseded = |q: &Q| -> Result<bool> {
-        Ok(job.continuous && job.parent.is_none() && q.followed_after(job.ticket, job.admission)?)
+    let active = |q: &Q| -> Result<bool> {
+        Ok(!turn.aborted()
+            && q.live(job.who())?
+            && !(job.continuous && job.is_root() && q.followed_after(job.ticket, job.admission)?))
     };
-    if turn.aborted() || !inner.db.with(|q| q.live(job.who()))? || inner.db.with(|q| superseded(q))? {
-        return Ok(());
-    }
-    if cmd.as_object().is_some_and(|fields| fields.contains_key("continue")) {
+    if request.is_none() && cmd.get("continue").is_some() {
         return inner.db.tx(|q| {
-            if !q.live(job.who())? || superseded(q)? { return Ok(()); }
-            continue_child(q, turn, cmd)
+            if active(q)? {
+                continue_child(q, turn, cmd)?;
+            }
+            Ok(None)
         });
     }
-    let Some(first) = inner.db.with(|q| check(q, turn, cmd))? else {
-        return Ok(());
-    };
-    // Never hold the DB writer while the filesystem snapshot runs. Authority
-    // and deduplication are checked again at the commit point.
-    let manifest = inner.snapshot(&job.cwd, &first.files).await?;
-    if turn.aborted() {
-        return Ok(());
-    }
-    inner.db.tx(|q| {
-        if !q.live(job.who())? || superseded(q)? {
-            return Ok(());
-        }
-        let Some(c) = check(q, turn, cmd)? else {
-            return Ok(());
+    let inspect = |q: &Q| {
+        let candidate = if let Some(args) = request {
+            check_live(q, turn)?;
+            if let Some(saved) = replay(q, job.id, "delegate", args)? {
+                let id = saved
+                    .as_i64()
+                    .ok_or_else(|| anyhow!("[internal] invalid job receipt"))?;
+                return Ok(Break(Some(id)));
+            }
+            let mut resolved = cmd.clone();
+            if let Some(after) = resolved.get_mut("after").and_then(Value::as_array_mut) {
+                for item in after {
+                    if let Some(alias) = item.as_str()
+                        && let Some(row) = q.one(
+                            "SELECT CASE tool WHEN 'delegate' THEN json_extract(result,'$')
+                            WHEN 'continue_task' THEN json_extract(result,'$.job') END AS child FROM bus_requests
+                            WHERE parent=? AND request=? AND tool IN ('delegate','continue_task')",
+                            &[&job.id, &alias],
+                        )?
+                    {
+                        *item = row["child"].clone();
+                    }
+                }
+            }
+            check(q, turn, &resolved)?.ok_or_else(|| anyhow!("[conflict] dispatch key collision"))?
+        } else {
+            if !active(q)? {
+                return Ok(Break(None));
+            }
+            let Some(candidate) = check(q, turn, cmd)? else {
+                return Ok(Break(None));
+            };
+            candidate
         };
-        let selection = c.selection.as_ref().map(stringify);
-        let child = q.insert(
+        Ok::<_, anyhow::Error>(Continue(candidate))
+    };
+    let files = match inner.db.with(inspect)? {
+        Continue(candidate) => candidate.files,
+        Break(saved) => return Ok(saved),
+    };
+    // Snapshot without the writer lock. Recheck authority, scope and request
+    // identity at the commit point before exposing the child's id.
+    let manifest = inner.snapshot(&job.cwd, &files).await?;
+    inner.db.tx(|q| {
+        let child = match inspect(q)? {
+            Continue(candidate) => insert_child(q, turn, candidate, &manifest)?,
+            Break(saved) => return Ok(saved),
+        };
+        if let Some(args) = request {
+            if let Some(schema) = args.get("output_schema") {
+                q.run(
+                    "INSERT INTO bus_outputs(job,schema) VALUES(?,?)",
+                    &[&child, &stringify(schema)],
+                )?;
+            }
+            remember(q, job.id, "delegate", args, &json!(child))?;
+        }
+        Ok(Some(child))
+    })
+}
+
+pub(crate) async fn bus_delegate(turn: &Arc<Turn>, args: &Value, key: &str) -> Result<i64> {
+    let mut cmd = args.clone();
+    let fields = cmd
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("[invalid] expected object"))?;
+    for field in ["mode", "wait_seconds", "client_request_id", "output_schema"] {
+        fields.remove(field);
+    }
+    fields.insert("wake".into(), json!("complete"));
+    fields.insert("id".into(), json!(key));
+    dispatch(turn, &cmd, Some(args))
+        .await?
+        .ok_or_else(|| anyhow!("[conflict] inactive dispatch"))
+}
+
+fn insert_child(q: &Q, turn: &Turn, c: Child, manifest: &[Value]) -> Result<i64> {
+    let job = &turn.job;
+    let inner = turn.inner();
+    let selection = c.selection.as_ref().map(stringify);
+    let child = q.insert(
             "INSERT INTO jobs(ticket,parent,sender,agent,body,writing,depth,source_turn,
       msgkey,state,role,assigned_role,route_override,permission_override,wake_on) VALUES(?,?,?,?,?,?,?,?,?,'queued',?,?,?,?,?)",
             &[
@@ -567,44 +644,58 @@ async fn dispatch(turn: &Arc<Turn>, cmd: &Value) -> Result<()> {
                 &c.wake,
             ],
         )?;
-        for needs in &c.needs {
-            q.run("INSERT INTO job_deps(job,needs) VALUES(?,?)", &[&child, needs])?;
-        }
-        if c.write && q.exists("SELECT 1 FROM workspace_policy WHERE ticket=? AND isolated=1", &[&job.ticket])? {
-            // Nested children branch from their parent's committed workspace.
-            crate::workspaces::plan(q,&inner.data_dir,child,job.ticket,&job.cwd)?;
-        } else {
-            // A reviewer of an isolated writer must see that writer's files.
-            q.run("INSERT INTO job_directories(job,cwd) VALUES(?,?)",&[&child,&job.cwd])?;
-        }
-        if !manifest.is_empty() {
-            q.run(
-                "INSERT INTO job_files VALUES(?,?)",
-                &[&child, &stringify(&Value::Array(manifest.clone()))],
-            )?;
-        }
-        q.log(
-            job.who(),
-            "send",
-            &json!({
-                "to": c.to,
-                "child": child,
-                "body": c.body,
-                "sha256": digest(&c.body),
-                "write": c.write,
-                "files": manifest,
-                "role": c.role,
-                "selection": c.selection,
-                "permission_profile": c.effective,
-            }),
+    for needs in &c.needs {
+        q.run("INSERT INTO job_deps(job,needs) VALUES(?,?)", &[&child, needs])?;
+    }
+    if c.write
+        && q.exists(
+            "SELECT 1 FROM workspace_policy WHERE ticket=? AND isolated=1",
+            &[&job.ticket],
+        )?
+    {
+        // Nested children branch from their parent's committed workspace.
+        crate::workspaces::plan(q, &inner.data_dir, child, job.ticket, &job.cwd)?;
+    } else {
+        // A reviewer of an isolated writer must see that writer's files.
+        q.run("INSERT INTO job_directories(job,cwd) VALUES(?,?)", &[&child, &job.cwd])?;
+    }
+    if !manifest.is_empty() {
+        q.run(
+            "INSERT INTO job_files VALUES(?,?)",
+            &[&child, &stringify(&json!(manifest))],
         )?;
-        // P2: rule-based advice for the new child (record mode logs only).
-        crate::execution_policy::on_dispatch(q, job, &crate::execution_policy::NewChild {
-            id: child, to: &c.to, write: c.write, role: &c.role, body: &c.body, files: &c.files,
-            needs: &c.needs, explicit_model: c.selection.is_some(),
-        })?;
-        Ok(())
-    })
+    }
+    q.log(
+        job.who(),
+        "send",
+        &json!({
+            "to": c.to,
+            "child": child,
+            "body": c.body,
+            "sha256": digest(&c.body),
+            "write": c.write,
+            "files": manifest,
+            "role": c.role,
+            "selection": c.selection,
+            "permission_profile": c.effective,
+        }),
+    )?;
+    // P2: rule-based advice for the new child (record mode logs only).
+    crate::execution_policy::on_dispatch(
+        q,
+        job,
+        &crate::execution_policy::NewChild {
+            id: child,
+            to: &c.to,
+            write: c.write,
+            role: &c.role,
+            body: &c.body,
+            files: &c.files,
+            needs: &c.needs,
+            explicit_model: c.selection.is_some(),
+        },
+    )?;
+    Ok(child)
 }
 
 /// `progress(store, ctx, json)` (D:126-175).

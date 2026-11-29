@@ -342,6 +342,140 @@ impl Turn {
     pub(crate) fn menus(&self) -> MutexGuard<'_, Map<String, Value>> {
         lock(&self.menus)
     }
+
+    pub(crate) fn bus_capabilities(&self, search: &str) -> Result<Value> {
+        use crate::adapter::OptionKind;
+        let inner = self.inner();
+        let selected = parse(Some(&self.job.agent_routes));
+        let search = search.to_lowercase();
+        let health = inner.opts.runner.health();
+        let mut harnesses = Vec::new();
+        let mut omitted = 0;
+        for name in AGENTS {
+            let adapter = inner.adapters.get(name);
+            let cached = lock(&inner.catalog_cache).get(name).map(|e| e.value.clone());
+            let catalog = cached
+                .or_else(|| adapter.map(|a| a.local_catalog()))
+                .unwrap_or(Value::Null);
+            let selection = catalog_selection(&self.job, &selected, name, Some(&catalog));
+            let menu = self
+                .menus()
+                .get(name)
+                .cloned()
+                .or_else(|| {
+                    p::delegate_options(Some(&catalog), selection.as_ref(), adapter.map(Arc::as_ref))
+                        .ok()
+                        .flatten()
+                })
+                .unwrap_or(Value::Null);
+            let mut reason = if adapter.is_none() {
+                Some("not_installed")
+            } else if menu["models"].is_null() {
+                Some("disabled")
+            } else {
+                None
+            };
+            if let Ok(route) = p::route(selection.as_ref()) {
+                let at = now();
+                if health
+                    .iter()
+                    .any(|(agent, r, h)| agent == name && same_breaker(r, &route) && *h == Health::Open)
+                {
+                    reason = Some("breaker_open");
+                }
+                if inner
+                    .opts
+                    .efficiency
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .quota_guard
+                    && inner.db.with(|q| {
+                        Ok(matches!(
+                            quota_status(q, name, &route.provider, at, None)?,
+                            QuotaStatus::Exhausted { .. }
+                        ))
+                    })?
+                {
+                    reason = Some("quota_exhausted");
+                }
+            }
+            let mut models = Vec::new();
+            let catalog_models = catalog["providers"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|p| p["id"] == menu["provider"])
+                .and_then(|p| p["models"].as_array());
+            let harness_match = name.contains(&search);
+            for model in menu["models"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                let label = catalog_models
+                    .into_iter()
+                    .flatten()
+                    .find(|r| r["id"] == model)
+                    .and_then(|r| r["label"].as_str())
+                    .unwrap_or(model);
+                if !(harness_match || model.to_lowercase().contains(&search) || label.to_lowercase().contains(&search))
+                {
+                    continue;
+                }
+                if search.is_empty() && models.len() >= 4 {
+                    omitted += 1;
+                    continue;
+                }
+                let mut options = Vec::new();
+                if let Some(values) = menu["reasoning_efforts"][model].as_array() {
+                    let mut o = json!({"id":"reasoning_effort","kind":"select","values":values});
+                    if let Some(default) = menu["default_reasoning_efforts"].get(model) {
+                        o["default"] = default.clone();
+                    }
+                    options.push(o);
+                }
+                let descriptors: Vec<crate::adapter::OptionDescriptor> = menu["options_by_model"]
+                    .get(model)
+                    .cloned()
+                    .map(serde_json::from_value)
+                    .transpose()?
+                    .unwrap_or_default();
+                for desc in descriptors {
+                    let mut o = json!({"id":desc.key});
+                    match desc.kind {
+                        OptionKind::Select { values, default } => {
+                            o["kind"] = json!("select");
+                            if let Some(v) = values {
+                                o["values"] = json!(v);
+                            }
+                            if let Some(v) = default {
+                                o["default"] = json!(v);
+                            }
+                        }
+                        OptionKind::Bool { default, can_enable } => {
+                            o["kind"] = json!("boolean");
+                            o["default"] = json!(default);
+                            if can_enable == Some(false) {
+                                o["values"] = json!([false]);
+                            }
+                        }
+                    }
+                    options.push(o);
+                }
+                models.push(json!({"id":model,"label":label,"options":options}));
+            }
+            if harness_match || !models.is_empty() {
+                let mut h = json!({"id":name,"available":reason.is_none(),"models":models});
+                if let Some(reason) = reason {
+                    h["unavailable_reason"] = json!(reason);
+                }
+                harnesses.push(h);
+            }
+        }
+        Ok(json!({"harnesses":harnesses,"omitted_count":omitted}))
+    }
+
 }
 
 /// Why a turn did not commit.
@@ -2143,11 +2277,21 @@ impl Inner {
                     q.run("UPDATE tickets SET auto_cycles=auto_cycles+1 WHERE id=?", &[&job.ticket])?;
                 }
                 q.run("UPDATE questions SET parked=0 WHERE job=? AND state='pending'", &[&job.id])?;
+                // Deeper descendants keep their own parent's delivery independent.
+                q.run("INSERT OR IGNORE INTO bus_observations(owner,receipt)
+                    SELECT w.owner,max(r.id) FROM bus_ready_waits w JOIN receipts r ON r.job=w.job
+                    WHERE w.owner=? AND r.parent!=w.owner GROUP BY w.owner,w.job", &[&job.id])?;
+                let settled_wait = q.all("SELECT job FROM bus_ready_waits WHERE owner=? ORDER BY job",&[&job.id])?;
+                if !settled_wait.is_empty() {
+                    q.run("UPDATE bus_waits SET delivered_turn=? WHERE owner=? AND delivered_turn IS NULL",&[&job.turn,&job.id])?;
+                }
                 let mut packet = envelope(q, &job, health.clone(), |agent| self.capabilities(agent, None).native_images)?;
+                if !settled_wait.is_empty() {
+                    packet.insert("settled_wait".into(),json!(settled_wait.iter().map(|r|int_of(r,"job")).collect::<Vec<_>>()));
+                }
                 for receipt in packet.get("new_receipts").and_then(Value::as_array).into_iter().flatten() {
                     let id = receipt["id"].as_i64().expect("journal receipt id");
-                    ensure!(q.run("UPDATE receipts SET delivered_turn=? WHERE id=? AND parent=? AND disposed IS NULL AND delivered_turn IS NULL",
-                        &[&job.turn, &id, &job.id])? == 1, "receipt admission lost its pending row");
+                    crate::orchestration::claim_receipt(q, job.who(), id)?;
                 }
                 // Keep the ordinary fresh-session envelope (previous reply,
                 // reports and outstanding work), including progress reported
@@ -2605,7 +2749,9 @@ impl Inner {
                 return Err(TurnError::Quota { until, kind, reserve });
             }
         }
-        let mut guide = guides::base(efficiency.concise_handoffs);
+        let bus_mounted = self.opts.bus.is_some() && matches!(job.profile.as_str(), "full" | "auto")
+            && (job.agent != "antigravity" || route.provider == "google");
+        let mut guide = guides::for_turn(efficiency.concise_handoffs, bus_mounted);
         if turn.packet().get("integration_queue").is_some() {
             guide.push_str("\n本工单启用隔离任务自动验证合入队列。写任务完成后平台自动创建检查点、验证合并候选，失败可退回原会话修复。通过后等待操作者确认才更新原项目。请在结论中区分隔离工作区完成、候选通过与已确认合入；没有 merged 回执时明确尚未合入。\n");
         }
@@ -2635,10 +2781,6 @@ impl Inner {
         if primary && packet.get("autonomy").and_then(|a| a.get("phase")).and_then(Value::as_str) == Some("discover") {
             guide.push_str(guides::DISCOVERY);
         }
-        // Adapters mount the bus only on full-access and auto turns.
-        if self.opts.bus.is_some() && matches!(job.profile.as_str(), "full" | "auto") {
-            guide.push_str(guides::BUS);
-        }
         if let Some(ext) = &self.opts.extensions {
             let ctx = ext.context(job.ticket, &job.profile);
             let allow = job.is_root() && !matches!(job.profile.as_str(), "legacy" | "readonly");
@@ -2662,7 +2804,7 @@ impl Inner {
             .get("harness_health")
             .and_then(Value::as_object)
             .is_some_and(|h| !h.is_empty());
-        if failing_report || unhealthy {
+        if (failing_report || unhealthy) && !bus_mounted {
             guide.push_str(guides::REROUTE);
         }
         // Role pack: runs on the enriched envelope, before the snapshot and
@@ -2783,6 +2925,11 @@ impl Inner {
             bus: self.opts.bus.as_ref().and_then(|b| b.grant(job.ticket, job.id, job.turn, &job.agent)),
         };
         // The token is valid only while this turn runs.
+        if let (Some(bus), Some(grant)) = (&self.opts.bus, &request.bus)
+            && matches!(job.profile.as_str(), "full" | "auto")
+        {
+            bus.bind_turn(&grant.token, Arc::downgrade(turn));
+        }
         let _bus = BusLease(self.opts.bus.clone(), request.bus.as_ref().map(|g| g.token.clone()));
         let host: Arc<dyn TurnHost> = Arc::new(Host(turn.clone()));
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -3394,12 +3541,18 @@ impl Inner {
             .filter_map(|r| r.get("id").and_then(Value::as_i64).map(|id| (id, r)))
             .collect();
         let children = q.all(
-            "SELECT j.id,j.state,j.result,f.replacement FROM jobs j LEFT JOIN job_failovers f ON f.original=j.id
-      WHERE j.parent=? AND j.id>?",
-            &[&job.id, &job.floor],
+            "SELECT j.id,j.state,j.result,f.replacement,EXISTS(SELECT 1 FROM receipts r WHERE r.id=(
+              SELECT max(id) FROM receipts WHERE job=j.id AND turn=j.turn) AND
+              (r.delivered_turn=?3 OR r.disposed='cancelled_by_parent')) AS acknowledged
+              FROM jobs j LEFT JOIN job_failovers f ON f.original=j.id
+        WHERE j.parent=?1 AND j.id>?2",
+            &[&job.id, &job.floor,&job.turn],
         )?;
         let pending_receipts = q.exists("SELECT 1 FROM receipts WHERE parent=? AND delivered_turn IS NULL AND disposed IS NULL", &[&job.id])?;
-        let outstanding = pending_receipts || children.iter().any(|c| {
+        let waiting = q.exists("SELECT 1 FROM bus_waits WHERE owner=? UNION ALL SELECT 1 FROM bus_observations WHERE owner=? AND delivered_turn IS NULL",
+            &[&job.id,&job.id])?;
+        let outstanding = waiting || pending_receipts || children.iter().any(|c| {
+            if p::is_terminal(str_of(c,"state")) && int_of(c,"acknowledged") == 1 { return false; }
             let old = seen.get(&int_of(c, "id"));
             !p::is_terminal(str_of(c, "state"))
                 || old.and_then(|o| o.get("state")) != c.get("state")
@@ -3420,6 +3573,15 @@ impl Inner {
         let mut session = session.map(str::to_string);
         let primary = job.primary();
         if job.auto_root() && !follow && ask.is_none() && !check_failed {
+            // A result delivered inside this turn also participates in the
+            // ordinary SA_FINISH resolution checks for failed direct reports.
+            let mut reports = reports.clone();
+            for child in children.iter().filter(|c| int_of(c,"acknowledged") == 1) {
+                reports.retain(|r| r["id"] != child["id"]);
+                let mut report = json!({"id":child["id"],"state":child["state"]});
+                if !child["replacement"].is_null() { report["replaced_by"]=child["replacement"].clone(); }
+                reports.push(report);
+            }
             let mut actions = Map::new();
             let mut correction = None;
             let parsed = if invalid.is_empty() {
@@ -3435,7 +3597,7 @@ impl Inner {
                 let run = q
                     .one("SELECT * FROM continuous_runs WHERE ticket=?", &[&job.ticket])?
                     .unwrap_or_default();
-                let decision = autonomy::advance(q, job, &run, &actions, reports, state == "done", correction)?;
+                let decision = autonomy::advance(q, job, &run, &actions, &reports, state == "done", correction)?;
                 state = decision.state;
                 if decision.reset {
                     session = None;
@@ -3450,7 +3612,7 @@ impl Inner {
                 }
                 match actions.get("SA_FINISH") {
                     Some(finish) if state == "done" => {
-                        if finish["status"] == "done" && !p::unresolved(reports, finish).is_empty() {
+                        if finish["status"] == "done" && !p::unresolved(&reports, finish).is_empty() {
                             state = "waiting";
                             q.log(job.who(), "auto.next", &json!({"body": "请核对失败的子任务并记录证据。"}))?;
                         } else {
@@ -3838,6 +4000,7 @@ impl Inner {
             &[&job.id, &sibling],
         )?;
         q.run("INSERT INTO job_deps(job,needs) SELECT ?,needs FROM job_deps WHERE job=?", &[&sibling, &job.id])?;
+        q.run("INSERT INTO bus_outputs(job,schema) SELECT ?,schema FROM bus_outputs WHERE job=?", &[&sibling,&job.id])?;
         let note = format!("执行端 {} 不可用，已自动改派给 {target}（任务 #{sibling}）", job.agent);
         Ok(Some(q.cancel_subtree(job.id, &note)?))
     }

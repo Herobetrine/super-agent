@@ -199,7 +199,8 @@ async fn http_round_trip_requires_a_live_grant() {
     let client = connect(grant.token.clone()).await.unwrap();
     assert!(client.peer_info().unwrap().instructions.as_deref().unwrap().contains("collaboration bus"));
     let names: Vec<String> = client.list_all_tools().await.unwrap().into_iter().map(|t| t.name.to_string()).collect();
-    assert_eq!(names, ["roster", "send", "advise", "ask", "reply", "inbox", "claim", "release", "tools", "call", "publish"]);
+    assert_eq!(names, ["roster", "send", "advise", "ask", "reply", "inbox", "claim", "release", "tools", "call", "publish",
+        "capabilities","delegate","continue_task","cancel_task","read_task","background_wait","submit_output"]);
     let call = |name: &'static str, args: Value| {
         let mut params = rmcp::model::CallToolRequestParams::new(name);
         params.arguments = args.as_object().cloned();

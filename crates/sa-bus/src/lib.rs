@@ -24,6 +24,9 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
 
+mod orchestration;
+use orchestration::GrantedTurn;
+
 /// Longest message body, in UTF-16 units like the other protocol limits.
 const MAX_BODY: usize = 16_384;
 /// Automated mailbox budget per ticket for bus traffic (`SA_NOTE` keeps 128).
@@ -76,7 +79,7 @@ impl Grantee {
 
 struct Shared {
     db: Db,
-    grants: Mutex<HashMap<String, Grantee>>,
+    grants: Mutex<HashMap<String, GrantedTurn>>,
     /// Ticket MCP tools proxied by `tools`/`call`; `None` hides them.
     ext: Option<sa_ext::ProjectExtensions>,
     /// Asking job → asked job while an `ask` waits; used to refuse cycles.
@@ -153,7 +156,7 @@ impl CollabBus {
         let _ = self.shared.consultant.set(consultant);
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Grantee>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, GrantedTurn>> {
         self.shared.grants.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
@@ -173,17 +176,25 @@ impl sa_engine::services::Bus for CollabBus {
             turn,
             agent: agent.to_string(),
         };
-        self.lock().insert(token.clone(), grantee);
+        self.lock().insert(token.clone(), GrantedTurn { caller: grantee, turn: None, revoked: CancellationToken::new() });
         Some(BusGrant {
             url: self.url.clone(),
             token,
         })
     }
 
+    fn bind_turn(&self, token: &str, turn: std::sync::Weak<sa_engine::engine::Turn>) {
+        if let Some(grant) = self.lock().get_mut(token) {
+            grant.turn = Some(turn);
+        }
+    }
+
     fn revoke(&self, token: &str) {
         let ended = self.lock().remove(token);
         if let Some(ended) = ended {
-            let still = self.lock().values().any(|g| g.job == ended.job);
+            ended.revoked.cancel();
+            let ended = ended.caller;
+            let still = self.lock().values().any(|g| g.caller.job == ended.job);
             if !still {
                 self.shared.claims.lock().unwrap_or_else(|e| e.into_inner()).retain(|c| c.job != ended.job);
             }
@@ -293,7 +304,7 @@ impl Handler {
         Ok(out)
     }
 
-    fn caller(&self, context: &RequestContext<RoleServer>) -> Option<Grantee> {
+    fn caller(&self, context: &RequestContext<RoleServer>) -> Option<GrantedTurn> {
         let parts = context.extensions.get::<http::request::Parts>()?;
         let header = parts.headers.get(http::header::AUTHORIZATION)?.to_str().ok()?;
         let token = header.strip_prefix("Bearer ")?.trim();
@@ -400,6 +411,7 @@ pub fn tools() -> Vec<Tool> {
         ),
     ]
     .into_iter()
+    .chain(orchestration::tools().iter().cloned())
     .map(always_loaded)
     .collect()
 }
@@ -423,11 +435,17 @@ impl ServerHandler for Handler {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        let Some(caller) = self.caller(&context) else {
+        let Some(grant) = self.caller(&context) else {
+            if orchestration::recognizes(&request.name) {
+                return Ok(CallToolResult::error(vec![ContentBlock::text("[forbidden] inactive grant")]).into());
+            }
             return Err(ErrorData::invalid_request("协作总线令牌无效或本轮已结束", None));
         };
+        let caller = grant.caller.clone();
         let args = Value::Object(request.arguments.unwrap_or_default());
         let outcome = match request.name.as_ref() {
+            name if orchestration::recognizes(name) =>
+                self.orchestrate(&grant, name, &args, &context.ct).await,
             "tools" | "call" => self.extension(&caller, &request.name, &args, &context.ct).await,
             "ask" => self.ask(&caller, &args, &context.ct).await,
             "advise" => self.advise(&caller, &args, &context.ct).await,

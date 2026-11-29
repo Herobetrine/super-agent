@@ -36,6 +36,15 @@ CREATE TABLE IF NOT EXISTS quota_windows(agent TEXT NOT NULL,provider TEXT NOT N
 CREATE TABLE IF NOT EXISTS job_failovers(original INTEGER PRIMARY KEY,replacement INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS job_failovers_replacement ON job_failovers(replacement);
 CREATE TABLE IF NOT EXISTS job_outcomes(job INTEGER PRIMARY KEY,turn INTEGER NOT NULL,payload TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS bus_requests(parent INTEGER NOT NULL,request TEXT NOT NULL,tool TEXT NOT NULL,
+  arguments TEXT NOT NULL,result TEXT NOT NULL,PRIMARY KEY(parent,request)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS bus_outputs(job INTEGER PRIMARY KEY,schema TEXT NOT NULL,turn INTEGER,payload TEXT);
+CREATE TABLE IF NOT EXISTS bus_waits(owner INTEGER NOT NULL,job INTEGER NOT NULL,delivered_turn INTEGER,PRIMARY KEY(owner,job)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS bus_observations(owner INTEGER NOT NULL,receipt INTEGER NOT NULL,delivered_turn INTEGER,
+  committed INTEGER,PRIMARY KEY(owner,receipt)) WITHOUT ROWID;
+CREATE VIEW IF NOT EXISTS bus_ready_waits AS SELECT w.owner,w.job FROM bus_waits w WHERE w.delivered_turn IS NULL
+  AND NOT EXISTS(SELECT 1 FROM bus_waits m JOIN jobs j ON j.id=m.job WHERE m.owner=w.owner AND m.delivered_turn IS NULL
+    AND j.state NOT IN ('done','partial','failed','cancelled'));
 CREATE UNIQUE INDEX IF NOT EXISTS questions_pending_job ON questions(job) WHERE state='pending';
 CREATE INDEX IF NOT EXISTS questions_ticket_state ON questions(ticket,state);
 CREATE TABLE IF NOT EXISTS job_deps(job INTEGER NOT NULL,needs INTEGER NOT NULL,PRIMARY KEY(job,needs));
@@ -278,6 +287,12 @@ impl Q<'_> {
     }
 
     pub(crate) fn record_outcome(&self, who: Who, outcome: Option<&Value>) -> Result<()> {
+        let structured = self.one("SELECT payload FROM bus_outputs WHERE job=? AND payload IS NOT NULL", &[&who.id])?;
+        let mut combined = outcome.cloned();
+        if let Some(row) = structured {
+            combined.get_or_insert_with(|| json!({}))["payload"] = serde_json::from_str(str_of(&row, "payload"))?;
+        }
+        let outcome = combined.as_ref();
         if let Some(outcome) = outcome {
             self.run("INSERT OR REPLACE INTO job_outcomes(job,turn,payload) VALUES(?,?,?)",
                 &[&who.id, &who.turn, &stringify(outcome)])?;
@@ -373,9 +388,15 @@ impl Q<'_> {
         // Manual retry can reuse a turn number. A later failed attempt must
         // never revoke the receipts of an earlier committed reply.
         if outcome == "completed" {
+            self.run("DELETE FROM bus_waits WHERE owner=? AND delivered_turn=?", &[&who.id, &who.turn])?;
+            self.run("UPDATE bus_observations SET committed=1 WHERE owner=? AND delivered_turn=? AND committed IS NULL",
+                &[&who.id, &who.turn])?;
             self.run("UPDATE receipts SET committed=1 WHERE parent=? AND delivered_turn=? AND committed IS NULL",
                 &[&who.id, &who.turn])?;
         } else {
+            self.run("UPDATE bus_waits SET delivered_turn=NULL WHERE owner=? AND delivered_turn=?", &[&who.id, &who.turn])?;
+            self.run("UPDATE bus_observations SET delivered_turn=NULL WHERE owner=? AND delivered_turn=? AND committed IS NULL",
+                &[&who.id,&who.turn])?;
             self.run("UPDATE mailbox SET consumed_turn=NULL WHERE target=?1 AND consumed_turn=?2
                 AND seq IN (SELECT holder_note FROM questions WHERE holder=?1 AND state='pending')", &[&who.id, &who.turn])?;
             self.run("UPDATE receipts SET delivered_turn=NULL WHERE parent=? AND delivered_turn=? AND committed IS NULL", &[&who.id, &who.turn])?;
@@ -807,8 +828,12 @@ impl Q<'_> {
             format!("NOT EXISTS(SELECT 1 FROM jobs c WHERE c.parent=p.id AND c.state NOT IN {END_SQL})");
         self.run(
             &format!(
-                "UPDATE jobs AS p SET state='queued',turn=turn+1 WHERE state='waiting' AND ((({settled} OR EXISTS(SELECT 1 FROM receipts r JOIN jobs c ON c.id=r.job
-                    WHERE r.parent=p.id AND r.delivered_turn IS NULL AND r.disposed IS NULL AND c.wake_on='complete' AND r.created<=?)) AND NOT EXISTS(SELECT 1 FROM questions a WHERE a.job=p.id AND a.state='pending' AND a.parked=1
+                "UPDATE jobs AS p SET state='queued',turn=turn+1 WHERE state='waiting' AND (((({settled} AND NOT EXISTS(SELECT 1 FROM bus_waits WHERE owner=p.id))
+                    OR EXISTS(SELECT 1 FROM bus_ready_waits WHERE owner=p.id)
+                    OR EXISTS(SELECT 1 FROM bus_observations WHERE owner=p.id AND delivered_turn IS NULL)
+                    OR EXISTS(SELECT 1 FROM receipts r JOIN jobs c ON c.id=r.job
+                    WHERE r.parent=p.id AND r.delivered_turn IS NULL AND r.disposed IS NULL AND c.wake_on='complete' AND r.created<=?
+                    AND NOT EXISTS(SELECT 1 FROM bus_waits WHERE owner=p.id AND job=c.id))) AND NOT EXISTS(SELECT 1 FROM questions a WHERE a.job=p.id AND a.state='pending' AND a.parked=1
                     AND (a.origin='platform' OR NOT EXISTS(SELECT 1 FROM follow_queue_status s WHERE s.job=p.id AND s.delivery_turn=p.turn+1)))) OR EXISTS(SELECT 1 FROM mailbox m JOIN events e ON e.seq=m.seq WHERE m.target=p.id AND m.consumed_turn IS NULL
             AND (NOT EXISTS(SELECT 1 FROM questions a WHERE a.job=p.id AND a.state='pending' AND a.origin='platform' AND a.parked=1)
               OR (m.source IS NULL AND json_extract(e.payload,'$.sender')='user'))))"

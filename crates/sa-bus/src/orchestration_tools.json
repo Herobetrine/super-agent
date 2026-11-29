@@ -1,0 +1,218 @@
+[
+  {
+    "name": "capabilities",
+    "description": "List harnesses, selected models and options. Search by substring.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "search": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "delegate",
+    "description": "Start a child now. Wait briefly or receive its completion later.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "to": {
+          "type": "string"
+        },
+        "body": {
+          "type": "string",
+          "minLength": 1
+        },
+        "role": {
+          "type": "string"
+        },
+        "write": {
+          "type": "boolean"
+        },
+        "model": {
+          "type": "string"
+        },
+        "reasoning_effort": {
+          "type": "string"
+        },
+        "options": {
+          "type": "object"
+        },
+        "permission_profile": {
+          "type": "string"
+        },
+        "after": {
+          "type": "array",
+          "items": {
+            "type": [
+              "integer",
+              "string"
+            ]
+          },
+          "minItems": 1,
+          "maxItems": 8
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "output_schema": {
+          "type": [
+            "object",
+            "boolean"
+          ]
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "async",
+            "wait"
+          ]
+        },
+        "wait_seconds": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 45
+        },
+        "client_request_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 96
+        }
+      },
+      "required": [
+        "to",
+        "body"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "continue_task",
+    "description": "Resume a finished child or message an active child.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "job": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "body": {
+          "type": "string",
+          "minLength": 1
+        },
+        "client_request_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 96
+        }
+      },
+      "required": [
+        "job",
+        "body"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "cancel_task",
+    "description": "Stop a descendant and its subtree.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "job": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "reason": {
+          "type": "string"
+        },
+        "client_request_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 96
+        }
+      },
+      "required": [
+        "job"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "read_task",
+    "description": "Read whole record items in event order.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "job": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "view": {
+          "type": "string",
+          "enum": [
+            "summary",
+            "messages",
+            "activity"
+          ]
+        },
+        "cursor": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "max_chars": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 32000
+        }
+      },
+      "required": [
+        "job"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "background_wait",
+    "description": "Group descendant completion wakes.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "jobs": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "waiting": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "jobs",
+        "waiting"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "submit_output",
+    "description": "Submit a payload matching the assigned output schema.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "payload": {}
+      },
+      "required": [
+        "payload"
+      ],
+      "additionalProperties": false
+    }
+  }
+]

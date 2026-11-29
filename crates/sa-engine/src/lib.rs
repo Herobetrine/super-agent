@@ -35,6 +35,7 @@ mod power;
 pub mod protocol;
 mod questions;
 pub mod operations;
+pub mod orchestration;
 pub mod project_git;
 pub mod resilience;
 pub mod runner;

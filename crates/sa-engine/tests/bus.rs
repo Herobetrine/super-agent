@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 #[derive(Default)]
 struct FakeBus {
     log: Mutex<Vec<String>>,
+    active: Mutex<std::collections::HashMap<String,std::sync::Weak<sa_engine::engine::Turn>>>,
 }
 
 impl Bus for FakeBus {
@@ -16,9 +17,170 @@ impl Bus for FakeBus {
         self.log.lock().unwrap().push(format!("grant {ticket}/{job}/{turn}/{agent}"));
         Some(BusGrant { url: "http://127.0.0.1:1/mcp".into(), token: format!("t{job}") })
     }
+    fn bind_turn(&self, token: &str, turn: std::sync::Weak<sa_engine::engine::Turn>) {
+        self.active.lock().unwrap().insert(token.to_string(),turn);
+    }
     fn revoke(&self, token: &str) {
+        self.active.lock().unwrap().remove(token);
         self.log.lock().unwrap().push(format!("revoke {token}"));
     }
+}
+
+impl FakeBus {
+    async fn invoke(&self, ctx: &Ctx, tool: &str, args: serde_json::Value, key: &str) -> serde_json::Value {
+        let token = &ctx.req.bus.as_ref().unwrap().token;
+        let turn = self.active.lock().unwrap().get(token).unwrap().upgrade().unwrap();
+        turn.orchestrate(tool, &args, key, &ctx.cancel).await.unwrap()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delegate_wait_delivers_a_result_once_and_timeout_leaves_work_running() {
+    use serde_json::json;
+    let bus = Arc::new(FakeBus::default());
+    let mut opts = quiet();
+    opts.bus = Some(bus.clone());
+    let release = Gate::new();
+    let fx = Fx::with(
+        script(move |ctx| {
+            let bus = bus.clone();
+            let release = release.clone();
+            async move {
+                if ctx.depth() > 0 {
+                    if ctx.packet["assignment"] == "slow" {
+                        release.wait().await;
+                    }
+                    return Ok("child result".into());
+                }
+                if ctx.turn() == 1 {
+                    let quick = bus
+                        .invoke(
+                            &ctx,
+                            "delegate",
+                            json!({"to":"claude","body":"fast","mode":"wait","wait_seconds":15}),
+                            "quick",
+                        )
+                        .await;
+                    assert_eq!(quick["result"], "child result");
+                    let slow = bus
+                        .invoke(
+                            &ctx,
+                            "delegate",
+                            json!({"to":"claude","body":"slow","mode":"wait","wait_seconds":0}),
+                            "slow",
+                        )
+                        .await;
+                    assert_eq!(slow["work_state"], "working");
+                    assert!(slow["next"].is_string());
+                    release.open();
+                } else {
+                    let fresh = ctx.packet["new_receipts"].as_array().unwrap();
+                    assert_eq!(fresh.len(), 1);
+                    let reports = ctx.full_packet();
+                    assert!(
+                        reports["reports"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|r| r["assignment"] == "slow" && r["id"] == fresh[0]["job"])
+                    );
+                }
+                Ok("reviewed".into())
+            }
+        }),
+        t1_catalog(),
+        opts,
+    );
+    let ticket = fx.begin(fx.params().profile("full")).await;
+    fx.finish(ticket, "done").await;
+    assert_eq!(
+        fx.int("SELECT count(*) FROM receipts WHERE committed=1 AND delivered_turn=1"),
+        1
+    );
+    assert_eq!(
+        fx.int("SELECT count(*) FROM receipts WHERE committed=1 AND delivered_turn=2"),
+        1
+    );
+    assert_eq!(fx.int("SELECT count(*) FROM jobs WHERE state='cancelled'"), 0);
+    fx.engine.close().await;
+}
+
+async fn completion_cohort(grouped: bool) {
+    use serde_json::json;
+    let bus = Arc::new(FakeBus::default());
+    let mut opts = quiet();
+    opts.bus = Some(bus.clone());
+    opts.receipt_window = std::time::Duration::ZERO;
+    let first = Gate::new();
+    let last = Gate::new();
+    let gates = (first.clone(), last.clone());
+    let fx = Fx::with(
+        script(move |ctx| {
+            let bus = bus.clone();
+            let (first, last) = gates.clone();
+            async move {
+                if ctx.depth() > 0 {
+                    if ctx.packet["assignment"] == "a" {
+                        first.wait().await;
+                    } else {
+                        last.wait().await;
+                    }
+                } else if ctx.turn() == 1 {
+                    let mut ids = vec![];
+                    for name in ["a", "b"] {
+                        let child = bus
+                            .invoke(&ctx, "delegate", json!({"to":"claude","body":name}), name)
+                            .await;
+                        assert!(child["next"].is_string());
+                        ids.push(child["job"].clone());
+                    }
+                    if grouped {
+                        let waiting = bus
+                            .invoke(&ctx, "background_wait", json!({"jobs":ids,"waiting":true}), "wait")
+                            .await;
+                        assert_eq!(waiting["waiting"], json!(ids));
+                    }
+                } else {
+                    assert_eq!(
+                        ctx.packet["new_receipts"].as_array().unwrap().len(),
+                        if grouped { 2 } else { 1 }
+                    );
+                }
+                Ok("done".into())
+            }
+        }),
+        t1_catalog(),
+        opts,
+    );
+    let ticket = fx.begin(fx.params().profile("full")).await;
+    fx.until(|| fx.int("SELECT count(*) FROM jobs WHERE parent IS NULL AND state='waiting'") == 1)
+        .await;
+    first.open();
+    fx.until(|| fx.int("SELECT count(*) FROM receipts") == 1).await;
+    if grouped {
+        fx.engine.step();
+        assert_eq!(fx.int("SELECT turn FROM jobs WHERE parent IS NULL"), 1);
+    } else {
+        fx.until(|| fx.int("SELECT count(*) FROM jobs WHERE parent IS NULL AND turn=2 AND state='waiting'") == 1)
+            .await;
+    }
+    last.open();
+    fx.finish(ticket, "done").await;
+    assert_eq!(
+        fx.int("SELECT turn FROM jobs WHERE parent IS NULL"),
+        if grouped { 2 } else { 3 }
+    );
+    fx.engine.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn async_child_wakes_parent_while_another_runs() {
+    completion_cohort(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn background_set_wakes_parent_once_with_both_receipts() {
+    completion_cohort(true).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
