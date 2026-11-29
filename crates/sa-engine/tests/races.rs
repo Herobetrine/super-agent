@@ -1,12 +1,17 @@
 //! Pin admission and commit order with fake adapter replies and journal checks.
 mod common;
 
-use common::{Ctx, Fx, Gate, payloads, quiet, script, send, t1_catalog, wire};
-use sa_engine::adapter::{AdapterError, ErrorClass};
-use sa_engine::{CancelJobError, EngineOptions, FollowOutcome};
+use common::{Ctx, Fx, Gate, adapters, payloads, quiet, script, send, t1_catalog, wire};
+use futures::future::BoxFuture;
+use sa_engine::adapter::{Adapter, AdapterError, AdapterEvent, ErrorClass, RunRequest, TurnHost};
+use sa_engine::resilience::TurnResult;
+use sa_engine::runner::{PassThroughRunner, TurnRunner};
+use sa_engine::{CancelJobError, Engine, EngineOptions, FollowOutcome};
 use serde_json::{Value, json};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
 
 const LIMIT: Duration = Duration::from_secs(5);
 const FIRST: &str = "fixture follow one";
@@ -54,6 +59,35 @@ fn items<'a>(packet: &'a Value, key: &str) -> &'a [Value] {
         .unwrap_or_default()
 }
 
+struct ObserveLateReply(mpsc::UnboundedSender<(i64, i64, String)>);
+
+impl TurnRunner for ObserveLateReply {
+    fn run_turn(
+        &self,
+        adapter: Arc<dyn Adapter>,
+        request: RunRequest,
+        host: Arc<dyn TurnHost>,
+        forward: mpsc::UnboundedSender<AdapterEvent>,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'static, TurnResult> {
+        let (job, turn) = (request.job, request.turn);
+        // Let the successful adapter outcome reach the engine's commit path.
+        // The default watchdog maps late outcomes to cancellation itself.
+        let run =
+            PassThroughRunner::default().run_turn(adapter, request, host, forward, cancel.clone());
+        let observed = self.0.clone();
+        Box::pin(async move {
+            let outcome = run.await;
+            if cancel.is_cancelled()
+                && let TurnResult::Done(reply) = &outcome
+            {
+                assert!(observed.send((job, turn, reply.text.clone())).is_ok());
+            }
+            outcome
+        })
+    }
+}
+
 struct Race {
     fx: Fx,
     calls: mpsc::UnboundedReceiver<Call>,
@@ -62,11 +96,16 @@ struct Race {
 
 impl Race {
     async fn new(opts: EngineOptions) -> Self {
+        Self::with_gate_only_child_reply(opts, false).await
+    }
+
+    async fn with_gate_only_child_reply(opts: EngineOptions, gate_only: bool) -> Self {
         let (tx, calls) = mpsc::unbounded_channel();
         let fx = Fx::with(
             script(move |ctx| {
                 let tx = tx.clone();
                 async move {
+                    let allow_late_reply = gate_only && ctx.depth() == 1 && ctx.turn() == 2;
                     let gate = Gate::new();
                     let cancel = ctx.cancel.clone();
                     let (reply, result) = oneshot::channel();
@@ -78,6 +117,10 @@ impl Race {
                         })
                         .is_ok()
                     );
+                    if allow_late_reply {
+                        gate.wait().await;
+                        return Ok(result.await.expect("reply before gate release"));
+                    }
                     tokio::select! {
                         () = gate.wait() => Ok(result.await.expect("reply before gate release")),
                         () = cancel.cancelled() => Err(AdapterError::new(ErrorClass::Cancelled, "fixture cancelled")),
@@ -91,6 +134,26 @@ impl Race {
         // subsequent passes until a restart.
         let ticket = fx.begin(fx.params().profile("full")).await;
         Self { fx, calls, ticket }
+    }
+
+    async fn reopen_running_snapshot(&mut self, opts: EngineOptions) {
+        let crash_dir = self.fx.dir.path().join("crash");
+        std::fs::create_dir(&crash_dir).unwrap();
+        let copy = crash_dir.join(sa_store::DB_FILE);
+        self.fx
+            .engine
+            .db()
+            .with(|q| {
+                q.conn()
+                    .execute("VACUUM INTO ?1", [copy.to_str().unwrap()])?;
+                Ok(())
+            })
+            .unwrap();
+        // Graceful close can clean up the original, but startup must recover
+        // the snapshot taken while the turn was still running.
+        self.fx.engine.close().await;
+        self.fx.engine = Engine::open(&crash_dir, adapters(&self.fx.shared), opts).unwrap();
+        self.fx.data = crash_dir;
     }
 
     async fn receive(&mut self) -> Call {
@@ -147,6 +210,20 @@ impl Race {
 
     fn root_admissions(&self) -> i64 {
         self.fx.int("SELECT count(*) FROM events WHERE kind='turn.admitted' AND job=(SELECT id FROM jobs WHERE parent IS NULL)")
+    }
+
+    fn assert_running_claim(&self, call: &Call) {
+        let id = call.receipts()[0]["id"].as_i64().unwrap();
+        let root = call.ctx.job();
+        let turn = call.ctx.turn();
+        assert_eq!(
+            self.fx.int(&format!(
+                "SELECT count(*) FROM receipts r JOIN jobs j ON j.id=r.parent
+             WHERE r.id={id} AND j.id={root} AND j.state='running' AND j.turn={turn}
+             AND r.delivered_turn=j.turn AND r.committed IS NULL AND r.disposed IS NULL"
+            )),
+            1
+        );
     }
 
     fn assert_released(&self, receipt: &Value) {
@@ -242,16 +319,12 @@ async fn restart_replays_the_uncommitted_receipt_and_follow_once() {
     assert_eq!(original.receipts().len(), 1);
     assert_eq!(original.receipts()[0]["job"], child);
     assert_eq!(items(&original.ctx.packet, "user_updates"), [json!(FIRST)]);
-    assert_eq!(
-        race.fx
-            .int("SELECT count(*) FROM receipts WHERE delivered_turn=2 AND committed IS NULL"),
-        1
-    );
-
-    race.fx.restart(options()).await;
+    race.reopen_running_snapshot(options()).await;
+    race.assert_running_claim(&original);
+    race.fx.engine.start().unwrap();
+    race.state(root, "interrupted").await;
     race.assert_released(&original.receipts()[0]);
     race.fx.engine.retry(root).unwrap();
-    race.fx.engine.start().unwrap();
     let retry = race.next().await;
     assert_eq!((retry.ctx.job(), retry.ctx.turn()), (root, 2));
     assert_eq!(retry.receipts(), original.receipts());
@@ -328,6 +401,17 @@ async fn ending_the_nested_holder_escalates_once_without_transferring_to_root() 
     assert_eq!(events[0]["question"], question);
     assert_eq!(events[0]["by"], child_id);
     assert_eq!(events[0]["cause"], "holder_ended");
+    assert_eq!(
+        race.fx.int(&format!(
+            "SELECT count(*) FROM questions WHERE id={question} AND state='withdrawn'"
+        )),
+        1
+    );
+    assert_eq!(
+        race.fx
+            .int("SELECT count(*) FROM questions WHERE state='pending' AND holder IS NULL"),
+        0
+    );
     assert_eq!(race.fx.int("SELECT count(*) FROM mailbox m JOIN jobs j ON j.id=m.target JOIN questions q ON q.holder_note=m.seq WHERE j.parent IS NULL"), 0);
     assert_eq!(
         race.fx.int(&format!(
@@ -348,7 +432,12 @@ async fn ending_the_nested_holder_escalates_once_without_transferring_to_root() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancel_and_child_reply_commit_have_one_winner_in_either_order() {
     for cancel_first in [true, false] {
-        let mut race = Race::new(options()).await;
+        let (observed, mut outcomes) = mpsc::unbounded_channel();
+        let mut opts = options();
+        if cancel_first {
+            opts.runner = Arc::new(ObserveLateReply(observed));
+        }
+        let mut race = Race::with_gate_only_child_reply(opts, cancel_first).await;
         let root = race.receive().await;
         let root_id = root.ctx.job();
         root.finish(&complete("racing-child"));
@@ -360,6 +449,8 @@ async fn cancel_and_child_reply_commit_have_one_winner_in_either_order() {
         leaf.finish("fixture leaf done");
         let final_reply = race.next().await;
         assert_eq!(final_reply.ctx.job(), child_id);
+        let child_turn = final_reply.ctx.turn();
+        assert_eq!(child_turn, 2);
         assert_eq!(final_reply.receipts().len(), 1);
         assert_eq!(final_reply.receipts()[0]["job"], leaf_id);
         assert_eq!(race.fx.int("SELECT count(*) FROM receipts WHERE delivered_turn IS NOT NULL AND committed IS NULL"), 1);
@@ -373,10 +464,12 @@ async fn cancel_and_child_reply_commit_have_one_winner_in_either_order() {
                 [child_id]
             );
             assert!(final_reply.ctx.cancel.is_cancelled());
-            // The same gated reply is offered after the cancellation commit.
-            // The adapter may already have observed its cancellation token.
-            let _ = final_reply.reply.send("fixture final".into());
-            final_reply.gate.open();
+            race.state(child_id, "cancelled").await;
+            final_reply.finish("fixture final");
+            assert_eq!(
+                tokio::time::timeout(LIMIT, outcomes.recv()).await.unwrap(),
+                Some((child_id, child_turn, "fixture final".into()))
+            );
             "cancelled"
         } else {
             final_reply.finish("fixture final");
@@ -397,6 +490,7 @@ async fn cancel_and_child_reply_commit_have_one_winner_in_either_order() {
         .expect("racing adapter must exit before checking the journal");
         assert_eq!(race.fx.engine.fault(), None);
         race.assert_no_claims();
+        assert_eq!(race.fx.int(&format!("SELECT count(*) FROM events WHERE job={child_id} AND turn={child_turn} AND kind='reply'")), i64::from(!cancel_first));
         let transitions = race.fx.all(&format!("SELECT kind FROM events WHERE job={child_id} AND (kind='cancelled' OR (kind='reply' AND json_extract(payload,'$.state')='done'))"));
         assert_eq!(transitions.len(), 1);
         assert_eq!(
@@ -485,13 +579,6 @@ async fn restart_of_stalled_holder_returns_claim_and_escalates_note_once() {
     assert_eq!(notes.len(), 1);
     assert_eq!(notes[0]["question"], question);
     assert_eq!(notes[0]["seq"], note_seq);
-    assert_eq!(
-        race.fx.int(&format!(
-            "SELECT consumed_turn FROM mailbox WHERE seq={note_seq}"
-        )),
-        turn
-    );
-
     // Observe the release and retirement in the same recovery transaction.
     // A retired note with a still-consumed claim would skip the release check.
     race.fx
@@ -507,7 +594,24 @@ async fn restart_of_stalled_holder_returns_claim_and_escalates_note_once() {
             Ok(())
         })
         .unwrap();
-    race.fx.restart(options()).await;
+    race.reopen_running_snapshot(options()).await;
+    race.assert_running_claim(&stalled);
+    assert_eq!(
+        race.fx.int(&format!(
+            "SELECT count(*) FROM mailbox m JOIN questions q ON q.holder_note=m.seq
+             WHERE m.seq={note_seq} AND m.target={root_id} AND m.consumed_turn={turn}
+             AND q.id={question} AND q.holder={root_id} AND q.state='pending'"
+        )),
+        1
+    );
+    assert_eq!(race.fx.int("SELECT count(*) FROM fixture_note_returns"), 0);
+    assert_eq!(
+        race.fx
+            .int("SELECT count(*) FROM events WHERE kind='question.escalated'"),
+        0
+    );
+    race.fx.engine.start().unwrap();
+    race.state(root_id, "interrupted").await;
     race.assert_released(&stalled.receipts()[0]);
     assert_eq!(
         race.fx.int("SELECT seq FROM fixture_note_returns"),
@@ -527,7 +631,6 @@ async fn restart_of_stalled_holder_returns_claim_and_escalates_note_once() {
     );
 
     race.fx.engine.retry(root_id).unwrap();
-    race.fx.engine.start().unwrap();
     let retry = race.next().await;
     assert_eq!((retry.ctx.job(), retry.ctx.turn()), (root_id, turn));
     assert_eq!(retry.receipts(), stalled.receipts());
