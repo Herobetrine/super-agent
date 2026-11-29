@@ -40,7 +40,8 @@ const JOB_DETAILS: &str = "SELECT j.id,agent,parent,role,state,turn,writing,read
   substr(body,1,8000) body,substr(result,1,5000) result,n.route";
 
 const PROGRESS_SCAN: &str = "SELECT e.seq,e.job,e.turn,e.ts,e.kind,j.agent,
-      CASE WHEN e.kind IN ('native','turn.quota_wait','turn.deferred') THEN e.payload END payload,
+      CASE WHEN e.kind IN ('native','turn.quota_wait','turn.deferred') THEN e.payload
+           WHEN e.kind='mcp.started' AND json_type(e.payload,'$.id')='text' THEN json_extract(e.payload,'$.id') END payload,
       CASE WHEN e.kind='job.progress' THEN json_extract(e.payload,'$.summary') END summary,
       CASE WHEN e.kind='mcp.result' THEN json_extract(e.payload,'$.state')
            WHEN e.kind IN ('auto.milestone','auto.exhausted','report') THEN json_extract(e.payload,'$.status')

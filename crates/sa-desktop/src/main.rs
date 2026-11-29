@@ -40,6 +40,11 @@ mod t3_import_ui;
 #[cfg(test)]
 mod t3_import_ui_tests;
 mod theme;
+mod timeline;
+mod timeline_calls;
+mod virtual_list;
+#[cfg(test)]
+mod timeline_tests;
 mod usage;
 #[cfg(test)]
 mod ui_tests;

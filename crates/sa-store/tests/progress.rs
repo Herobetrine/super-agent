@@ -13,6 +13,40 @@ fn tool(n: usize) -> Value {
 }
 
 #[test]
+fn platform_mcp_start_and_result_share_a_journal_identity_across_snapshots() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
+    let conn = writer(dir.path());
+    let job = create_ticket(&conn, "C:/proj", "MCP", "codex");
+    let id = "call-1";
+    let start = log(
+        &conn,
+        job,
+        "mcp.started",
+        &json!({"id":id,"server":"s","tool":"t"}),
+    );
+    let first = store.snapshot(job.ticket, 0).unwrap();
+    let activity = first.events.iter().find(|e| e.seq == start).unwrap();
+    assert_eq!(activity.kind, "activity");
+    let key = activity.payload["callKey"].as_str().unwrap();
+    let result = log(
+        &conn,
+        job,
+        "mcp.result",
+        &json!({"id":id,"state":"done","result":"PRIVATE"}),
+    );
+    let next = store.snapshot(job.ticket, first.cursor).unwrap();
+    let receipt = next.events.iter().find(|e| e.seq == result).unwrap();
+    assert_eq!(receipt.kind, "mcp.result");
+    assert_eq!(receipt.payload["id"], id);
+    assert_eq!(
+        sa_store::mcp_call_key(receipt.payload["id"].as_str().unwrap()).as_deref(),
+        Some(key)
+    );
+    assert!(receipt.payload.get("result").is_none());
+}
+
+#[test]
 fn activity_pages_backfill_prior_turns_and_merge_live_receipts_without_gaps() {
     let dir = tempfile::tempdir().unwrap();
     let _studio = Store::open(dir.path()).unwrap();

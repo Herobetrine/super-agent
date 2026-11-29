@@ -156,11 +156,36 @@ fn trim_spans(mut spans: Vec<Span>) -> Vec<Span> {
     spans
 }
 
+#[path = "stream_markdown.rs"]
+mod stream;
+pub use stream::{Blocks, Stream};
+
+#[cfg(test)]
+thread_local! {
+    static PARSE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Bytes handed to pulldown-cmark on this thread, so tests can check what a
+    /// feed rebuild parses again.
+    pub static PARSED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn parser(src: &str) -> Parser<'_> {
+    #[cfg(test)]
+    {
+        PARSE_CALLS.with(|n| n.set(n.get() + 1));
+        PARSED_BYTES.with(|n| n.set(n.get() + src.len()));
+    }
+    Parser::new_ext(
+        src,
+        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS,
+    )
+}
+
 pub fn parse(src: &str) -> Vec<Block> {
-    let mut opts = Options::empty();
-    opts.insert(Options::ENABLE_TABLES);
-    opts.insert(Options::ENABLE_STRIKETHROUGH);
-    opts.insert(Options::ENABLE_TASKLISTS);
+    let src = src.strip_prefix('\u{feff}').unwrap_or(src);
+    render_events(parser(src))
+}
+
+fn render_events<'a>(events: impl Iterator<Item = Event<'a>>) -> Vec<Block> {
     let mut b = Builder {
         stack: vec![Container::Root(Vec::new())],
         inline: None,
@@ -172,7 +197,7 @@ pub fn parse(src: &str) -> Vec<Block> {
         code: None,
         table: None,
     };
-    for ev in Parser::new_ext(src, opts) {
+    for ev in events {
         match ev {
             Event::Start(tag) => match tag {
                 Tag::Paragraph => {
@@ -428,9 +453,10 @@ pub fn plain_job(text: &str, look: &Look) -> LayoutJob {
     )
 }
 
-pub fn show(ui: &mut Ui, blocks: &[Block], look: &Look, salt: u64) {
+pub fn show<B: std::borrow::Borrow<Block>>(ui: &mut Ui, blocks: &[B], look: &Look, salt: u64) {
     ui.spacing_mut().item_spacing.y = 0.0;
     for (i, block) in blocks.iter().enumerate() {
+        let block = block.borrow();
         if i > 0 {
             ui.add_space(match block {
                 Block::Heading(..) => 12.0,
