@@ -200,6 +200,9 @@ pub struct Snapshot {
     /// of the lead's in-flight turn. Collaborator rounds that ended before
     /// `lead_resumed` are folded out (see [`folded_from_feed`]).
     pub events: Vec<EventView>,
+    /// Previously delivered activity rows revised since the requested cursor.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replaced_activity: Vec<EventView>,
     /// Seq of the lead's latest turn admission; 0 before the first one.
     #[serde(default)]
     pub lead_resumed: i64,

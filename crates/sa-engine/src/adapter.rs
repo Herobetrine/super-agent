@@ -177,6 +177,13 @@ pub trait TurnHost: Send + Sync {
     fn pending_notes(&self) -> Vec<Value>;
     /// Mark notes consumed during this turn (logs `note.accepted`).
     fn accept_notes(&self, seqs: &[i64]);
+    /// Publish a validated Claude result before waiting for process cleanup.
+    /// A subsequent segment retracts the provisional result.
+    fn claude_result(&self, _record: Option<&Value>) -> Result<(), AdapterError> { Ok(()) }
+    /// A main-loop result with usage but no final reply to preserve on stop.
+    fn claude_intermediate_result(&self, _record: &Value) -> Result<(), AdapterError> {
+        self.claude_result(None)
+    }
 }
 
 /// Successful terminal of a native turn.
@@ -202,9 +209,16 @@ pub enum ErrorClass {
     Permission,
     Protocol,
     InputTooLarge,
+    OutputLimit,
     SessionMismatch,
     Cancelled,
     Other,
+}
+
+impl ErrorClass {
+    pub fn breaks_thread(self) -> bool {
+        matches!(self, Self::InputTooLarge | Self::SessionMismatch | Self::Protocol)
+    }
 }
 
 /// Structured adapter failure. `message` is operator-facing Chinese text and

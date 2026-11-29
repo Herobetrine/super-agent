@@ -219,12 +219,35 @@ pub(crate) struct Entry {
     pub seq: i64,
     pub native: NativeState,
     pub rows: BTreeMap<i64, ProgressRow>,
+    open_tools: HashMap<(Option<i64>, Option<i64>), OpenTools>,
+    unconfirmed_tools: HashMap<(Option<i64>, Option<i64>), OpenTools>,
+    // Journal seq that changed the projection -> older activity seqs it changed.
+    revisions: BTreeMap<i64, Vec<i64>>,
     // Absorbed in seq order by PROGRESS_SCAN. Only supplemental activity
     // belongs in the feed; visible originals already have an SQL row.
     feed_seqs: Vec<i64>,
     feed_by_job: HashMap<Option<i64>, Vec<i64>>,
     #[cfg(test)]
     pub(crate) feed_turn_checks: std::cell::Cell<usize>,
+}
+
+// A call may have a start and several progress rows, or share a batched
+// Claude start with other calls. Keep only positions in the projection.
+type OpenTools = HashMap<String, Vec<(i64, usize)>>;
+
+fn tool_keys(row: &ScanRow, item: &Activity) -> Vec<Option<String>> {
+    if let Some(steps) = &item.steps {
+        return steps.iter().map(|step| step.call_key.clone()).collect();
+    }
+    let key = item.call_key.clone().or_else(|| {
+        // Older Antigravity steps only reported the tool name. Keep their
+        // projection fallback private; the timeline treats them as unkeyed.
+        if row.kind != "native" { return None; }
+        let event: serde_json::Value = serde_json::from_str(row.payload.as_deref()?).ok()?;
+        let name = event["step_update"]["tool_name"].as_str()?;
+        Some(format!("legacy-agy:{name}"))
+    });
+    vec![key]
 }
 
 /// Raw row fetched by the progress scan.
@@ -241,8 +264,67 @@ pub(crate) struct ScanRow {
 }
 
 impl Entry {
+    fn settle_tool(&mut self, changed_at: i64, seq: i64, index: usize, state: &'static str) {
+        let Some(row) = self.rows.get_mut(&seq) else { return };
+        self.revisions.entry(changed_at).or_default().push(seq);
+        let item = &mut row.item;
+        let mut state = state;
+        if let Some(steps) = &mut item.steps {
+            if let Some(step) = steps.get_mut(index) { step.state = state; }
+            if steps.iter().any(|s| s.state == "running") { return; }
+            state = ["failed","stopped","unknown"].into_iter().find(|s| steps.iter().any(|step| step.state == *s))
+                .unwrap_or("completed");
+        }
+        item.state = state;
+        let label = match state { "failed" => "失败", "stopped" => "已停止", "completed" => "已结束", _ => "状态待确认" };
+        item.label = format!("{} · {label}", item.tool.as_deref().unwrap_or("工具"));
+        self.native.update_tool_label(seq, &item.label);
+    }
+
+    fn track_tools(&mut self, row: &ScanRow, item: &Activity) {
+        let scope = (row.job, row.turn);
+        for (index, id) in tool_keys(row, item).into_iter().enumerate() {
+            if item.state == "running" {
+                let key = id.map_or_else(|| format!("row:{}:{index}", row.seq), |id| format!("call:{id}"));
+                self.open_tools.entry(scope).or_default().entry(key).or_default().push((row.seq,index));
+            } else if let Some(id) = id {
+                let key = format!("call:{id}");
+                let open = self.open_tools.get_mut(&scope).and_then(|calls| calls.remove(&key));
+                let unconfirmed = self.unconfirmed_tools.get_mut(&scope).and_then(|calls| calls.remove(&key));
+                let state = item.steps.as_ref().and_then(|s| s.get(index)).map_or(item.state, |s| s.state);
+                for (seq, i) in open.into_iter().chain(unconfirmed).flatten() { self.settle_tool(row.seq, seq, i, state); }
+            }
+        }
+    }
+
     /// Project one scanned row (`build` loop body).
     pub fn absorb(&mut self, row: ScanRow) {
+        let scope = (row.job, row.turn);
+        if row.kind == "turn.admitted" {
+            // A manual retry can reuse the turn and the native call IDs.
+            self.unconfirmed_tools.remove(&scope);
+        }
+        // Also project journals written before turn.ended existed.
+        let end = match row.kind.as_str() {
+            "turn.ended" => match row.status.as_deref() {
+                Some("completed") => Some("unknown"), Some("failed") => Some("failed"), _ => Some("stopped"),
+            },
+            "failed" | "draining" | "turn.gave_up" | "turn.retry_scheduled" | "route.rotated"
+                | "turn.quota_wait" | "turn.route_wait" => Some("failed"),
+            "cancelled" | "interrupted" | "auto.recover" => Some("stopped"),
+            "reply" => Some("unknown"),
+            _ => None,
+        };
+        if let Some(state) = end
+            && let Some(open) = self.open_tools.remove(&scope) {
+            for (key, positions) in open {
+                for &(seq, index) in &positions { self.settle_tool(row.seq, seq, index, state); }
+                if state == "unknown" && key.starts_with("call:") {
+                    // Only a real result may resolve this call now.
+                    self.unconfirmed_tools.entry(scope).or_default().entry(key).or_default().extend(positions);
+                }
+            }
+        }
         let item = if row.kind == "native" {
             self.native.apply(&NativeRow {
                 seq: row.seq,
@@ -262,10 +344,11 @@ impl Entry {
             })
         };
         if let Some(mut item) = item {
-            if row.kind == "mcp.started" {
-                // The scan selected only the journal id for this kind.
+            if matches!(row.kind.as_str(), "mcp.started" | "mcp.result") {
+                // Both MCP phases carry only the raw text id in PROGRESS_SCAN.
                 item.call_key = row.payload.as_deref().and_then(crate::mcp_call_key);
             }
+            if item.category == "tool" { self.track_tools(&row, &item); }
             let visible_original = VISIBLE.contains(&row.kind.as_str());
             if !visible_original {
                 self.feed_seqs.push(row.seq);
@@ -284,6 +367,20 @@ impl Entry {
             );
         }
         self.seq = row.seq;
+    }
+
+    pub fn replaced_activity(&self, after: i64, cursor: i64) -> Vec<EventView> {
+        if after == 0 || cursor <= after {
+            return Vec::new();
+        }
+        let mut changed: Vec<_> = self.revisions
+            .range((Bound::Excluded(after), Bound::Included(cursor)))
+            .flat_map(|(_, rows)| rows.iter().copied())
+            .filter(|seq| *seq <= after)
+            .collect();
+        changed.sort_unstable();
+        changed.dedup();
+        changed.into_iter().map(|seq| self.rows[&seq].view(seq)).collect()
     }
 
     pub fn newer_feed(&self, after: i64, end: i64, resumed: i64) -> &[i64] {

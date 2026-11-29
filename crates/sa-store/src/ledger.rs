@@ -27,9 +27,10 @@ use std::collections::{BTreeMap, HashMap};
 pub const LEDGER_RULES_VERSION: u32 = 3;
 /// Normalization rules of the underlying usage projection (v2 includes
 /// advisor calls; v3 keeps each physical execution of a retried turn apart,
-/// so an interrupted run's usage is no longer replaced by the retry's), the
-/// same value evaluation reports carry.
-pub const USAGE_RULES_VERSION: u32 = 3;
+/// so an interrupted run's usage is no longer replaced by the retry's).
+/// Version 4 sums Claude result segments within each execution. Evaluation
+/// reports carry the same version when comparing token counts.
+pub const USAGE_RULES_VERSION: u32 = 4;
 const MAX_JOBS: usize = 20_000;
 
 /// Native harnesses whose usage frames the projection understands.

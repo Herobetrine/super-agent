@@ -579,7 +579,6 @@ fn permanent_and_session_classes() {
         ErrorClass::Billing,
         ErrorClass::Permission,
         ErrorClass::Protocol,
-        ErrorClass::InputTooLarge,
         ErrorClass::Other,
         ErrorClass::Cancelled,
     ] {
@@ -591,6 +590,9 @@ fn permanent_and_session_classes() {
         r.after_failure("codex", &a, &e, 1, &[], 0.0),
         Recovery::Retry { resume_session: None, max: 1, .. }
     ));
+    assert!(matches!(r.after_failure("codex", &a, &e, 2, &[], 0.0), Recovery::GiveUp { .. }));
+    e.class = ErrorClass::InputTooLarge;
+    assert!(matches!(r.after_failure("codex", &a, &e, 1, &[], 0.0), Recovery::Retry { resume_session: None, max: 1, .. }));
     assert!(matches!(r.after_failure("codex", &a, &e, 2, &[], 0.0), Recovery::GiveUp { .. }));
 }
 

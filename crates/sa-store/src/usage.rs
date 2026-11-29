@@ -18,6 +18,7 @@ use anyhow::Result;
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Maximum journal rows and native payload bytes examined per refresh.
@@ -282,7 +283,7 @@ pub fn advisor_usage_sample(agent: &str, value: &Value) -> Option<Value> {
                     "usage":usage(&value["message"]["usage"])}}))
             } else {
                 Some(
-                    json!({"type":"result", "is_error":value["is_error"] == true,
+                    json!({"type":"result", "segment_hash":claude_result_key(value), "is_error":value["is_error"] == true,
                     "subtype":if value["subtype"] == "error_during_execution" { "error_during_execution" } else { "result" },
                     "usage":usage(&value["usage"])}),
                 )
@@ -319,6 +320,9 @@ struct Attempt {
     ended: bool,
     failed: bool,
     claude_result: Option<TokenCounts>,
+    // One physical execution may consume several independently metered user inputs.
+    claude_result_ids: HashSet<String>,
+    claude_result_ms: Option<u64>,
     claude_messages: HashMap<String, TokenCounts>,
     started_ms: Option<u64>,
     ended_ms: Option<u64>,
@@ -366,17 +370,19 @@ impl Attempt {
 
     fn finish(&mut self, at: Option<u64>) {
         if self.ended_ms.is_none() {
+            let at = self.claude_result_ms.or(at);
             self.ended_ms = at;
             self.timing_invalid |= at.is_none() || at < self.started_ms || at < self.sampled_ms;
         }
     }
 
     fn performance(&self) -> UsagePerformance {
+        let end = self.ended_ms.or(self.claude_result_ms);
         let sample = self
             .output_tokens
             .zip(self.started_ms)
             .and_then(|(output, start)| {
-                self.ended_ms
+                end
                     .or(self.sampled_ms)
                     .and_then(|end| end.checked_sub(start))
                     .filter(|duration| *duration > 0)
@@ -389,7 +395,7 @@ impl Attempt {
                     elapsed_ms,
                     samples: 1,
                     // A running interval is sampled only through its latest report.
-                    partial: self.ended_ms.is_none(),
+                    partial: end.is_none(),
                 }
             }
             _ => UsagePerformance {
@@ -480,6 +486,16 @@ fn spawns_subagent(content: &Value) -> bool {
 fn cache_ttl(usage: &Value) -> Option<(u64, u64)> {
     let split = &usage["cache_creation"];
     number(split, "ephemeral_5m_input_tokens").zip(number(split, "ephemeral_1h_input_tokens"))
+}
+
+/// A result UUID identifies one input segment. For older recordings without
+/// an ID, deduplicate identical records without retaining their private text.
+fn claude_result_key(record: &Value) -> String {
+    let identity = record
+        .get("uuid")
+        .filter(|id| id.as_str().is_some_and(|s| !s.is_empty()))
+        .unwrap_or(record);
+    format!("{:x}", Sha256::digest(identity.to_string().as_bytes()))
 }
 
 /// Fast mode or US-only inference changes the list price.
@@ -700,6 +716,9 @@ impl JobState {
         } else if v["type"] == "result" {
             let tokens = claude(&v["usage"], true);
             let attempt = self.attempts.entry(turn).or_default();
+            if !attempt.claude_result_ids.insert(claude_result_key(v)) {
+                return;
+            }
             attempt.nonstandard_mode |= nonstandard_mode(&v["usage"]);
             attempt.ended = true;
             if v["is_error"] == true {
@@ -707,18 +726,25 @@ impl JobState {
             }
             if tokens.any() && !(v["subtype"] == "error_during_execution" && !tokens.positive()) {
                 attempt.reported = true;
-                let previous = attempt
-                    .claude_result
-                    .as_ref()
-                    .map_or(Some(0), |t| t.output_tokens);
-                // Identical terminal replays must not extend the measured interval.
-                if attempt.claude_result.as_ref() != Some(&tokens) {
-                    attempt.output_change(previous, tokens.output_tokens, at);
+                attempt.output_change(Some(0), tokens.output_tokens, at);
+                let ttl = cache_ttl(&v["usage"]);
+                if let Some(total) = &mut attempt.claude_result {
+                    total.add(&tokens);
+                    attempt.claude_result_ttl = attempt.claude_result_ttl.zip(ttl).and_then(
+                        |((total_5m, total_1h), (segment_5m, segment_1h))| {
+                            Some((total_5m.checked_add(segment_5m)?, total_1h.checked_add(segment_1h)?))
+                        },
+                    );
+                } else {
+                    attempt.claude_result = Some(tokens);
+                    attempt.claude_result_ttl = ttl;
                 }
-                attempt.claude_result = Some(tokens);
-                attempt.claude_result_ttl = cache_ttl(&v["usage"]);
             }
-            attempt.finish(at);
+            // More steered input can follow this result before the platform
+            // closes the execution. Measure through the last distinct result.
+            attempt.timing_invalid |=
+                at.is_none() || at < attempt.started_ms || at < attempt.claude_result_ms;
+            attempt.claude_result_ms = at;
         }
     }
 
@@ -906,7 +932,7 @@ impl JobState {
             request_input_bound: attempt.request_input_bound.filter(|_| !attempt.request_input_unknown),
             nonstandard_mode: attempt.nonstandard_mode,
             started_ms: attempt.started_ms,
-            ended_ms: attempt.ended_ms,
+            ended_ms: attempt.ended_ms.or(attempt.claude_result_ms),
         }
     }
 
@@ -1440,5 +1466,81 @@ impl Entry {
 
     pub(crate) fn position(&self) -> i64 {
         self.seq
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn result() -> Value {
+        json!({"type":"result","usage":{
+            "input_tokens":4, "output_tokens":3, "cache_read_input_tokens":5,
+            "cache_creation_input_tokens":2,
+            "cache_creation":{"ephemeral_5m_input_tokens":1,"ephemeral_1h_input_tokens":1}
+        }})
+    }
+
+    #[test]
+    fn single_claude_result_keeps_its_counts_and_timing_on_replay() {
+        // Old journals can lack the UUID. A byte-identical replay after
+        // platform completion must not add tokens or extend the interval.
+        let mut state = JobState { agent: "claude".into(), ..Default::default() };
+        state.attempts.entry(1).or_default().started_ms = Some(1000);
+        state.native(1, &result(), Some(2000));
+        state.attempts.get_mut(&1).unwrap().finish(Some(2250));
+        state.native(1, &result(), Some(3000));
+        let view = state.view(1);
+        assert_eq!(view.tokens, TokenCounts {
+            input_tokens: Some(11), output_tokens: Some(3), total_tokens: Some(14),
+            cache_read_input_tokens: Some(5), cache_creation_input_tokens: Some(2),
+            reasoning_output_tokens: None,
+        });
+        assert_eq!(view.performance.output_tokens_per_second(), Some(3.0));
+        assert_eq!(view.reported_attempts, 1);
+        assert!(!view.partial);
+    }
+
+    #[test]
+    fn equally_sized_claude_segments_count_once_each_in_totals_and_ledger() {
+        let mut state = JobState { agent: "claude".into(), ..Default::default() };
+        state.attempts.entry(1).or_default().started_ms = Some(1000);
+        for (uuid, at) in [("first", 2000), ("second", 3000), ("first", 4000)] {
+            let mut frame = result();
+            frame["uuid"] = json!(uuid);
+            state.native(1, &frame, Some(at));
+        }
+        let view = state.view(1);
+        assert_eq!(view.tokens.total_tokens, Some(28));
+        assert_eq!(view.performance.output_tokens_per_second(), Some(3.0));
+        assert_eq!(view.performance.samples, 1);
+        assert_eq!(state.allocation().0[&1], view.tokens);
+        let evidence = state.evidence(1);
+        assert_eq!((evidence.cache_write_5m, evidence.cache_write_1h), (Some(2), Some(2)));
+        assert_eq!(evidence.ended_ms, Some(3000));
+    }
+
+    #[test]
+    fn other_adapters_keep_their_native_replay_accounting() {
+        let codex = json!({"inputTokens":7,"outputTokens":3,"totalTokens":10});
+        for (agent, frame) in [
+            ("codex", json!({"method":"thread/tokenUsage/updated","params":{
+                "threadId":"thread","tokenUsage":{"total":codex,"last":codex}}})),
+            ("deepseek", json!({"type":"status","phase":"step_end","turn":1,"step":0,
+                "usage":{"inputTokens":7,"outputTokens":3,"totalTokens":10}})),
+            ("antigravity", json!({"event":"step_update","step_update":{
+                "conversation_id":"session","step_index":0,"usage":{"total_tokens":10,"output_tokens":3}}})),
+        ] {
+            let mut state = JobState { agent: agent.into(), ..Default::default() };
+            state.native(1, &frame, Some(1000));
+            state.native(1, &frame, Some(2000));
+            state.native(1, &result(), Some(3000));
+            let view = state.view(1);
+            assert_eq!(view.tokens.total_tokens, Some(10), "{agent}");
+            assert_eq!(view.tokens.output_tokens, Some(3), "{agent}");
+        }
+        let mut acp = JobState { agent: "acp".into(), ..Default::default() };
+        acp.native(1, &result(), Some(1000));
+        assert_eq!(acp.view(1).tokens, TokenCounts::default());
     }
 }

@@ -40,7 +40,10 @@ fn probe(
     input: &mut impl BufRead,
     output: &mut impl Write,
 ) -> Result<Option<&'static str>> {
-    let kind = if args == ["debug", "models"] {
+    let kind = if args == ["--version"] {
+        writeln!(output, "codex-cli {}", env::var("SA_REPLAY_CODEX_VERSION").unwrap_or_else(|_| "0.172.0".into()))?;
+        "codex-version"
+    } else if args == ["debug", "models"] {
         send(output, &json!({"models":[
             {"slug":"codex-fixture","service_tiers":[{"id":"priority"}]},
             {"slug":"codex-plain"}
@@ -102,6 +105,7 @@ fn replay(
     receipt: &mut impl Write,
 ) -> Result<u8> {
     let mut requests = Vec::new();
+    let mut input_uuids = std::collections::HashMap::new();
     let mut peer_id = None;
     let mut next_peer_id = 9000;
     for (index, line) in script.lines().enumerate() {
@@ -131,6 +135,11 @@ fn replay(
                         .is_some_and(|flag| flag == true);
                     let actual =
                         match_frame(input, expected.get("record").unwrap_or(&expected), None)?;
+                    if let Some(name) = expected["capture_uuid"].as_str() {
+                        let id = actual["uuid"].as_str().context("missing input UUID")?;
+                        uuid::Uuid::parse_str(id).context("invalid input UUID")?;
+                        input_uuids.insert(name.to_owned(), actual["uuid"].clone());
+                    }
                     ensure!(
                         !notification || actual.get("id").is_none(),
                         "expected notification without id, received {actual}"
@@ -178,7 +187,24 @@ fn replay(
                     }
                     send(output, &frame)?;
                 }
-                "emit" => send(output, value)?,
+                "emit" => {
+                    let mut frame = value.clone();
+                    let resolve = |id: &mut Value| -> Result<()> {
+                        if let Some(name) = id.as_str().and_then(|s| s.strip_prefix('$')) {
+                            *id = input_uuids.get(name).context("unknown captured input UUID")?.clone();
+                        }
+                        Ok(())
+                    };
+                    if let Some(id) = frame.get_mut("user_message_uuid") {
+                        resolve(id)?;
+                    }
+                    if let Some(ids) = frame.get_mut("user_message_uuids").and_then(Value::as_array_mut) {
+                        for id in ids {
+                            resolve(id)?;
+                        }
+                    }
+                    send(output, &frame)?;
+                }
                 "request" => {
                     ensure!(
                         peer_id.is_none(),

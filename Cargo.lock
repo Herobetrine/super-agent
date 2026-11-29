@@ -3356,6 +3356,7 @@ dependencies = [
  "toml",
  "ureq",
  "url",
+ "uuid",
 ]
 
 [[package]]

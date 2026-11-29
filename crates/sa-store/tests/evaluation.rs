@@ -519,6 +519,34 @@ fn snapshot_selection_rejects_wrong_ticket_and_unused_selection_and_reads_legacy
 }
 
 #[test]
+fn claude_segment_totals_are_not_compared_to_v3_for_the_same_case() {
+    let (data, project, conn, _) = fixture();
+    let job = create_ticket(&conn, project.path().to_str().unwrap(), "fixture", "claude");
+    conn.execute("UPDATE jobs SET state='done',result='done' WHERE id=?", [job.id]).unwrap();
+    log(&conn, job, "turn.admitted", &json!({}));
+    for (id, input, output, read, write) in [("first",3,4,7,2), ("last",10,5,8,1)] {
+        log(&conn, job, "native", &json!({"type":"result","uuid":id,"usage":{
+            "input_tokens":input,"output_tokens":output,
+            "cache_read_input_tokens":read,"cache_creation_input_tokens":write
+        }}));
+    }
+    log(&conn, job, "reply", &json!({"text":"done"}));
+    let suite = dataset(vec![Assertion::RootState { equals: "done".into() }]);
+    let current = evaluation::evaluate(data.path(), job.ticket, Some((&suite, "case-a"))).unwrap();
+    assert_eq!(current.usage.totals.input_tokens, Some(31));
+    assert_eq!(current.usage.totals.output_tokens, Some(9));
+    let same = evaluation::compare(&current, &current).unwrap();
+    assert_eq!((same.input_tokens_delta, same.output_tokens_delta), (Some(0), Some(0)));
+
+    let mut prior = current.clone();
+    prior.usage_rules_version = 3;
+    prior.usage.totals.input_tokens = Some(19);
+    prior.usage.totals.output_tokens = Some(5);
+    let compared = evaluation::compare(&prior, &current).unwrap();
+    assert_eq!((compared.input_tokens_delta, compared.output_tokens_delta), (None, None));
+}
+
+#[test]
 fn different_usage_rules_leave_token_deltas_unknown() {
     let (data, _project, conn, job) = fixture();
     at(

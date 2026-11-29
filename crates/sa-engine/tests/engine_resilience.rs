@@ -273,6 +273,209 @@ fn native_exhausted() -> AdapterError {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn compact_quota_hint_sets_the_actual_wait() {
+    let opts = resilient(fast());
+    opts.efficiency.write().unwrap().quota_guard = true;
+    let fx = Fx::with(script(|_| async {
+        Err(classify::classify_text("weekly limit reached; resets in 2h 10m"))
+    }), t1_catalog(), opts);
+    let ticket = fx.begin(fx.params()).await;
+    fx.until(|| fx.int("SELECT count(*) FROM events WHERE kind='turn.quota_wait'") == 1).await;
+    // Compare to the timestamp stored in the same transaction, including the
+    // scheduler's existing one-minute guard after the provider's reset time.
+    let row = &fx.all("SELECT resets_at-observed_at AS reset FROM quota_windows")[0];
+    assert!((row["reset"].as_f64().unwrap() - 7800.0).abs() < 0.01);
+    let job = fx.engine.root(ticket).unwrap();
+    let reset = fx.all("SELECT resets_at FROM quota_windows")[0]["resets_at"].as_f64().unwrap();
+    assert!((job["ready_after"].as_f64().unwrap() - reset - 60.0).abs() < 0.01);
+    fx.engine.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn oversized_input_uses_one_fresh_session_with_the_existing_handoff() {
+    let fx = Fx::with(script(|c| async move {
+        if c.turn() == 1 {
+            assert_eq!(c.req.session_id.as_deref(), Some("old-thread"));
+            c.emit("job.progress", json!({"id":"step","summary":"validated the manifest"}));
+        } else {
+            assert_eq!(c.req.session_id, None);
+            assert_eq!(c.packet["previous_reply"], "prior work");
+            assert_eq!(c.packet["recovery"]["class"], "input_too_large");
+            assert_eq!(c.packet["recovery"]["last_progress"], "validated the manifest");
+            assert!(c.req.prompt.len() <= sa_engine::context::MAX_PROMPT_BYTES);
+        }
+        let mut error = classify::from_http_status(413, None);
+        error.session_id = Some("unusable-thread".into());
+        Err(error)
+    }), t1_catalog(), resilient(fast()));
+    let ticket = fx.create(fx.params()).await;
+    fx.engine.db().with(|q| q.run("UPDATE jobs SET session='old-thread',result='prior work' WHERE ticket=?", &[&ticket])).unwrap();
+    fx.engine.start().unwrap();
+    fx.finish(ticket, "failed").await;
+    assert_eq!(fx.shared.count(|_| true), 2);
+    assert!(fx.shared.panics.lock().unwrap().is_empty());
+    assert_eq!(fx.int("SELECT count(*) FROM events WHERE kind='turn.retry_scheduled'"), 1);
+    assert_eq!(fx.int("SELECT count(*) FROM events WHERE kind='turn.gave_up'"), 1);
+    assert_eq!(fx.int("SELECT count(*) FROM events WHERE kind='turn.ended' AND json_extract(payload,'$.thread_disposition')='broken'"), 2);
+    let root = fx.engine.root(ticket).unwrap();
+    assert!(root["session"].is_null());
+    assert!(root["result"].as_str().unwrap().contains("新会话"));
+    fx.engine.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn claude_output_limit_keeps_the_native_session_for_manual_retry() {
+    let calls = AtomicUsize::new(0);
+    let fx = Fx::with(script(move |c| {
+        let first = calls.fetch_add(1, Ordering::SeqCst) == 0;
+        async move {
+            assert_eq!(c.req.session_id.as_deref(), Some("same-thread"));
+            if first {
+                return Err(classify::claude_api_retry(&json!({"type":"system","subtype":"api_retry",
+                    "error":"max_output_tokens","error_status":null})));
+            }
+            Ok("continued".into())
+        }
+    }), t1_catalog(), resilient(fast()));
+    let ticket = fx.create(fx.params().lead("claude").profile("full")).await;
+    fx.engine.db().with(|q| q.run("UPDATE jobs SET session='same-thread' WHERE ticket=?", &[&ticket])).unwrap();
+    fx.engine.start().unwrap();
+    fx.finish(ticket, "failed").await;
+    let root = fx.engine.root(ticket).unwrap();
+    assert_eq!(root["session"], "same-thread");
+    assert_eq!(root["result"], classify::message_for(ErrorClass::OutputLimit));
+    assert_eq!(fx.int("SELECT count(*) FROM events WHERE kind='turn.retry_scheduled'"), 0);
+    assert_eq!(fx.int("SELECT count(*) FROM events WHERE kind='turn.ended' AND json_extract(payload,'$.thread_disposition')='reusable'"), 1);
+    fx.engine.retry(root["id"].as_i64().unwrap()).unwrap();
+    fx.finish(ticket, "done").await;
+    fx.engine.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_and_stopped_turns_close_tools_and_approvals() {
+    for stop in [false, true] {
+        let release = Gate::new();
+        let gate = release.clone();
+        let fx = Fx::with(script(move |c| {
+            let gate = gate.clone();
+            async move {
+                for (method, id) in [("item/started","finished"),("item/completed","finished"),("item/started","open")] {
+                    c.emit("native", json!({"method":method,"params":{"item":{
+                        "id":id,"type":"commandExecution","status":if method == "item/completed" { "completed" } else { "inProgress" }
+                    }}}));
+                }
+                tokio::select! {
+                    _ = c.host.approve(json!({"title":"fixture"})) => {}
+                    _ = gate.wait() => {}
+                }
+                Err(classify::classified(ErrorClass::Protocol, "fixture"))
+            }
+        }), t1_catalog(), resilient(fast()));
+        let ticket = fx.begin(fx.params().profile("partial")).await;
+        fx.until(|| fx.int("SELECT count(*) FROM approvals WHERE decision='pending'") == 1
+            && fx.int("SELECT count(*) FROM events WHERE kind='native'") == 3).await;
+        let mut store = sa_store::Store::open_read_only(&fx.data).unwrap();
+        let active = store.snapshot(ticket, 0).unwrap();
+        assert_eq!(active.approvals.len(), 1);
+        assert!(active.events.iter().any(|e| e.payload["category"] == "tool" && e.payload["state"] == "running"));
+        if stop { fx.engine.cancel(ticket).unwrap(); } else { release.open(); }
+        fx.finish(ticket, if stop { "cancelled" } else { "failed" }).await;
+        let ended = store.snapshot(ticket, 0).unwrap();
+        assert!(ended.approvals.is_empty());
+        assert!(fx.engine.decide(active.approvals[0].id, true).is_err());
+        assert_eq!(fx.int("SELECT count(*) FROM approvals WHERE decision='expired'"), 1);
+        let states: Vec<_> = ended.events.iter().filter(|e| e.kind == "activity" && e.payload["category"] == "tool")
+            .map(|e| e.payload["state"].as_str().unwrap()).collect();
+        assert_eq!(states, ["completed", "completed", if stop { "stopped" } else { "failed" }]);
+        let ends = payloads(&fx, "SELECT payload FROM events WHERE kind='turn.ended'");
+        assert_eq!(ends, [json!({"outcome":if stop { "cancelled" } else { "failed" },
+            "thread_disposition":if stop { "reusable" } else { "broken" }})]);
+        fx.engine.close().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn claude_result_and_ticket_stop_have_one_ordered_turn_outcome() {
+    for result_first in [true, false] {
+        let ready = Gate::new();
+        let barrier = ready.clone();
+        let fx = Fx::with(script(move |c| {
+            let barrier = barrier.clone();
+            async move {
+                let record = json!({"type":"result","subtype":"success","is_error":false,
+                    "result":"final text","session_id":"native-session"});
+                if result_first { c.host.claude_result(Some(&record))?; }
+                barrier.open();
+                c.cancel.cancelled().await;
+                if !result_first { c.host.claude_result(Some(&record))?; }
+                Ok("final text".into())
+            }
+        }), t1_catalog(), resilient(fast()));
+        let ticket = fx.begin(fx.params().lead("claude")).await;
+        tokio::time::timeout(Duration::from_secs(10), ready.wait()).await.unwrap();
+        fx.engine.cancel(ticket).unwrap();
+        fx.engine.quiesce().await;
+        let ends = payloads(&fx, "SELECT payload FROM events WHERE kind='turn.ended'");
+        assert_eq!(ends.len(), 1);
+        assert_eq!(ends[0]["outcome"], if result_first { "completed" } else { "cancelled" });
+        assert_eq!(fx.int("SELECT count(*) FROM events WHERE kind='reply'"), i64::from(result_first));
+        if result_first { assert_eq!(fx.engine.root(ticket).unwrap()["result"], "final text"); }
+        fx.engine.close().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stop_preserves_only_a_valid_continued_reply_and_its_own_evidence() {
+    for (body, final_reply) in [("first segment", false), ("", true), (" \u{feff}\u{3000}", true), ("new reply", true)] {
+        let ready = Gate::new();
+        let barrier = ready.clone();
+        let fx = Fx::new(script(move |c| {
+            let barrier = barrier.clone();
+            async move {
+                if c.turn() == 1 { return Ok("verified reply".into()); }
+                let record = json!({"type":"result","subtype":"success",
+                    "session_id":"native-session","result":body,"usage":{"output_tokens":4}});
+                if final_reply {
+                    c.host.claude_result(Some(&record))?;
+                } else {
+                    c.host.claude_intermediate_result(&record)?;
+                }
+                barrier.open();
+                c.cancel.cancelled().await;
+                Ok(body.into())
+            }
+        }), t1_catalog());
+        let ticket = fx.begin(fx.params().lead("claude")).await;
+        fx.finish(ticket, "done").await;
+        let root = fx.engine.root(ticket).unwrap()["id"].as_i64().unwrap();
+        fx.engine.db().tx(|q| {
+            q.run("INSERT OR REPLACE INTO job_checks(job,turn,attempt,payload) VALUES(?,1,1,'{\"passed\":true}')", &[&root])?;
+            q.run("INSERT OR REPLACE INTO job_outcomes(job,turn,payload) VALUES(?,1,'{\"status\":\"done\"}')", &[&root])?;
+            Ok(())
+        }).unwrap();
+        fx.engine.follow(ticket, "continue", false).unwrap();
+        fx.until(|| ready.is_open()).await;
+        fx.engine.cancel(ticket).unwrap();
+        fx.engine.quiesce().await;
+
+        let valid = body == "new reply";
+        let replies = payloads(&fx, "SELECT payload FROM events WHERE kind='reply' AND turn=2");
+        let ends = payloads(&fx, "SELECT payload FROM events WHERE kind='turn.ended' AND turn=2");
+        let native = payloads(&fx, "SELECT payload FROM events WHERE kind='native' AND turn=2");
+        assert_eq!(native.len(), 1);
+        assert_eq!(native[0]["usage"]["output_tokens"], 4);
+        assert_eq!(ends.len(), 1);
+        assert_eq!(ends[0]["outcome"], if valid { "completed" } else { "cancelled" });
+        assert_eq!(replies.len(), usize::from(valid));
+        if valid { assert_eq!(replies[0]["text"], body); }
+        assert_eq!(fx.engine.root(ticket).unwrap()["result"], if valid { body } else { "verified reply" });
+        assert_eq!(fx.int("SELECT count(*) FROM job_checks WHERE turn=1"), i64::from(!valid));
+        assert_eq!(fx.int("SELECT count(*) FROM job_outcomes WHERE turn=1"), i64::from(!valid));
+        fx.engine.close().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn native_retry_exhausted_stops_legacy_and_resilient_auto_roots() {
     for legacy in [true, false] {
         let options = if legacy {

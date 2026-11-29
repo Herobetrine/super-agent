@@ -1383,7 +1383,8 @@ async fn run_selected(
     );
     let input = format!(
         "{}\n",
-        json!({"type": "user", "message": {"role": "user", "content": crate::images::claude(&req)}})
+        json!({"type": "user", "uuid":uuid::Uuid::new_v4().to_string(),
+            "message": {"role": "user", "content": crate::images::claude(&req)}})
     );
     let spawning = Instant::now();
     let mut proc = start(&exe, &args, &req.cwd, &env)?;
@@ -1427,7 +1428,55 @@ async fn collect_turn(
     // the same turn (Claude Code adds it to the request after the tool
     // result); a note written between turns would start another turn.
     let open_tools: std::sync::Mutex<HashSet<String>> = std::sync::Mutex::default();
+    // A result can answer several stdin messages. The SDK echoes the
+    // answered UUIDs on reply frames and on the result (older peers may
+    // echo only user_message_uuid). A tool_result does not acknowledge input.
+    let pending_inputs = std::sync::Mutex::new(HashSet::<String>::new());
+    let mut result_ids = HashSet::new();
+    let mut preserve_on_stop = false;
     let mut on_event = |e: Value| {
+        if cancel.is_cancelled() { return Err(cancelled()); }
+        let main_loop = e["parent_tool_use_id"].is_null();
+        let main_result = main_loop && e["type"] == "result";
+        if main_result {
+            let id = e["uuid"].as_str().filter(|id| !id.is_empty()).map(str::to_owned)
+                .unwrap_or_else(|| sa_engine::protocol::digest(&e.to_string()));
+            if !result_ids.insert(id) {
+                emit.journal("native", e);
+                return Ok(crate::proc::Feed::Continue);
+            }
+        }
+        if main_loop
+            && matches!(e["type"].as_str(), Some("assistant" | "stream_event" | "result"))
+            && (e.get("user_message_uuids").is_some() || e.get("user_message_uuid").is_some())
+        {
+            let mut pending = pending_inputs.lock().unwrap_or_else(|p| p.into_inner());
+            for id in e["user_message_uuids"].as_array().into_iter().flatten()
+                .filter_map(Value::as_str).chain(e["user_message_uuid"].as_str())
+            {
+                pending.remove(id);
+            }
+        }
+        let new_segment = main_loop && terminal.is_some()
+            && matches!(e["type"].as_str(), Some("assistant" | "stream_event" | "result" | "user"));
+        if new_segment {
+            terminal = None;
+            preserve_on_stop = false;
+        }
+        if main_result {
+            preserve_on_stop = pending_inputs.lock().unwrap_or_else(|p| p.into_inner()).is_empty()
+                && successful_result(&e, expected_session)
+                && sa_engine::protocol::valid_text(e.get("result"), usize::MAX);
+        }
+        if let Some(host) = &steer {
+            if main_result && preserve_on_stop {
+                host.claude_result(Some(&e))?;
+            } else if main_result {
+                host.claude_intermediate_result(&e)?;
+            } else if new_segment {
+                host.claude_result(None)?;
+            }
+        }
         emit.journal("native", e.clone());
         if e["rate_limit_info"].is_object() {
             last_rate_limit = Some(e["rate_limit_info"].clone());
@@ -1478,7 +1527,7 @@ async fn collect_turn(
                 .map(classify_claude_text)
                 .find(|error| error.class != ErrorClass::Other);
         }
-        if e["type"] == json!("result") {
+        if main_result {
             terminal = Some(e);
             return Ok(crate::proc::Feed::Close);
         }
@@ -1508,19 +1557,25 @@ async fn collect_turn(
                 if text.len() > MAX_STEER_BYTES {
                     return None;
                 }
+                let uuid = uuid::Uuid::new_v4().to_string();
                 let line = format!(
                     "{}\n",
-                    json!({"type": "user", "message": {"role": "user", "content": text}})
+                    json!({"type": "user", "uuid":uuid, "message": {"role": "user", "content": text}})
                 );
-                Some((line, move || host.accept_notes(&[seq])))
+                let pending = &pending_inputs;
+                Some((line, move || {
+                    pending.lock().unwrap_or_else(|p| p.into_inner()).insert(uuid);
+                    host.accept_notes(&[seq]);
+                }))
             };
             crate::proc::stream_live(proc, input, cancel, &mut on_event, on_tick).await
         }
     };
     let t = terminal.unwrap_or(Value::Null);
-    if let Err(mut err) = streamed {
+    if let Err(mut err) = streamed
+        && !(err.class == ErrorClass::Cancelled && preserve_on_stop) {
         // Only a generic process crash may be refined by a completed native error.
-        // Cancellation, transport, protocol and callback failures keep their precedence.
+        // A stop wins until a matching successful result has been received.
         if err.class == ErrorClass::ProcessCrashed && terminal_reports_error(&t) {
             let native_error = terminal_error(&t, assistant_error, last_retry.as_ref());
             if native_error.class != ErrorClass::Other {
@@ -1539,14 +1594,10 @@ async fn collect_turn(
     if resumed_other {
         return Err(session_mismatch("Claude 未返回匹配会话的成功终态"));
     }
-    let ok = t["is_error"] != json!(true)
-        && t["subtype"] == json!("success")
-        && t["result"].is_string()
-        && t["session_id"].as_str().is_some_and(|s| !s.is_empty());
-    if !ok {
+    if !successful_result(&t, expected_session) {
         let mut err = terminal_error(&t, assistant_error, last_retry.as_ref());
         err = quota_failure(err, last_rate_limit.as_ref(), usage_limit_reached);
-        if !err.quota_exhausted() {
+        if !err.quota_exhausted() && err.class != ErrorClass::OutputLimit {
             err.message = "Claude 未返回匹配会话的成功终态".into();
         }
         err.session_id = t["session_id"].as_str().map(str::to_string).or(session);
@@ -1556,6 +1607,11 @@ async fn collect_turn(
         text: t["result"].as_str().unwrap_or_default().to_string(),
         session_id: t["session_id"].as_str().map(str::to_string),
     })
+}
+
+fn successful_result(record: &Value, expected_session: Option<&str>) -> bool {
+    record["is_error"] != true && record["subtype"] == "success" && record["result"].is_string()
+        && record["session_id"].as_str().is_some_and(|id| !id.is_empty() && expected_session.is_none_or(|s| s == id))
 }
 
 fn quota_failure(error: AdapterError, info: Option<&Value>, usage_limit_reached: bool) -> AdapterError {
@@ -1599,7 +1655,7 @@ fn classify_claude_text(text: &str) -> AdapterError {
         .and_then(|word| word.parse::<u16>().ok())
         .filter(|status| (400..=599).contains(status))
     {
-        return from_http_status(status, None);
+        return from_http_status(status, error.retry_after);
     }
     error
 }
@@ -1748,6 +1804,105 @@ mod terminal_tests {
     }
 
     #[tokio::test]
+    async fn stop_after_intermediate_result_keeps_usage_without_preserving_a_reply() {
+        stop_after_steered_result(false).await;
+    }
+
+    #[tokio::test]
+    async fn stop_after_a_single_result_that_answers_the_note_preserves_the_final_reply() {
+        stop_after_steered_result(true).await;
+    }
+
+    async fn stop_after_steered_result(merged: bool) {
+        #[derive(Default)]
+        struct SteerHost(std::sync::Mutex<Option<Value>>);
+
+        impl TurnHost for SteerHost {
+            fn approve(&self, _: Value) -> BoxFuture<'static, bool> { Box::pin(async { false }) }
+            fn pending_notes(&self) -> Vec<Value> { vec![json!({"seq":1,"body":"second input"})] }
+            fn accept_notes(&self, seqs: &[i64]) { assert_eq!(seqs, &[1]); }
+            fn claude_result(&self, record: Option<&Value>) -> Result<(), AdapterError> {
+                *self.0.lock().unwrap() = record.cloned();
+                Ok(())
+            }
+        }
+
+        let sys = Sys::from_process();
+        let node = sys.which(if cfg!(windows) { "node.exe" } else { "node" }).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let code = r#"
+            const lines = require('node:readline').createInterface({input: process.stdin});
+            let prompt;
+            lines.on('line', line => {
+                const input = JSON.parse(line);
+                if (!prompt) {
+                    prompt = input.uuid;
+                    console.log(JSON.stringify({type:'assistant',message:{content:[
+                        {type:'tool_use',id:'tool-1',name:'Read',input:{}}]}}));
+                } else if (input.message.content.includes('second input')) {
+                    const note = input.uuid;
+                    const merged = process.argv[1] === 'merged';
+                    console.log(JSON.stringify({type:'user',message:{content:[
+                        {type:'tool_result',tool_use_id:'tool-1',content:'done'}]}}));
+                    console.log(JSON.stringify({type:'result',subtype:'success',session_id:'session',
+                        user_message_uuid:prompt, user_message_uuids:merged ? [prompt, note] : [prompt],
+                        result:merged ? 'answered both inputs' : 'only the first segment',usage:{output_tokens:4}}));
+                }
+            });
+            setInterval(()=>{}, 1000);
+        "#;
+        let mode = if merged { "merged" } else { "separate" };
+        let mut proc = start(&node, &["-e".into(), code.into(), mode.into()], dir.path(), &sys).unwrap();
+        let host = Arc::new(SteerHost::default());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        let stop = async {
+            while let Some(event) = rx.recv().await {
+                if let sa_engine::adapter::AdapterEvent::Journal { kind, data } = event
+                    && kind == "native" && data["type"] == "result" {
+                    assert_eq!(data["usage"]["output_tokens"], 4);
+                    assert_eq!(host.0.lock().unwrap().as_ref(), merged.then_some(&data));
+                    cancel.cancel();
+                    return;
+                }
+            }
+            panic!("missing native result from the first segment");
+        };
+        let input = "{\"type\":\"user\",\"uuid\":\"00000000-0000-4000-8000-000000000001\",\"message\":{\"role\":\"user\",\"content\":\"start\"}}\n";
+        let run = collect_turn(&mut proc, input, None, None, Emit(tx), &cancel, Some(host.clone()), None);
+        let (outcome, ()) = tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(run, stop) }).await.unwrap();
+        if merged {
+            assert_eq!(outcome.unwrap().text, "answered both inputs");
+        } else {
+            assert_eq!(outcome.unwrap_err().class, ErrorClass::Cancelled);
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_after_result_preserves_final_text_while_the_process_is_exiting() {
+        let sys = Sys::from_process();
+        let node = sys.which(if cfg!(windows) { "node.exe" } else { "node" }).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut final_record = result(false);
+        final_record["result"] = json!("already finished");
+        let code = format!("console.log(JSON.stringify({final_record})); setInterval(()=>{{}},1000);");
+        let mut proc = start(&node, &["-e".into(), code], dir.path(), &sys).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        let stop = async {
+            while let Some(ev) = rx.recv().await {
+                if matches!(ev, sa_engine::adapter::AdapterEvent::Journal { kind, data } if kind == "native" && data["type"] == "result") {
+                    cancel.cancel();
+                    break;
+                }
+            }
+        };
+        let run = collect_turn(&mut proc, "{}\n", None, None, Emit(tx), &cancel, None, None);
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(run, stop) }).await.unwrap();
+        assert_eq!(result.unwrap().text, "already finished");
+    }
+
+    #[tokio::test]
     async fn native_400_with_nonzero_exit_is_permanent_and_redacted() {
         let error = fake_cli(vec![assistant_error(), result(true)], 1, "")
             .await
@@ -1759,6 +1914,18 @@ mod terminal_tests {
         assert!(!is_retryable(error.class));
         assert_eq!(RetryLimits::default().for_error(&error), 0);
         assert!(!error.message.contains("private-provider-body"));
+    }
+
+    #[tokio::test]
+    async fn terminal_retry_frame_reports_output_exhaustion_without_breaking_the_thread() {
+        let retry = json!({"type":"system","subtype":"api_retry","error":"max_output_tokens"});
+        for exit in [0, 1] {
+            let error = fake_cli(vec![retry.clone(), result(true)], exit, "").await.unwrap_err();
+            assert_eq!(error.class, ErrorClass::OutputLimit);
+            assert_eq!(error.code.as_deref(), Some("claude:max_output_tokens"));
+            assert!(!error.class.breaks_thread());
+            assert_eq!(error.session_id.as_deref(), Some("fixture-session"));
+        }
     }
 
     #[tokio::test]

@@ -35,6 +35,7 @@ pub fn message_for(class: ErrorClass) -> &'static str {
         ErrorClass::Permission => "操作被权限策略拒绝",
         ErrorClass::Protocol => "上游请求或协议错误",
         ErrorClass::InputTooLarge => "输入超出模型上下文上限",
+        ErrorClass::OutputLimit => "已达到本轮输出 Token 上限",
         ErrorClass::SessionMismatch => "原生会话不匹配",
         ErrorClass::Cancelled => "已取消",
         ErrorClass::Other => "执行端返回未分类错误",
@@ -54,6 +55,7 @@ pub fn is_retryable(class: ErrorClass) -> bool {
             | ErrorClass::ProcessCrashed
             | ErrorClass::RouteUnavailable
             | ErrorClass::SessionMismatch
+            | ErrorClass::InputTooLarge
     )
 }
 
@@ -119,6 +121,26 @@ pub fn utc_minute(secs: i64) -> String {
 
 fn quota_reset(text: &str, now: SystemTime) -> Option<Duration> {
     use std::sync::LazyLock;
+    static SHORT: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\b(?:resets?\s+(?:after|in)|try\s+again\s+in|retry\s+after)\s+((?:[0-9]+[hms]\s*)+)\b")
+            .expect("valid short reset duration")
+    });
+    if let Some(c) = SHORT.captures(text) {
+        let mut number = 0u64;
+        let mut seconds = 0u64;
+        for byte in c[1].bytes() {
+            match byte.to_ascii_lowercase() {
+                b'0'..=b'9' => number = number.saturating_mul(10).saturating_add(u64::from(byte - b'0')),
+                unit @ (b'h' | b'm' | b's') => {
+                    let scale = match unit { b'h' => 3600, b'm' => 60, _ => 1 };
+                    seconds = seconds.saturating_add(number.saturating_mul(scale));
+                    number = 0;
+                }
+                _ => {}
+            }
+        }
+        return Some(Duration::from_secs(seconds).min(MAX_QUOTA_RESET));
+    }
     static DURATION: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"(?i)\bin\s*(\d+)\s*(days?|hours?|minutes?)(?:\s+(\d+)\s*(days?|hours?|minutes?))?\b")
             .expect("valid quota duration")
@@ -271,6 +293,7 @@ pub fn claude_api_retry(frame: &Value) -> AdapterError {
 
 /// Classify a Claude error string with an optional HTTP status.
 pub fn claude_error_string(error: &str, status: Option<u16>) -> AdapterError {
+    if status == Some(413) { return from_http_status(413, None); }
     let class = match error {
         "rate_limit" | "rate_limit_error" => Some(ErrorClass::RateLimited),
         "overloaded" | "overloaded_error" | "server_error" | "api_error" => Some(ErrorClass::Overloaded),
@@ -280,7 +303,8 @@ pub fn claude_error_string(error: &str, status: Option<u16>) -> AdapterError {
         "billing_error" | "account_on_hold" => Some(ErrorClass::Billing),
         "model_not_found" | "not_found_error" => Some(ErrorClass::RouteUnavailable),
         "invalid_request" | "invalid_request_error" => Some(ErrorClass::Protocol),
-        "request_too_large" | "max_output_tokens" => Some(ErrorClass::InputTooLarge),
+        "request_too_large" => Some(ErrorClass::InputTooLarge),
+        "max_output_tokens" => Some(ErrorClass::OutputLimit),
         _ => None,
     };
     let code = if error.is_empty() {
@@ -342,8 +366,10 @@ pub fn codex_error(error: &Value) -> AdapterError {
         .and_then(Value::as_u64)
         .and_then(|s| u16::try_from(s).ok());
     let code = format!("codex:{}", norm(name));
+    if status == Some(413) { return from_http_status(413, None); }
     if norm(name) == "usagelimitexceeded" {
-        let mut e = quota("codex", None);
+        let reset = error["message"].as_str().and_then(|s| quota_reset(s, SystemTime::now()));
+        let mut e = quota("codex", reset);
         e.http_status = status;
         return e;
     }
@@ -368,6 +394,10 @@ pub fn codex_error(error: &Value) -> AdapterError {
         }
     };
     e.http_status = e.http_status.or(status);
+    if e.class == ErrorClass::RateLimited && e.retry_after.is_none() {
+        e.retry_after = error["message"].as_str().and_then(|s| quota_reset(s, SystemTime::now()))
+            .map(|d| d.min(MAX_RETRY_AFTER));
+    }
     e
 }
 
@@ -525,6 +555,9 @@ pub fn classify_text(text: &str) -> AdapterError {
         }
         Some((class, code)) => {
             let mut e = classified(class, &code);
+            if class == ErrorClass::RateLimited {
+                e.retry_after = quota_reset(text, SystemTime::now()).map(|d| d.min(MAX_RETRY_AFTER));
+            }
             if let Some(s) = code.strip_prefix("http:").and_then(|s| s.parse().ok()) {
                 e.http_status = Some(s);
             }
@@ -585,6 +618,10 @@ impl StderrTail {
             }
             let exit = e.code.take().unwrap_or_default();
             e = classified(class, &format!("{exit}/{tail_code}"));
+            if class == ErrorClass::RateLimited {
+                let text: Vec<_> = self.buf.iter().copied().collect();
+                e.retry_after = quota_reset(&String::from_utf8_lossy(&text), SystemTime::now()).map(|d| d.min(MAX_RETRY_AFTER));
+            }
         }
         e
     }
@@ -652,6 +689,19 @@ mod tests {
         let error = tail.exit_error(Some(1));
         assert!(error.quota_exhausted());
         assert_eq!(error.retry_after, Some(Duration::from_secs(2 * 86_400)));
+    }
+
+    #[test]
+    fn compact_reset_hints_reach_the_scheduler() {
+        for (hint, seconds) in [
+            ("reset after 1h2m3s", 3723), ("RESETS IN 2H 10M", 7800),
+            ("try again in 3m20s", 200), ("retry after 45s", 45),
+        ] {
+            let after = Some(Duration::from_secs(seconds));
+            assert_eq!(classify_text(&format!("usage limit reached; {hint}")).retry_after, after);
+            assert_eq!(classify_text(&format!("HTTP 429; {hint}")).retry_after, after);
+            assert_eq!(codex_error(&json!({"codexErrorInfo":"usageLimitExceeded","message":hint})).retry_after, after);
+        }
     }
 
     #[test]

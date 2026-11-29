@@ -138,20 +138,28 @@ impl Calls {
 
     pub fn totals(&self, rows: &[ProgressRow]) -> (usize, usize) {
         let mut ids = HashSet::new();
-        let mut failures = 0;
+        let mut failed_calls = HashSet::new();
+        let mut other_failures = 0;
         for row in rows {
             if row.is_call() {
-                let mut failed_steps = 0;
+                let mut member_failed = false;
                 for (slot, _, state) in slots(row) {
                     let source = (row.seq, slot);
-                    ids.insert(*self.owner.get(&source).unwrap_or(&source));
-                    failed_steps += usize::from(failed_state(state));
+                    let owner = *self.owner.get(&source).unwrap_or(&source);
+                    ids.insert(owner);
+                    if failed_state(state) {
+                        failed_calls.insert(owner);
+                        member_failed = true;
+                    }
                 }
-                failures += failed_steps.max(usize::from(row.failed()));
+                if row.failed() && !member_failed {
+                    // Some batches report only an overall failure.
+                    failed_calls.insert((row.seq, 0));
+                }
             } else {
-                failures += usize::from(row.failed());
+                other_failures += usize::from(row.failed());
             }
         }
-        (ids.len(), failures)
+        (ids.len(), failed_calls.len() + other_failures)
     }
 }

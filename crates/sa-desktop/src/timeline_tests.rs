@@ -263,6 +263,54 @@ fn select_level(w: &mut Window, level: Level) {
 }
 
 #[test]
+fn open_timeline_replaces_a_tool_in_place_on_settlement_and_late_failure() {
+    let mut w = Window::new(false);
+    let mut s = snapshot();
+    let start = act(1, "tool", "running", "调用 Read");
+    s.cursor = start.seq;
+    s.events.push(start.clone());
+    w.show(s.clone(), true);
+    s.events.clear();
+    for (cursor, state) in [(2, "unknown"), (3, "failed")] {
+        let mut replacement = start.clone();
+        replacement.payload["state"] = json!(state);
+        s.cursor = cursor;
+        s.replaced_activity = vec![replacement];
+        if state == "failed" {
+            s.events.push(act(cursor, "tool", state, "Read 返回错误"));
+        }
+        w.show(s.clone(), false);
+        let v = w.ui.state().view.as_ref().unwrap();
+        let rows: Vec<_> = v.feed.items.iter().filter_map(|item| match item {
+            crate::feed::Item::Progress { rows, .. } => Some(rows),
+            _ => None,
+        }).flatten().collect();
+        assert_eq!(rows.len(), if state == "unknown" { 1 } else { 2 });
+        assert_eq!((rows[0].seq, rows[0].state.as_str()), (start.seq, state));
+    }
+}
+
+#[test]
+fn reopened_failed_start_and_receipt_count_as_one_failure() {
+    let mut s = snapshot();
+    let mut start = act(1, "tool", "failed", "Bash · 失败");
+    start.payload["callKey"] = json!("call-1");
+    let mut receipt = act(2, "tool", "failed", "Bash 返回错误");
+    receipt.payload["callKey"] = json!("call-1");
+    let mut unconfirmed = act(3, "tool", "failed", "Read · 失败");
+    unconfirmed.payload["callKey"] = json!("call-2");
+    s.events = vec![start, receipt, unconfirmed];
+    let feed = crate::feed::build(&s.ticket, &s.jobs, &s.events);
+    let rows = feed.items.iter().find_map(|item| match item {
+        crate::feed::Item::Progress { rows, .. } => Some(rows),
+        _ => None,
+    }).unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(feed.calls.totals(&rows[..2]), (1, 1));
+    assert_eq!(feed.calls.totals(rows), (2, 2));
+}
+
+#[test]
 fn failure_survives_collapsing_and_all_four_levels() {
     let mut w = Window::new(false);
     let mut s = snapshot();

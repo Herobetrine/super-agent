@@ -13,6 +13,58 @@ fn tool(n: usize) -> Value {
 }
 
 #[test]
+fn successful_turn_leaves_tool_unconfirmed_until_its_late_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut reader = Store::open(dir.path()).unwrap();
+    let conn = writer(dir.path());
+    let job = create_ticket(&conn, &dir.path().to_string_lossy(), "fixture", "claude");
+    let start = log(&conn, job, "native", &tool(1));
+    log(&conn, job, "reply", &json!({"text":"done"}));
+    log(&conn, job, "turn.ended", &json!({"outcome":"completed","thread_disposition":"reusable"}));
+    let snapshot = reader.snapshot(job.ticket, 0).unwrap();
+    let pending = snapshot.events.iter().find(|row| row.seq == start).unwrap();
+    assert_eq!(pending.payload["state"], "unknown");
+    assert!(pending.payload["label"].as_str().unwrap().contains("待确认"));
+
+    log(&conn, job, "native", &json!({"type":"user","message":{"content":[
+        {"type":"tool_result","tool_use_id":"u-1","is_error":true,"content":"failed"}
+    ]}}));
+    let snapshot = reader.snapshot(job.ticket, 0).unwrap();
+    let resolved = snapshot.events.iter().find(|row| row.seq == start).unwrap();
+    assert_eq!(resolved.payload["state"], "failed");
+}
+
+#[test]
+fn incremental_snapshot_revises_the_same_tool_at_turn_end_and_late_receipt() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut reader = Store::open(dir.path()).unwrap();
+    let conn = writer(dir.path());
+    let job = create_ticket(&conn, "C:/proj", "fixture", "claude");
+    let start = log(&conn, job, "native", &tool(1));
+    let open = reader.snapshot(job.ticket, 0).unwrap();
+    assert_eq!(open.cursor, start);
+    assert_eq!(open.events.last().unwrap().payload["state"], "running");
+
+    let end = log(&conn, job, "turn.ended", &json!({"outcome":"completed"}));
+    let settled = reader.snapshot(job.ticket, open.cursor).unwrap();
+    assert_eq!(settled.cursor, end);
+    assert!(settled.events.is_empty());
+    let [replacement] = &settled.replaced_activity[..] else { panic!("expected the open tool") };
+    assert_eq!(replacement.seq, start);
+    assert_eq!(replacement.payload["state"], "unknown");
+
+    let receipt = log(&conn, job, "native", &json!({"type":"user","message":{"content":[
+        {"type":"tool_result","tool_use_id":"u-1","is_error":true,"content":"failed"}
+    ]}}));
+    let late = reader.snapshot(job.ticket, settled.cursor).unwrap();
+    let [replacement] = &late.replaced_activity[..] else { panic!("expected the same tool") };
+    assert_eq!(replacement.seq, start);
+    assert_eq!(replacement.payload["state"], "failed");
+    assert_eq!(late.events.last().unwrap().seq, receipt);
+    assert!(reader.snapshot(job.ticket, late.cursor).unwrap().replaced_activity.is_empty());
+}
+
+#[test]
 fn platform_mcp_start_and_result_share_a_journal_identity_across_snapshots() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = Store::open(dir.path()).unwrap();
@@ -44,6 +96,34 @@ fn platform_mcp_start_and_result_share_a_journal_identity_across_snapshots() {
         Some(key)
     );
     assert!(receipt.payload.get("result").is_none());
+}
+
+#[test]
+fn late_mcp_receipt_resolves_only_the_matching_unconfirmed_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
+    let conn = writer(dir.path());
+    let job = create_ticket(&conn, "C:/proj", "MCP", "codex");
+    let other = log(&conn, job, "mcp.started", &json!({"id":"call-1"}));
+    // An id is opaque text, even if it happens to look like a JSON object.
+    let id = r#"{"id":"call-1"}"#;
+    let start = log(&conn, job, "mcp.started", &json!({"id":id}));
+    log(&conn, job, "turn.ended", &json!({"outcome":"completed","thread_disposition":"reusable"}));
+    let ended = store.snapshot(job.ticket, 0).unwrap();
+    for seq in [other, start] {
+        let row = ended.events.iter().find(|e| e.seq == seq).unwrap();
+        assert_eq!(row.payload["state"], "unknown");
+    }
+
+    let result = log(&conn, job, "mcp.result", &json!({"id":id,"state":"error","result":"PRIVATE"}));
+    let updated = store.snapshot(job.ticket, 0).unwrap();
+    let payload = |seq| &updated.events.iter().find(|e| e.seq == seq).unwrap().payload;
+    assert_eq!(payload(other)["state"], "unknown");
+    assert_eq!(payload(start)["state"], "failed");
+    assert_eq!(payload(result)["id"], id);
+    assert_eq!(payload(start)["callKey"].as_str(), sa_store::mcp_call_key(id).as_deref());
+    assert_ne!(payload(other)["callKey"], payload(start)["callKey"]);
+    assert!(payload(result).get("result").is_none());
 }
 
 #[test]

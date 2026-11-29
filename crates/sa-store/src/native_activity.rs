@@ -374,6 +374,7 @@ pub(crate) struct NativeState {
     ambient: HashSet<Key>,
     seq: i64,
     latest: Option<LatestActivity>,
+    latest_seq: i64,
 }
 
 struct Ctx {
@@ -389,6 +390,12 @@ impl Ctx {
 }
 
 impl NativeState {
+    pub(crate) fn update_tool_label(&mut self, seq: i64, label: &str) {
+        if self.latest_seq == seq && let Some(latest) = &mut self.latest {
+            latest.label = label.to_owned();
+        }
+    }
+
     /// `createActivity()`
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn new() -> Self {
@@ -654,6 +661,7 @@ impl NativeState {
                 }
             }
         }
+        self.latest_seq = row.seq;
         self.latest = Some(LatestActivity {
             job: row.job.unwrap_or(0),
             turn: row.turn.unwrap_or(0),

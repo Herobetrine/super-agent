@@ -313,9 +313,11 @@ async fn failed_request_does_not_consume_incremental_updates() {
             if attempt == 1 {
                 assert_eq!(c.packet["user_updates"], json!(["must replay"]));
                 assert_eq!(c.packet["context_delivery"]["array_modes"]["project_knowledge"]["mode"], "upsert");
-                return Err(AdapterError::new(ErrorClass::Protocol, "fixture failure"));
+                // The rejected request leaves the native session and its delivery baseline intact.
+                return Err(AdapterError::new(ErrorClass::Permission, "fixture request denied"));
             }
             if attempt == 2 {
+                assert!(c.req.session_id.is_some());
                 assert_eq!(c.packet["user_updates"], json!(["must replay"]));
                 assert_eq!(c.packet["context_delivery"]["array_modes"]["project_knowledge"]["mode"], "upsert");
             }
@@ -339,6 +341,44 @@ async fn failed_request_does_not_consume_incremental_updates() {
     assert_eq!(attempts.len(), 2);
     assert_eq!(attempts[0], attempts[1]);
     assert!(attempts[1].as_array().unwrap().iter().any(|entry| entry["body"] == "must replay knowledge"));
+    fx.engine.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn protocol_failure_replays_undelivered_updates_in_a_fresh_session() {
+    let attempts = AtomicUsize::new(0);
+    let fx = Fx::new(script(move |c| {
+        let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+        async move {
+            match attempt {
+                0 => Ok("previous reply".into()),
+                1 => {
+                    assert!(c.req.session_id.is_some());
+                    assert_eq!(c.packet["context_delivery"]["mode"], "delta");
+                    Err(AdapterError::new(ErrorClass::Protocol, "fixture corrupt frame"))
+                }
+                2 => {
+                    assert!(c.req.session_id.is_none());
+                    assert!(c.packet.get("context_delivery").is_none());
+                    assert_eq!(c.packet["goal"], "original ticket goal");
+                    assert_eq!(c.packet["user_updates"], json!(["must replay"]));
+                    Ok("success".into())
+                }
+                _ => panic!("unexpected adapter call {attempt}"),
+            }
+        }
+    }), t1_catalog());
+    let mut params = fx.params().profile("full");
+    params.goal = "original ticket goal".into();
+    let ticket = fx.begin(params).await;
+    fx.finish(ticket, "done").await;
+    fx.engine.follow(ticket, "must replay", false).unwrap();
+    fx.finish(ticket, "failed").await;
+    assert_eq!(fx.int("SELECT count(*) FROM events WHERE kind='context.delivered'"), 1);
+    let root = fx.engine.root(ticket).unwrap()["id"].as_i64().unwrap();
+    fx.engine.retry(root).unwrap();
+    fx.finish(ticket, "done").await;
+    assert_eq!(fx.int("SELECT count(*) FROM events WHERE kind='context.delivered'"), 2);
     fx.engine.close().await;
 }
 
@@ -613,11 +653,13 @@ async fn compacting_deduplicates_only_within_admission_and_invalidates_new_recov
                 c.emit("native", json!({"type":"system","subtype":"status","status":"compacting"}));
                 c.emit("native", json!({"type":"system","subtype":"status","status":"compacting"}));
             } else if c.turn() == 2 {
+                assert!(c.req.session_id.is_some());
                 assert_eq!(c.packet["context_delivery"]["mode"], "recovery");
                 c.emit("native", json!({"type":"system","subtype":"status","status":"compacting"}));
                 c.emit("native", json!({"type":"system","subtype":"status","status":"compacting"}));
                 if count.fetch_add(1, Ordering::SeqCst) == 0 {
-                    return Err(AdapterError::new(ErrorClass::Protocol, "fixture recovery failure"));
+                    // Retry recovery on the same compacted session after a per-request denial.
+                    return Err(AdapterError::new(ErrorClass::Permission, "fixture recovery request denied"));
                 }
             } else if c.turn() == 3 {
                 assert_eq!(c.packet["context_delivery"]["mode"], "recovery");

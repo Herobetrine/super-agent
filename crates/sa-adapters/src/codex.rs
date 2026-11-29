@@ -58,6 +58,30 @@ struct Policy {
     sandbox: &'static str,
     review: &'static str,
     native: bool,
+    opt_out_diff: bool,
+    granular: bool,
+}
+
+impl Policy {
+    fn wire_review(&self) -> Value {
+        if self.native && self.granular {
+            json!({"granular":{"sandbox_approval":false,"rules":false,"mcp_elicitations":true,
+                "request_permissions":false,"skill_approval":false}})
+        } else {
+            json!(self.review)
+        }
+    }
+
+    fn confirms_review(&self, value: &Value) -> bool {
+        if !self.native || !self.granular { return value.as_str() == Some(self.review); }
+        let mut actual = value.clone();
+        if let Some(fields) = actual.get_mut("granular").and_then(Value::as_object_mut) {
+            for optional in ["request_permissions", "skill_approval"] {
+                fields.entry(optional).or_insert(json!(false));
+            }
+        }
+        actual == self.wire_review()
+    }
 }
 
 /// `policy(profile, writable, approve)` (CX:4-20).
@@ -76,6 +100,8 @@ fn policy(profile: &str, writable: bool) -> Result<Policy, AdapterError> {
             sandbox: "danger-full-access",
             review: "never",
             native: true,
+            opt_out_diff: false,
+            granular: false,
         });
     }
     if profile == "readonly" && writable {
@@ -90,6 +116,8 @@ fn policy(profile: &str, writable: bool) -> Result<Policy, AdapterError> {
         },
         review: if interactive { "on-request" } else { "never" },
         native: false,
+        opt_out_diff: false,
+        granular: false,
     })
 }
 
@@ -382,13 +410,16 @@ async fn run_selected(
     cancel: CancellationToken,
     d: Discovery,
     s: sa_engine::adapter::Route,
-    perm: Policy,
+    mut perm: Policy,
     discovery: DiscoveryTiming,
 ) -> Result<RunOutcome, AdapterError> {
     let exe = d
         .exe
         .clone()
         .ok_or_else(|| route_gone("本机未安装所选原生执行端"))?;
+    let info = crate::compatibility::detect_with_cancel("codex", &sys, Some(&exe), &cancel).await;
+    perm.granular = info["features"]["granularApproval"] == true;
+    perm.opt_out_diff = info["features"]["optOutNotificationMethods"] == true;
     let (mut args, settings) = match custom::lookup(&d.catalog, &customs, &s.provider) {
         // `-c` overrides name the key variable; Codex reads the key itself.
         Some(p) => custom::codex_routing(p, d.profile.is_some()),
@@ -588,12 +619,16 @@ impl Turn {
         let mut cancelling = false;
         let mut poll = tokio::time::interval(STEER_POLL);
         poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut capabilities = json!({"experimentalApi": self.perm.review == "on-request"});
+        if self.perm.opt_out_diff {
+            capabilities["optOutNotificationMethods"] = json!(["turn/diff/updated"]);
+        }
         self.send(json!({
             "id": 1,
             "method": "initialize",
             "params": {
                 "clientInfo": {"name": "superagent_local", "title": "Super Agent", "version": "1.0"},
-                "capabilities": {"experimentalApi": self.perm.review == "on-request"}
+                "capabilities": capabilities
             }
         }));
         loop {
@@ -734,7 +769,7 @@ impl Turn {
                 let mut opts = json!({
                     "cwd": self.cwd,
                     "sandbox": self.perm.sandbox,
-                    "approvalPolicy": self.perm.review,
+                    "approvalPolicy": self.perm.wire_review(),
                     "model": self.model,
                     "modelProvider": self.provider,
                 });
@@ -760,7 +795,7 @@ impl Turn {
                 let r = &event["result"];
                 let reviewed = self.perm.review == "on-request";
                 if r["sandbox"]["type"].as_str() != Some(policy_type(self.perm.sandbox))
-                    || r["approvalPolicy"].as_str() != Some(self.perm.review)
+                    || !self.perm.confirms_review(&r["approvalPolicy"])
                     || (reviewed
                         && (r["approvalsReviewer"] != json!("user")
                             || r["sandbox"]["networkAccess"] != json!(false)

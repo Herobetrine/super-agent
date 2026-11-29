@@ -32,7 +32,10 @@ const PROMPT: &str = "Inspect fixture.txt.";
 const IN_PROGRESS: &str = "Replay in progress.";
 const LIMIT: Duration = Duration::from_secs(20);
 
-struct Host;
+#[derive(Default)]
+struct Host {
+    steer: bool,
+}
 
 impl TurnHost for Host {
     fn approve(&self, _: Value) -> BoxFuture<'static, bool> {
@@ -40,7 +43,7 @@ impl TurnHost for Host {
     }
 
     fn pending_notes(&self) -> Vec<Value> {
-        vec![]
+        if self.steer { vec![json!({"seq":1,"body":"follow up"})] } else { vec![] }
     }
 
     fn accept_notes(&self, _: &[i64]) {}
@@ -274,7 +277,7 @@ async fn replay_route(fixture: &ReplayFixture, scenario: &str, warm: bool, route
         images: vec![],
         cwd: root.to_owned(),
         route,
-        profile: "full".into(),
+        profile: if scenario == "options" && matches!(harness, Harness::Codex) { "auto" } else { "full" }.into(),
         writable: true,
         session_id: (scenario == "resume").then(|| harness.session().into()),
         // A full-access bus grant selects agy's native ACP transport for text.
@@ -285,7 +288,7 @@ async fn replay_route(fixture: &ReplayFixture, scenario: &str, warm: bool, route
     };
     let cancel = CancellationToken::new();
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let run = fixture.adapter.run(req, Arc::new(Host), tx, cancel.clone());
+    let run = fixture.adapter.run(req, Arc::new(Host { steer: scenario == "segments" }), tx, cancel.clone());
     let mut events = Vec::new();
     let result = timeout(LIMIT, async {
         tokio::pin!(run);
@@ -331,7 +334,8 @@ async fn replay_route(fixture: &ReplayFixture, scenario: &str, warm: bool, route
     } else {
         harness.cold_probes()
     };
-    let expected_receipt = format!("{expected_probes}{expected_frames}");
+    let version_probe = if matches!(harness, Harness::Codex) { "probe:codex-version\n" } else { "" };
+    let expected_receipt = format!("{expected_probes}{version_probe}{expected_frames}");
     let actual_receipt = fs::read_to_string(receipt)
         .unwrap_or_default()
         .replace("\r\n", "\n");
@@ -362,6 +366,16 @@ async fn replay_route(fixture: &ReplayFixture, scenario: &str, warm: bool, route
     }
 
     Replay { result, events }
+}
+
+#[tokio::test]
+async fn codex_legacy_handshake() {
+    let mut fixture = replay_fixture(Harness::Codex, false).await;
+    fixture.sys.set("SA_REPLAY_CODEX_VERSION", "0.100.0");
+    fixture.adapter = fixture.harness.adapter(fixture.sys.clone());
+    replay_turn(&fixture, "legacy", false).await.assert_success(
+        Harness::Codex, "Codex fixture result.\n", "command-1", "ok",
+    );
 }
 
 #[tokio::test]
@@ -549,6 +563,34 @@ async fn codex_cancel() {
         ErrorClass::Cancelled
     );
     replay.assert_session(harness);
+}
+
+#[tokio::test]
+async fn claude_steered_segments_reach_the_usage_projection() {
+    use sa_engine::db::{Db, Who};
+    let harness = Harness::Claude;
+    let replay = replay(harness, "segments").await;
+    replay.assert_success(harness, "Claude fixture result.\n", "tool-1", "ok");
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(dir.path()).unwrap();
+    let ticket = db.tx(|q| {
+        let ticket = q.insert("INSERT INTO tickets(goal,cwd,writes,lead,created,claude_route,agent_routes,follow_config,permission_profile,allow_lead_routing)
+            VALUES('fixture','.',1,'claude',0,'user','{}',1,'full',1)", &[])?;
+        let id = q.insert("INSERT INTO jobs(ticket,sender,agent,body,writing,depth,state) VALUES(?,'user','claude','fixture',1,0,'done')", &[&ticket])?;
+        let who = Who { ticket, id, turn: 1 };
+        q.log(who, "turn.admitted", &json!({}))?;
+        for ev in &replay.events {
+            if let AdapterEvent::Journal { kind, data } = ev { q.log(who, kind, data)?; }
+        }
+        q.log(who, "reply", &json!({"text":"Claude fixture result.\n"}))?;
+        Ok(ticket)
+    }).unwrap();
+    let snap = sa_store::Store::open_read_only(dir.path()).unwrap().snapshot(ticket, 0).unwrap();
+    let tokens = snap.usage.totals;
+    assert_eq!(tokens.input_tokens, Some(31)); // 3 + 10 uncached, 15 read and 3 written
+    assert_eq!(tokens.output_tokens, Some(9));
+    assert_eq!(tokens.cache_read_input_tokens, Some(15));
+    assert_eq!(tokens.cache_creation_input_tokens, Some(3));
 }
 
 #[tokio::test]
