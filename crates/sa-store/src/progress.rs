@@ -233,23 +233,19 @@ pub(crate) struct Entry {
 // Claude start with other calls. Keep only positions in the projection.
 type OpenTools = HashMap<String, Vec<(i64, usize)>>;
 
-fn tool_ids(row: &ScanRow) -> Vec<Option<String>> {
-    let v: serde_json::Value = row.payload.as_deref().and_then(|p| serde_json::from_str(p).ok()).unwrap_or_default();
-    if row.kind.starts_with("mcp.") {
-        return vec![v["id"].as_str().map(|id| format!("mcp:{id}"))];
+fn tool_keys(row: &ScanRow, item: &Activity) -> Vec<Option<String>> {
+    if let Some(steps) = &item.steps {
+        return steps.iter().map(|step| step.call_key.clone()).collect();
     }
-    if let Some(blocks) = v["message"]["content"].as_array() {
-        let ids: Vec<_> = blocks.iter().filter_map(|b| {
-            let key = match b["type"].as_str()? { "tool_use" => "id", "tool_result" => "tool_use_id", _ => return None };
-            Some(b[key].as_str().map(str::to_owned))
-        }).collect();
-        if !ids.is_empty() { return ids; }
-    }
-    let step = &v["step_update"];
-    let id = [&v["params"]["item"]["id"], &v["callId"], &v["tool_use_id"],
-        &step["step_id"], &step["id"], &step["tool_call_id"], &step["tool_name"]]
-        .into_iter().find_map(serde_json::Value::as_str);
-    vec![id.map(str::to_owned)]
+    let key = item.call_key.clone().or_else(|| {
+        // Older Antigravity steps only reported the tool name. Keep their
+        // projection fallback private; the timeline treats them as unkeyed.
+        if row.kind != "native" { return None; }
+        let event: serde_json::Value = serde_json::from_str(row.payload.as_deref()?).ok()?;
+        let name = event["step_update"]["tool_name"].as_str()?;
+        Some(format!("legacy-agy:{name}"))
+    });
+    vec![key]
 }
 
 /// Raw row fetched by the progress scan.
@@ -284,7 +280,7 @@ impl Entry {
 
     fn track_tools(&mut self, row: &ScanRow, item: &Activity) {
         let scope = (row.job, row.turn);
-        for (index, id) in tool_ids(row).into_iter().enumerate() {
+        for (index, id) in tool_keys(row, item).into_iter().enumerate() {
             if item.state == "running" {
                 let key = id.map_or_else(|| format!("row:{}:{index}", row.seq), |id| format!("call:{id}"));
                 self.open_tools.entry(scope).or_default().entry(key).or_default().push((row.seq,index));
@@ -344,7 +340,11 @@ impl Entry {
                 })
             })
         };
-        if let Some(item) = item {
+        if let Some(mut item) = item {
+            if matches!(row.kind.as_str(), "mcp.started" | "mcp.result") {
+                // Both MCP phases carry only the raw text id in PROGRESS_SCAN.
+                item.call_key = row.payload.as_deref().and_then(crate::mcp_call_key);
+            }
             if item.category == "tool" { self.track_tools(&row, &item); }
             let visible_original = VISIBLE.contains(&row.kind.as_str());
             if !visible_original {

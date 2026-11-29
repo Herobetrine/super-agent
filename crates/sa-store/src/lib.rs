@@ -1,6 +1,7 @@
 //! Super Agent ticket journal (SQLite) access.
 
 mod activity;
+pub use activity::mcp_call_key;
 pub mod catalog_cache;
 mod feed;
 mod follow_queue;

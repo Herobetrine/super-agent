@@ -35,6 +35,68 @@ fn successful_turn_leaves_tool_unconfirmed_until_its_late_result() {
 }
 
 #[test]
+fn platform_mcp_start_and_result_share_a_journal_identity_across_snapshots() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
+    let conn = writer(dir.path());
+    let job = create_ticket(&conn, "C:/proj", "MCP", "codex");
+    let id = "call-1";
+    let start = log(
+        &conn,
+        job,
+        "mcp.started",
+        &json!({"id":id,"server":"s","tool":"t"}),
+    );
+    let first = store.snapshot(job.ticket, 0).unwrap();
+    let activity = first.events.iter().find(|e| e.seq == start).unwrap();
+    assert_eq!(activity.kind, "activity");
+    let key = activity.payload["callKey"].as_str().unwrap();
+    let result = log(
+        &conn,
+        job,
+        "mcp.result",
+        &json!({"id":id,"state":"done","result":"PRIVATE"}),
+    );
+    let next = store.snapshot(job.ticket, first.cursor).unwrap();
+    let receipt = next.events.iter().find(|e| e.seq == result).unwrap();
+    assert_eq!(receipt.kind, "mcp.result");
+    assert_eq!(receipt.payload["id"], id);
+    assert_eq!(
+        sa_store::mcp_call_key(receipt.payload["id"].as_str().unwrap()).as_deref(),
+        Some(key)
+    );
+    assert!(receipt.payload.get("result").is_none());
+}
+
+#[test]
+fn late_mcp_receipt_resolves_only_the_matching_unconfirmed_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
+    let conn = writer(dir.path());
+    let job = create_ticket(&conn, "C:/proj", "MCP", "codex");
+    let other = log(&conn, job, "mcp.started", &json!({"id":"call-1"}));
+    // An id is opaque text, even if it happens to look like a JSON object.
+    let id = r#"{"id":"call-1"}"#;
+    let start = log(&conn, job, "mcp.started", &json!({"id":id}));
+    log(&conn, job, "turn.ended", &json!({"outcome":"completed","thread_disposition":"reusable"}));
+    let ended = store.snapshot(job.ticket, 0).unwrap();
+    for seq in [other, start] {
+        let row = ended.events.iter().find(|e| e.seq == seq).unwrap();
+        assert_eq!(row.payload["state"], "unknown");
+    }
+
+    let result = log(&conn, job, "mcp.result", &json!({"id":id,"state":"error","result":"PRIVATE"}));
+    let updated = store.snapshot(job.ticket, 0).unwrap();
+    let payload = |seq| &updated.events.iter().find(|e| e.seq == seq).unwrap().payload;
+    assert_eq!(payload(other)["state"], "unknown");
+    assert_eq!(payload(start)["state"], "failed");
+    assert_eq!(payload(result)["id"], id);
+    assert_eq!(payload(start)["callKey"].as_str(), sa_store::mcp_call_key(id).as_deref());
+    assert_ne!(payload(other)["callKey"], payload(start)["callKey"]);
+    assert!(payload(result).get("result").is_none());
+}
+
+#[test]
 fn activity_pages_backfill_prior_turns_and_merge_live_receipts_without_gaps() {
     let dir = tempfile::tempdir().unwrap();
     let _studio = Store::open(dir.path()).unwrap();

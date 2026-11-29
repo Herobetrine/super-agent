@@ -6,7 +6,7 @@
 //! outputs, thinking text and summaries never reach an item or a task.
 
 use crate::activity::{
-    Activity, JS_SPACE_CLASS, Step, get, get_str, is_true, js_len, js_space, safe_integer, truthy,
+    Activity, JS_SPACE_CLASS, Step, call_key, get, get_str, is_true, js_len, js_space, safe_integer, truthy,
 };
 use crate::harness_activity::harness_activity;
 use crate::model::{LatestActivity, NativeActivity, NativeTask};
@@ -233,11 +233,15 @@ fn tool_activity(e: &Value, blocks: &[&Value], lookup: Option<Lookup>) -> Activi
         "completed"
     };
     let mut item = Activity::new(label + &count, "tool", state).with_tool(tool);
-    if blocks.len() > 1 {
+    let key_of = |b: &Value| call_key(b.get(if started { "id" } else { "tool_use_id" }));
+    if blocks.len() == 1 {
+        item.call_key = key_of(blocks[0]);
+    } else {
         item.steps = Some(
             blocks
                 .iter()
                 .map(|b| Step {
+                    call_key: key_of(b),
                     tool: name_of(b),
                     state: if started {
                         "running"
@@ -304,7 +308,9 @@ fn classify(e: &Value, blocks: &[&Value], lookup: Option<Lookup>) -> Option<Acti
         } else {
             format!("{tool} 执行中")
         };
-        return Some(Activity::new(label, "tool", "running").with_tool(tool));
+        let mut item = Activity::new(label, "tool", "running").with_tool(tool);
+        item.call_key = call_key(get(ev, "tool_use_id"));
+        return Some(item);
     }
     if kind == Some("result")
         && (matches!(get(ev, "is_error"), Some(Value::Bool(_)))
@@ -733,6 +739,20 @@ mod tests {
         }
         v
     }
+    #[test]
+    fn batch_call_keys_follow_the_members_when_receipts_reverse() {
+        let mut state = NativeState::default();
+        let starts = tool("assistant", json!([command(), merge(&command(), json!({"id":"cmd-2"}))]), None);
+        let ends = tool("user", json!([merge(&result(), json!({"tool_use_id":"cmd-2"})), result()]), None);
+        let starts = apply(&mut state, row(1, starts)).unwrap().to_value();
+        let ends = apply(&mut state, row(2, ends)).unwrap().to_value();
+        let first = &starts["steps"][0]["callKey"];
+        let second = &starts["steps"][1]["callKey"];
+        assert!(first.is_string() && second.is_string() && first != second);
+        assert_eq!(first, &ends["steps"][1]["callKey"]);
+        assert_eq!(second, &ends["steps"][0]["callKey"]);
+    }
+
     fn command() -> Value {
         json!({"type":"tool_use","name":"Bash","id":"cmd-1","input":{"command":"PRIVATE"}})
     }
