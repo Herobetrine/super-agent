@@ -1,6 +1,11 @@
 //! Journal schema from `runtime/engine-schema.cjs`, with the folded-feed
 //! index and the studio tables used by the Rust control room.
 
+pub const QUESTIONS: &str = "CREATE TABLE IF NOT EXISTS questions(id INTEGER PRIMARY KEY,ticket INTEGER NOT NULL,job INTEGER NOT NULL,
+  turn INTEGER NOT NULL,msgkey TEXT NOT NULL,question TEXT NOT NULL,options TEXT NOT NULL DEFAULT '[]',
+  fallback TEXT,origin TEXT NOT NULL DEFAULT 'agent',state TEXT NOT NULL DEFAULT 'pending',
+  parked INTEGER NOT NULL DEFAULT 0,answer TEXT,asked REAL NOT NULL,closed REAL);";
+
 pub(crate) const SCHEMA: &str = r#"CREATE TABLE IF NOT EXISTS tickets(
   id INTEGER PRIMARY KEY, goal TEXT NOT NULL, cwd TEXT NOT NULL,
   writes INTEGER NOT NULL, lead TEXT NOT NULL, created REAL NOT NULL,

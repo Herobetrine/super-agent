@@ -1,6 +1,9 @@
 //! Central column: banners, the autonomy strip, the feed, and — docked above
 //! the input — one line saying who is working right now.
 
+#[path = "question_cards.rs"]
+pub(crate) mod question_cards;
+
 use crate::app::App;
 use crate::feed::{self, Control, ControlKind, Item, LineKind, ProgressRow, Tone};
 use crate::labels::{self, activity_state, activity_time, agent_name, stamp};
@@ -60,6 +63,7 @@ struct QuestionDraft {
     pending: bool,
     answered: bool,
     ime_active: bool,
+    failed_submit: bool,
 }
 
 pub fn answer_finished(ctx: &egui::Context, question: i64, ok: bool) {
@@ -68,6 +72,7 @@ pub fn answer_finished(ctx: &egui::Context, question: i64, ok: bool) {
         let mut draft = data.get_temp::<QuestionDraft>(id).unwrap_or_default();
         draft.pending = false;
         draft.answered = ok;
+        draft.failed_submit = !ok;
         data.insert_temp(id, draft);
     });
 }
@@ -202,22 +207,40 @@ impl App {
     }
 
     fn question_cards(&mut self, ui: &mut Ui, snap: &Snapshot) {
-        if snap.questions.is_empty() {
+        let routes = self.view.as_ref().map(|v| &v.question_cards);
+        if snap.questions.is_empty() && routes.is_none_or(|r| r.is_empty()) {
             return;
         }
         let pal = self.pal.clone();
         let writable = self.writable() && !self.opts.demo;
-        let mut questions: Vec<_> = snap.questions.iter().collect();
-        questions.sort_by(|a, b| a.asked.total_cmp(&b.asked).then(a.id.cmp(&b.id)));
         let mut action = None;
         egui::ScrollArea::vertical()
             .id_salt(("questions", snap.ticket.id))
             .max_height((ui.available_height() * 0.45).clamp(140.0, 260.0))
             .show(ui, |ui| {
-                for q in questions {
+                for row in question_cards::ordered(&snap.questions, routes) {
+                    let q = match row {
+                        question_cards::Row::Pending(q) => q,
+                        question_cards::Row::Closed(id, card) => {
+                            widgets::callout(pal.neutral).show(ui, |ui| {
+                                ui.label(&card.status);
+                                ui.label(&card.question);
+                                if !card.line.is_empty() { ui.label(&card.line); }
+                                let draft = ui.ctx().data(|data| data.get_temp::<QuestionDraft>(egui::Id::new(("question-answer", id))));
+                                if card.answered_by_holder && draft.is_some_and(|d| d.failed_submit) {
+                                    ui.label(format!("{}已先回答，你的回答未发送", card.holder));
+                                }
+                            });
+                            continue;
+                        }
+                    };
+                    let card = routes.and_then(|r| r.get(&q.id));
+                    let held = card.is_some_and(|c| c.held);
                     let id = egui::Id::new(("question-answer", q.id));
                     let mut draft = ui.ctx().data_mut(|data| data.get_temp::<QuestionDraft>(id).unwrap_or_default());
-                    let who = if q.origin == "platform" {
+                    let who = if let Some(card) = card {
+                        card.status.clone()
+                    } else if q.origin == "platform" {
                         "平台已暂停这项工作".to_owned()
                     } else if let Some(job) = snap.jobs.iter().find(|job| job.id == q.job) {
                         if job.parent.is_none() {
@@ -228,8 +251,9 @@ impl App {
                     } else {
                         format!("协作者 #{} 想请你决定", q.job)
                     };
-                    widgets::callout(pal.warn).show(ui, |ui| {
+                    widgets::callout(if held { pal.neutral } else { pal.warn }).show(ui, |ui| {
                         ui.set_width(ui.available_width());
+                        if let Some(card) = card { ui.label(&card.line); }
                         ui.label(RichText::new(who).font(theme::strong(theme::UI)).color(pal.ink));
                         ui.add(Label::new(RichText::new(&q.question).font(theme::body(theme::UI)).color(pal.ink)).wrap().selectable(true));
                         if writable {
@@ -255,7 +279,11 @@ impl App {
                                     let enter = keyboard_ready && (response.has_focus() || response.lost_focus())
                                         && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
                                     let can_answer = ui.is_enabled() && !draft.body.trim().is_empty();
-                                    let clicked = widgets::primary_button(ui, "", "回答", &pal, can_answer).clicked();
+                                    let clicked = if held {
+                                        ui.add_enabled_ui(can_answer, |ui| widgets::outline_button(ui, "", "直接回答", &pal).clicked()).inner
+                                    } else {
+                                        widgets::primary_button(ui, "", "回答", &pal, can_answer).clicked()
+                                    };
                                     if (enter || clicked) && !draft.body.trim().is_empty() {
                                         action = Some(crate::host::Action::Answer { question: q.id, body: draft.body.trim().to_owned() });
                                     }
@@ -1645,7 +1673,7 @@ fn line(
         LineKind::Note => icon::CHAT_TEXT,
         LineKind::Tool => icon::WRENCH,
         LineKind::Decision => icon::SHIELD_CHECK,
-        LineKind::Auto | LineKind::Question | LineKind::Stalled => icon::SPARKLE,
+        LineKind::Auto | LineKind::Question | LineKind::Stalled | LineKind::Detailed => icon::SPARKLE,
         LineKind::Retry | LineKind::Interrupted => icon::ARROWS_CLOCKWISE,
     };
     p.text(

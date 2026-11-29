@@ -11,6 +11,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub trait DataSource {
+    fn question_cards(&self, _ticket: i64) -> Result<crate::conversation::question_cards::Cards> {
+        Ok(Default::default())
+    }
+
     /// Short description shown in the sidebar footer.
     fn label(&self) -> String;
     /// Sidebar history, newest first.
@@ -85,7 +89,49 @@ impl DataSource for StoreSource {
         self.store.jobs_page(ticket, before)
     }
 
+    fn question_cards(&self, ticket: i64) -> Result<crate::conversation::question_cards::Cards> {
+        crate::conversation::question_cards::read(&self.store, ticket)
+    }
+
     fn version(&mut self) -> Option<i64> {
         self.store.data_version().ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn routed_decisions_and_stream_start_survive_a_long_stream() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = sa_store::journal::open_journal(dir.path()).unwrap();
+        db.execute_batch(
+            "INSERT INTO tickets(id,goal,cwd,writes,lead,created) VALUES(1,'g','.',0,'codex',0);
+            INSERT INTO jobs(id,ticket,parent,agent,body,writing,depth,turn,state) VALUES
+            (1,1,NULL,'codex','root',0,0,2,'running'),(2,1,1,'claude','peer',0,1,1,'done');
+            INSERT INTO events(ts,ticket,job,turn,kind,payload,sha256) VALUES
+            (0,1,1,1,'user','\"history\"',''),(0,1,2,1,'answer.rejected','{}',''),
+            (0,1,2,1,'job.cancelled','{}',''),(0,1,2,1,'question.escalated','{}',''),
+            (0,1,1,2,'turn.admitted','{}','');
+            WITH RECURSIVE parts(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM parts WHERE i<220)
+            INSERT INTO events(ts,ticket,job,turn,kind,payload,sha256)
+            SELECT 0,1,1,2,'delta',json_quote('fragment-'||i),'' FROM parts;",
+        )
+        .unwrap();
+        let mut source = StoreSource::open(dir.path()).unwrap();
+        for after in [0, 1] {
+            let snap = source.snapshot(1, after).unwrap();
+            if after == 0 {
+                assert!(snap.events.iter().any(|e| e.kind == "user"));
+            }
+            for kind in ["answer.rejected", "job.cancelled", "question.escalated"] {
+                assert!(snap.events.iter().any(|e| e.kind == kind));
+            }
+            let parts: Vec<_> = snap.events.iter().filter(|e| e.kind == "delta").collect();
+            assert_eq!(parts.len(), 220);
+            assert_eq!(parts[0].payload, "fragment-1");
+            assert_eq!(parts[219].payload, "fragment-220");
+            assert_eq!(snap.cursor, parts[219].seq);
+        }
     }
 }

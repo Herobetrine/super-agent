@@ -36,10 +36,6 @@ CREATE TABLE IF NOT EXISTS quota_windows(agent TEXT NOT NULL,provider TEXT NOT N
 CREATE TABLE IF NOT EXISTS job_failovers(original INTEGER PRIMARY KEY,replacement INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS job_failovers_replacement ON job_failovers(replacement);
 CREATE TABLE IF NOT EXISTS job_outcomes(job INTEGER PRIMARY KEY,turn INTEGER NOT NULL,payload TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS questions(id INTEGER PRIMARY KEY,ticket INTEGER NOT NULL,job INTEGER NOT NULL,
-  turn INTEGER NOT NULL,msgkey TEXT NOT NULL,question TEXT NOT NULL,options TEXT NOT NULL DEFAULT '[]',
-  fallback TEXT,origin TEXT NOT NULL DEFAULT 'agent',state TEXT NOT NULL DEFAULT 'pending',
-  parked INTEGER NOT NULL DEFAULT 0,answer TEXT,asked REAL NOT NULL,closed REAL);
 CREATE UNIQUE INDEX IF NOT EXISTS questions_pending_job ON questions(job) WHERE state='pending';
 CREATE INDEX IF NOT EXISTS questions_ticket_state ON questions(ticket,state);
 CREATE TABLE IF NOT EXISTS job_deps(job INTEGER NOT NULL,needs INTEGER NOT NULL,PRIMARY KEY(job,needs));
@@ -281,6 +277,30 @@ impl Q<'_> {
         )
     }
 
+    pub(crate) fn record_outcome(&self, who: Who, outcome: Option<&Value>) -> Result<()> {
+        if let Some(outcome) = outcome {
+            self.run("INSERT OR REPLACE INTO job_outcomes(job,turn,payload) VALUES(?,?,?)",
+                &[&who.id, &who.turn, &stringify(outcome)])?;
+            self.log(who, "report", outcome)?;
+        } else {
+            self.run("DELETE FROM job_outcomes WHERE job=?", &[&who.id])?;
+        }
+        Ok(())
+    }
+
+    /// Bind the terminal transition to this attempt's immutable reply and
+    /// outcome before a continuation can replace the per-job outcome row.
+    pub(crate) fn log_reply(&self, who: Who, reply: &Value) -> Result<()> {
+        let seq = self.log(who, "reply", reply)?;
+        if reply["state"].as_str().is_some_and(p::is_terminal) {
+            self.run("UPDATE receipts SET reply_seq=?1,result=NULL,outcome=(
+                SELECT payload FROM job_outcomes WHERE job=?2 AND turn=?3)
+                WHERE id=(SELECT max(id) FROM receipts WHERE job=?2 AND turn=?3) AND reply_seq IS NULL",
+                &[&seq, &who.id, &who.turn])?;
+        }
+        Ok(())
+    }
+
     /// `live(job)` (S:50-57).
     pub fn live(&self, who: Who) -> Result<bool> {
         self.exists(
@@ -325,6 +345,7 @@ impl Q<'_> {
     /// `interrupt(job)` (S:63-76).
     pub fn interrupt(&self, who: Who, ticket_profile: &str) -> Result<()> {
         self.end_turn(who, "interrupted", false)?;
+        self.escalate_held(who.id, "holder_ended", None)?;
         let root = self.exists("SELECT 1 FROM jobs WHERE id=? AND parent IS NULL", &[&who.id])?;
         if ticket_profile == "auto" {
             if root {
@@ -349,6 +370,16 @@ impl Q<'_> {
 
     /// Close the admission in the same transaction as its state transition.
     pub(crate) fn end_turn(&self, who: Who, outcome: &str, broken: bool) -> Result<()> {
+        // Manual retry can reuse a turn number. A later failed attempt must
+        // never revoke the receipts of an earlier committed reply.
+        if outcome == "completed" {
+            self.run("UPDATE receipts SET committed=1 WHERE parent=? AND delivered_turn=? AND committed IS NULL",
+                &[&who.id, &who.turn])?;
+        } else {
+            self.run("UPDATE mailbox SET consumed_turn=NULL WHERE target=?1 AND consumed_turn=?2
+                AND seq IN (SELECT holder_note FROM questions WHERE holder=?1 AND state='pending')", &[&who.id, &who.turn])?;
+            self.run("UPDATE receipts SET delivered_turn=NULL WHERE parent=? AND delivered_turn=? AND committed IS NULL", &[&who.id, &who.turn])?;
+        }
         self.run("UPDATE approvals SET decision='expired' WHERE job=? AND turn=? AND decision='pending'",
             &[&who.id, &who.turn])?;
         self.run("DELETE FROM claude_result_records WHERE job=? AND turn=?", &[&who.id,&who.turn])?;
@@ -364,7 +395,21 @@ impl Q<'_> {
         Ok(())
     }
 
-    pub(crate) fn stop_job(&self, who: Who, reason: &str) -> Result<()> {
+    /// Keep the legacy event body, and bind its sequence and actor to this
+    /// transition before a later admission can inspect or confirm the receipt.
+    fn record_cancelled(&self, who: Who, reason: &str, by: &Value) -> Result<()> {
+        let event = self.log(who, "cancelled", &json!(reason))?;
+        let outcome = stringify(&json!({"status":"cancelled","reason":reason,"by":by,"event_seq":event}));
+        self.run("UPDATE receipts SET result=CASE WHEN reply_seq IS NULL THEN ?1 ELSE result END,
+            outcome=CASE WHEN reply_seq IS NOT NULL AND outcome IS NOT NULL
+                THEN json_set(?2,'$.reply_seq',reply_seq,'$.reply_outcome',json(outcome))
+                WHEN reply_seq IS NOT NULL THEN json_set(?2,'$.reply_seq',reply_seq) ELSE ?2 END
+            WHERE id=(SELECT max(id) FROM receipts WHERE job=?3 AND turn=?4 AND state='cancelled')",
+            &[&reason,&outcome,&who.id,&who.turn])?;
+        Ok(())
+    }
+
+    pub(crate) fn stop_job(&self, who: Who, reason: &str, by: &Value) -> Result<()> {
         let running = self.live(who)?;
         let mut final_record = None;
         if running {
@@ -386,17 +431,22 @@ impl Q<'_> {
             && let Some(text) = record["result"].as_str().filter(|s| p::valid_str(s, usize::MAX)) {
             // The native reply won the race. Stop the job (including any
             // remaining checks or follow-up work) without losing that reply.
+            self.commit_question_controls(who, text)?;
             let session = record["session_id"].as_str();
             self.run("UPDATE jobs SET state='cancelled',result=?,session=? WHERE id=?", &[&text,&session,&who.id])?;
             self.run("DELETE FROM job_checks WHERE job=? AND turn<?", &[&who.id,&who.turn])?;
-            self.run("DELETE FROM job_outcomes WHERE job=? AND turn<?", &[&who.id,&who.turn])?;
-            self.log(who, "reply", &json!({"text":text,"sha256":digest(text),"session":session,"state":"cancelled"}))?;
+            self.record_outcome(who, p::last_final_control(text, "SA_REPORT").as_ref())?;
+            self.log_reply(who, &json!({"text":text,"sha256":digest(text),"session":session,"state":"cancelled"}))?;
             self.end_turn(who, "completed", false)?;
+            if self.exists("SELECT 1 FROM jobs WHERE id=? AND parent IS NOT NULL", &[&who.id])? {
+                self.record_cancelled(who, reason, by)?;
+            }
         } else {
             if running { self.end_turn(who, "cancelled", false)?; }
             self.run("UPDATE jobs SET state='cancelled' WHERE id=?", &[&who.id])?;
-            self.log(who, "cancelled", &json!(reason))?;
+            self.record_cancelled(who, reason, by)?;
         }
+        self.escalate_held(who.id, "holder_ended", None)?;
         self.withdraw_question(who)
     }
 
@@ -406,6 +456,10 @@ impl Q<'_> {
     /// Returns the cancelled job ids; the caller aborts their running turns
     /// after the transaction commits.
     pub fn cancel_subtree(&self, root: i64, reason: &str) -> Result<Vec<i64>> {
+        self.cancel_subtree_by(root, reason, &json!("platform"))
+    }
+
+    pub(crate) fn cancel_subtree_by(&self, root: i64, reason: &str, by: &Value) -> Result<Vec<i64>> {
         let rows = self.all(
             &format!(
                 "WITH RECURSIVE sub(id) AS (SELECT ? UNION ALL SELECT j.id FROM jobs j JOIN sub ON j.parent=sub.id)
@@ -420,9 +474,13 @@ impl Q<'_> {
                 "UPDATE approvals SET decision='expired' WHERE job=? AND decision='pending'",
                 &[&id],
             )?;
-            self.stop_job(who_of(&job), reason)?;
+            self.stop_job(who_of(&job), reason, by)?;
             ids.push(id);
         }
+        // An already-failed descendant is not stopped twice, but cancellation
+        // of its ancestor also closes its route back to execution.
+        self.run("WITH RECURSIVE sub(id) AS (SELECT ? UNION ALL SELECT j.id FROM jobs j JOIN sub ON j.parent=sub.id)
+            UPDATE receipts SET disposed='parent_ended' WHERE parent IN sub AND delivered_turn IS NULL AND disposed IS NULL", &[&root])?;
         Ok(ids)
     }
 
@@ -446,7 +504,10 @@ impl Q<'_> {
     }
 
     pub(crate) fn packet_notes(&self, id: i64) -> Result<Vec<Value>> {
-        self.read_notes(id, " AND (e.kind!='queue.steering' OR consumed_turn IS NOT NULL)")
+        self.read_notes(id, " AND (e.kind!='queue.steering' OR consumed_turn IS NOT NULL)
+            AND (json_extract(e.payload,'$.question') IS NULL OR EXISTS(
+                SELECT 1 FROM questions a WHERE a.id=json_extract(e.payload,'$.question')
+                AND a.state='pending' AND a.holder=m.target))")
     }
 
     fn read_notes(&self, id: i64, filter: &str) -> Result<Vec<Value>> {
@@ -523,20 +584,24 @@ impl Q<'_> {
         key: Option<&str>,
         budget: i64,
     ) -> Result<i64> {
-        self.record_note_checked(ticket, dest, body, source, key, NoteDelivery { budget, answering: false, steering: false })
+        self.record_note_checked(ticket, dest, body, source, key, NoteDelivery { budget, answering: false, steering: false, sender: None })
     }
 
     pub(crate) fn steering_note(&self, ticket: i64, job: i64, body: &Value) -> Result<i64> {
         self.record_note_checked(ticket, Some(&json!(job)), Some(body), None, None,
-            NoteDelivery { budget: 128, answering: false, steering: true })
+            NoteDelivery { budget: 128, answering: false, steering: true, sender: None })
     }
 
     /// A pending question can outlive an interrupted or draining turn. Its
     /// answer remains deliverable while that job is non-terminal.
     pub fn record_answer_note(&self, ticket: i64, job: i64, body: &str) -> Result<i64> {
+        self.record_answer_from(ticket, job, body, None)
+    }
+
+    pub(crate) fn record_answer_from(&self, ticket: i64, job: i64, body: &str, sender: Option<String>) -> Result<i64> {
         self.record_note_checked(
             ticket, Some(&json!(job)), Some(&json!(body)), None, None,
-            NoteDelivery { budget: 128, answering: true, steering: false },
+            NoteDelivery { budget: 128, answering: true, steering: false, sender },
         )
     }
 
@@ -603,7 +668,7 @@ impl Q<'_> {
             "sender".into(),
             json!(match source {
                 Some(s) => format!("{} (#{})", s.agent, s.who.id),
-                None => "user".into(),
+                None => delivery.sender.unwrap_or_else(|| "user".into()),
             }),
         );
         payload.insert("body".into(), json!(body));
@@ -637,6 +702,7 @@ impl Q<'_> {
         if let Some(row) = self.one("SELECT id FROM questions WHERE job=? AND state='pending'", &[&who.id])? {
             let id = int_of(&row, "id");
             self.run("UPDATE questions SET state='withdrawn',parked=0,closed=? WHERE id=?", &[&now(), &id])?;
+            self.retire_question_note(id)?;
             self.log(who, "ask.withdrawn", &json!({"id": id}))?;
         }
         Ok(())
@@ -647,9 +713,9 @@ impl Q<'_> {
         self.withdraw_question(who)?;
         let options = json!(options);
         let id = self.insert(
-            "INSERT INTO questions(ticket,job,turn,msgkey,question,options,origin,parked,asked)
-             VALUES(?,?,?,?,?,?,'platform',1,?)",
-            &[&who.ticket, &who.id, &who.turn, &key, &question, &stringify(&options), &now()],
+            "INSERT INTO questions(id,ticket,job,turn,msgkey,question,options,origin,parked,asked)
+             VALUES(?,?,?,?,?,?,?,'platform',1,?)",
+            &[&self.next_request_id()?, &who.ticket, &who.id, &who.turn, &key, &question, &stringify(&options), &now()],
         )?;
         self.log(who, "ask", &json!({"id":id,"key":key,"question":question,"options":options,"origin":"platform"}))?;
         self.run("UPDATE jobs SET state='waiting',ready_after=0 WHERE id=?", &[&who.id])?;
@@ -663,19 +729,47 @@ impl Q<'_> {
             if row.get("msgkey") == ask.get("id") && row.get("question") == ask.get("question")
                 && options == ask["options"]
             {
-                self.run("UPDATE questions SET parked=? WHERE id=?", &[&i64::from(parked), &int_of(row, "id")])?;
+                let id = int_of(row, "id");
+                self.run("UPDATE questions SET parked=? WHERE id=?", &[&i64::from(parked), &id])?;
+                if let Some(holder) = row["holder"].as_i64() {
+                    self.forward_if_holder_parked(id, holder)?;
+                }
                 return Ok(());
             }
         }
         self.withdraw_question(who)?;
         if let Some(ask) = ask {
+            let parent = self.one("SELECT p.id,p.state,p.parent,p.agent FROM jobs j JOIN jobs p ON p.id=j.parent WHERE j.id=?", &[&who.id])?;
+            let holder = parent.as_ref().map(|p| int_of(p, "id"));
             let id = self.insert(
-                "INSERT INTO questions(ticket,job,turn,msgkey,question,options,fallback,parked,asked) VALUES(?,?,?,?,?,?,?,?,?)",
-                &[&who.ticket, &who.id, &who.turn, &ask["id"].as_str(), &ask["question"].as_str(),
-                    &stringify(&ask["options"]), &ask.get("default").and_then(Value::as_str), &i64::from(parked), &now()],
+                "INSERT INTO questions(id,ticket,job,turn,msgkey,question,options,fallback,parked,asked,holder)
+                 VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                &[&self.next_request_id()?, &who.ticket, &who.id, &who.turn, &ask["id"].as_str(), &ask["question"].as_str(),
+                    &stringify(&ask["options"]), &ask.get("default").and_then(Value::as_str), &i64::from(parked), &now(), &holder],
             )?;
-            self.log(who, "ask", &json!({"id":id, "key":ask["id"], "question":ask["question"],
-                "options":ask["options"], "default":ask.get("default")}))?;
+            if let Some(holder) = holder {
+                let body = format!("Question #{id} from job #{}: {}\nOptions: {}\nDefault: {}\nAnswer with SA_ANSWER {{\"question\":{id},\"answer\":\"...\"}} or forward it to the user with SA_ESCALATE {{\"question\":{id},\"note\":\"...\"}}.",
+                    who.id, ask["question"].as_str().unwrap_or_default(), ask["options"], ask["default"]);
+                let seq = self.log(who, "note", &json!({"job":holder,"sender":"platform","body":body,"sha256":digest(&body),"question":id}))?;
+                self.run("INSERT INTO mailbox(seq,target) VALUES(?,?)", &[&seq, &holder])?;
+                self.run("UPDATE questions SET holder_note=? WHERE id=?", &[&seq, &id])?;
+            }
+            let mut event = json!({"id":id, "key":ask["id"], "question":ask["question"],
+                "options":ask["options"], "default":ask.get("default")});
+            if let Some(parent) = &parent {
+                event["holder"] = parent["id"].clone();
+                event["holder_agent"] = parent["agent"].clone();
+                event["holder_root"] = json!(parent["parent"].is_null());
+            }
+            self.log(who, "ask", &event)?;
+            if let Some(parent) = parent {
+                let holder = int_of(&parent,"id");
+                if p::is_terminal(str_of(&parent,"state")) || str_of(&parent,"state") == "interrupted" {
+                    self.escalate_held(holder, "holder_ended", None)?;
+                } else {
+                    self.forward_if_holder_parked(id, holder)?;
+                }
+            }
         }
         Ok(())
     }
@@ -694,7 +788,9 @@ impl Q<'_> {
             let state = str_of(&row, "needs_state");
             let result = format!("前置任务 #{needs} 以「{state}」结束，本任务未执行。");
             if self.run("UPDATE jobs SET state='cancelled',result=? WHERE id=? AND state='queued'", &[&result, &who.id])? > 0 {
+                self.escalate_held(who.id, "holder_ended", None)?;
                 self.withdraw_question(who)?;
+                self.record_cancelled(who, &result, &json!("platform"))?;
                 self.log(who, "skipped", &json!({"needs":needs,"state":state}))?;
             }
         }
@@ -703,19 +799,25 @@ impl Q<'_> {
 
     /// `wake()` (E:126-137).
     pub fn wake(&self) -> Result<()> {
+        self.wake_with_window(std::time::Duration::from_secs(3))
+    }
+
+    pub(crate) fn wake_with_window(&self, window: std::time::Duration) -> Result<()> {
         let settled =
             format!("NOT EXISTS(SELECT 1 FROM jobs c WHERE c.parent=p.id AND c.state NOT IN {END_SQL})");
         self.run(
             &format!(
-                "UPDATE jobs AS p SET state='queued',turn=turn+1 WHERE state='waiting' AND (({settled} AND NOT EXISTS(SELECT 1 FROM questions a WHERE a.job=p.id AND a.state='pending' AND a.parked=1
+                "UPDATE jobs AS p SET state='queued',turn=turn+1 WHERE state='waiting' AND ((({settled} OR EXISTS(SELECT 1 FROM receipts r JOIN jobs c ON c.id=r.job
+                    WHERE r.parent=p.id AND r.delivered_turn IS NULL AND r.disposed IS NULL AND c.wake_on='complete' AND r.created<=?)) AND NOT EXISTS(SELECT 1 FROM questions a WHERE a.job=p.id AND a.state='pending' AND a.parked=1
                     AND (a.origin='platform' OR NOT EXISTS(SELECT 1 FROM follow_queue_status s WHERE s.job=p.id AND s.delivery_turn=p.turn+1)))) OR EXISTS(SELECT 1 FROM mailbox m JOIN events e ON e.seq=m.seq WHERE m.target=p.id AND m.consumed_turn IS NULL
             AND (NOT EXISTS(SELECT 1 FROM questions a WHERE a.job=p.id AND a.state='pending' AND a.origin='platform' AND a.parked=1)
               OR (m.source IS NULL AND json_extract(e.payload,'$.sender')='user'))))"
             ),
-            &[],
+            &[&(now() - window.as_secs_f64())],
         )?;
         for j in self.all(&format!("SELECT p.* FROM jobs p WHERE state='draining' AND {settled}"), &[])? {
             self.run("UPDATE jobs SET state='failed' WHERE id=?", &[&j["id"].as_i64()])?;
+            self.escalate_held(int_of(&j,"id"), "holder_ended", None)?;
             self.withdraw_question(who_of(&j))?;
             self.log(who_of(&j), "failed", &j["result"])?;
             if j["parent"].is_null() {
@@ -727,6 +829,7 @@ impl Q<'_> {
 }
 
 struct NoteDelivery {
+    sender: Option<String>,
     steering: bool,
     budget: i64,
     answering: bool,

@@ -116,6 +116,7 @@ pub enum LineKind {
     Stalled,
     /// A question to you, its answer or its withdrawal.
     Question,
+    Detailed,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -180,7 +181,7 @@ pub enum Item {
     },
 }
 
-/// Apply [`sa_store::folded_from_feed`] to events accumulated across
+/// Apply [`EventView::folded_from_feed`] to events accumulated across
 /// incremental loads, and drop the lead's text deltas once its turn is no
 /// longer streaming (the reply replaces them).
 pub fn fold_settled_rounds(events: &mut Vec<EventView>, jobs: &[JobView], lead_resumed: i64) {
@@ -193,7 +194,7 @@ pub fn fold_settled_rounds(events: &mut Vec<EventView>, jobs: &[JobView], lead_r
             return streaming == e.job.zip(e.turn);
         }
         let round = e.job.and_then(|j| rounds.get(&j).copied());
-        !sa_store::folded_from_feed(&e.kind, e.seq, e.job, e.turn, root_id, lead_resumed, round)
+        !e.folded_from_feed(root_id, lead_resumed, round)
     });
 }
 
@@ -273,7 +274,7 @@ fn text_payload(p: &Value) -> String {
     }
 }
 
-const TAGS: [&str; 12] = [
+const TAGS: [&str; 14] = [
     "SEND",
     "ROLE",
     "NOTE",
@@ -286,6 +287,8 @@ const TAGS: [&str; 12] = [
     "EXHAUSTED",
     "REPORT",
     "ASK",
+    "ANSWER",
+    "ESCALATE",
 ];
 
 /// Recognise an `SA_<TAG> {json}` control line (same rule as `cleanReply`).
@@ -430,6 +433,7 @@ fn split_controls(text: &str, mut resolve: impl FnMut(&str, &str) -> Control) ->
     let mut controls = Vec::new();
     for line in text.strip_prefix('\u{feff}').unwrap_or(text).split_inclusive('\n') {
         match control_tag(line.trim_end_matches(['\r', '\n'])) {
+            Some(("ANSWER" | "ESCALATE", _)) => {}
             Some((tag, raw)) => controls.push(resolve(tag, raw)),
             None => body.push_str(line),
         }
@@ -534,6 +538,12 @@ impl ParseCache {
     pub fn len(&self) -> usize {
         self.map.len() + self.streams.len()
     }
+}
+
+fn routed_name(jobs: &HashMap<i64, &JobView>, payload: &Value, key: &str) -> String {
+    payload[key].as_i64().and_then(|id| jobs.get(&id))
+        .map(|j| crate::conversation::question_cards::holder_name(j.parent.is_none(), &j.agent))
+        .unwrap_or_else(|| crate::conversation::question_cards::holder_name(payload["holder_root"] == true, payload["holder_agent"].as_str().unwrap_or_default()))
 }
 
 /// A build with no earlier parse to reuse; the app always carries a cache.
@@ -669,8 +679,12 @@ pub fn build_with(
                 }
             }
             "reply" => {
-                let (body, controls) = resolved_reply(&s(p, "text"), e.job, &dispatches);
+                let (body, mut controls) = resolved_reply(&s(p, "text"), e.job, &dispatches);
                 let peer = job.is_some_and(|j| j.parent.is_some());
+                if peer && controls.iter().any(|c| c.kind == ControlKind::Ask)
+                    && events.iter().any(|ask| ask.kind == "ask" && ask.job == e.job && ask.turn == e.turn && ask.payload["holder"].is_i64()) {
+                    controls.retain(|c| c.kind != ControlKind::Ask);
+                }
                 let empty = body.trim().is_empty() && controls.is_empty();
                 let reply = Item::Reply {
                     key,
@@ -721,6 +735,45 @@ pub fn build_with(
                     tone: Tone::Normal,
                 });
             }
+            "ask" if p["holder"].is_i64() => {
+                let holder = routed_name(&by_id, p, "holder");
+                latest = Some(Latest { job:e.job,turn:e.turn,label:format!("待{holder}回答"),ts:e.ts,agent:Some(agent.clone()) });
+                items.push(Item::Line { key, kind: LineKind::Question,
+                    text: format!("{} 向{holder}提问，你也可直接回答", agent_name(&agent)),
+                    agent: None, to: None, ts:e.ts, tone:Tone::Normal });
+            }
+            "answer" if p["by"].is_i64() => {
+                let holder = routed_name(&by_id, p, "by");
+                latest = Some(Latest { job:e.job,turn:e.turn,label:"已回答".into(),ts:e.ts,agent:Some(agent.clone()) });
+                items.push(Item::Line { key, kind: LineKind::Question, text:format!("{holder}已回答：{}", s(p,"answer")),
+                    agent:None,to:None,ts:e.ts,tone:Tone::Normal });
+            }
+            "question.escalated" => {
+                let holder = routed_name(&by_id, p, "by");
+                latest = Some(Latest { job:e.job,turn:e.turn,label:"等你回答".into(),ts:e.ts,agent:Some(agent.clone()) });
+                items.push(Item::Line { key, kind: LineKind::Question, text:crate::conversation::question_cards::forwarded(&holder,p),
+                    agent:None,to:None,ts:e.ts,tone:Tone::Normal });
+            }
+            "answer.rejected" => {
+                let agent = agent_name(p["holder_agent"].as_str().unwrap_or(&agent));
+                let (kind,text) = match p["reason"].as_str() {
+                    Some("not_a_question") if p["approval"] == true =>
+                        (LineKind::Decision,format!("已拦截 {agent} 代为审批：审批只能由你决定，该请求仍待审批")),
+                    Some("already_answered") if p["command"] == "SA_ESCALATE" => continue,
+                    Some("already_answered") => (LineKind::Detailed,format!("已忽略 {agent} 的回答：这个问题已有回答")),
+                    Some("not_held") => (LineKind::Detailed,format!("已忽略 {agent} 的回答：这个问题不由它处理")),
+                    _ => continue,
+                };
+                items.push(Item::Line { key,kind,text,agent:None,to:None,ts:e.ts,tone:Tone::Normal });
+            }
+            "job.cancelled" => {
+                let Some(id) = e.job else { continue };
+                let mut text = format!("你取消了任务 #{id}");
+                if let Some(reason) = p["reason"].as_str().filter(|s| !s.is_empty()) { text.push_str(&format!("：{reason}")); }
+                if let Some(n) = p["descendants"].as_u64().filter(|n| *n > 0) { text.push_str(&format!("（含 {n} 个子任务）")); }
+                items.push(Item::Line { key,kind:LineKind::Decision,text,agent:None,to:None,ts:e.ts,tone:Tone::Normal });
+            }
+            "note" if p["question"].is_i64() && p["sender"] == "platform" => {}
             k @ ("ask" | "answer" | "ask.withdrawn" | "continued" | "skipped" | "check.started" | "check.result" | "check.bounced" | "auto.stalled") => {
                 if let Some(text) = crate::labels::collaboration_event(k, p) {
                     latest = Some(Latest { job: e.job, turn: e.turn, label: text.clone(), ts: e.ts, agent: Some(agent.clone()) });

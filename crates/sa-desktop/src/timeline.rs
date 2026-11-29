@@ -501,6 +501,9 @@ impl<'a> Projection<'a> {
 /// Whether a feed item is shown at `level` outside the process records, and
 /// whether a reply shows its text.
 fn shown(item: &Item, level: Level, finals: &HashSet<i64>) -> Option<bool> {
+    if matches!(item, Item::Line { kind: LineKind::Detailed, .. }) {
+        return (level == Level::All).then_some(true);
+    }
     if matches!(level, Level::All | Level::Collapse) {
         return Some(true);
     }

@@ -404,7 +404,8 @@ impl App {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 ui.add_space(depth as f32 * STEP);
                 ui.vertical(|ui| {
-                    let status = collaboration_status(job, snap);
+                    let status = view.question_cards.values().find(|card| card.job == job.id && !card.closed)
+                        .map(|card| card.status.clone()).or_else(|| collaboration_status(job, snap));
                     let card = CardCtx { permission: &permission, writable, stopped, badge: badges.get(&job.id), status: status.as_deref() };
                     match job_card(ui, job, open, &card, &pal) {
                         Some(CardAction::Toggle) => toggle = Some(job.id),

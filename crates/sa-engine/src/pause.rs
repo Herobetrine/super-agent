@@ -170,7 +170,10 @@ fn settle_failure(q: &Q, root: &Map<String, Value>, reason: &str) -> Result<()> 
     let pending = children_running(q, int_of(root, "ticket"))?;
     let state = if pending { "waiting" } else { "failed" };
     q.run("UPDATE jobs SET state=?,result=? WHERE id=?", &[&state, &reason, &int_of(root, "id")])?;
-    if crate::protocol::is_terminal(state) { q.withdraw_question(who_of(root))?; }
+    if crate::protocol::is_terminal(state) {
+        q.escalate_held(int_of(root, "id"), "holder_ended", None)?;
+        q.withdraw_question(who_of(root))?;
+    }
     q.log(who_of(root), "turn.pause_failure", &json!({"reason": reason, "state": state}))?;
     crate::follow_queue::finish(q, int_of(root, "ticket"))?;
     set(q, root, if pending { "draining" } else { "paused" }, false,

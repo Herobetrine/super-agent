@@ -80,7 +80,15 @@ fn read_pending(connection: &rusqlite::Connection) -> rusqlite::Result<Vec<Pendi
         } else {
             "NULL".into()
         };
-        sources.push(format!("SELECT {tag},p.id,p.ticket,{order} FROM {table} p WHERE p.{status}='pending'"));
+        let holder_filter = if tag == 1 && connection.prepare(
+            "SELECT 1 FROM pragma_table_info('questions') WHERE name='holder'")?.exists([])? {
+            " AND p.holder IS NULL"
+        } else { "" };
+        let order = if !holder_filter.is_empty() && connection.prepare(
+            "SELECT 1 FROM pragma_table_info('questions') WHERE name='resolution_event'")?.exists([])? {
+            format!("coalesce(p.resolution_event,{order})")
+        } else { order };
+        sources.push(format!("SELECT {tag},p.id,p.ticket,{order} FROM {table} p WHERE p.{status}='pending'{holder_filter}"));
     }
     if sources.is_empty() {
         return Ok(Vec::new());
@@ -929,6 +937,36 @@ mod tests {
         assert!(drain().is_empty());
         connection.execute_batch("INSERT INTO questions VALUES(5,303,'pending');").unwrap();
         assert_eq!(drain()[0].ticket, 303);
+    }
+
+    #[test]
+    fn held_question_is_neutral_and_only_escalation_notifies_the_operator() {
+        use crate::{conversation::question_cards, data::{DataSource,StoreSource}};
+        let dir = tempfile::tempdir().unwrap();
+        let db = sa_store::journal::open_journal(dir.path()).unwrap();
+        db.execute_batch("INSERT INTO tickets(id,goal,cwd,writes,lead,created) VALUES(1,'g','.',0,'codex',0);
+            INSERT INTO jobs(id,ticket,parent,agent,body,writing,depth,state) VALUES
+            (1,1,NULL,'codex','root',0,0,'waiting'),(2,1,1,'claude','child',0,1,'waiting'),
+            (3,1,2,'deepseek','nested',0,2,'waiting');
+            INSERT INTO questions(id,ticket,job,turn,msgkey,question,asked,holder,holder_note)
+            VALUES(7,1,2,1,'q','scope?',1,1,11),(8,1,3,1,'q','target?',2,2,12);").unwrap();
+        let cards = question_cards::read(&sa_store::Store::open_read_only(dir.path()).unwrap(),1).unwrap();
+        assert!(cards[&7].held);
+        assert_eq!(cards[&7].status,"待主控回答");
+        assert_eq!(cards[&7].line,"Claude Code 向主控提问，你也可直接回答");
+        assert_eq!(cards[&8].status,"待Claude Code回答");
+        let mut source = StoreSource::open(dir.path()).unwrap();
+        assert_eq!(source.history("").unwrap()[0].attention,None);
+        let mut watch = PendingWatch::default();
+        let pending = read_pending(&db).unwrap();
+        assert!(pending.is_empty());
+        assert!(watch.observe(&pending).is_empty());
+        db.execute("UPDATE questions SET holder=NULL WHERE id=7",[]).unwrap();
+        assert_eq!(source.history("").unwrap()[0].attention.as_deref(),Some("question"));
+        let pending = read_pending(&db).unwrap();
+        assert_eq!(pending.len(),1);
+        assert_eq!(watch.observe(&pending).len(),1);
+        assert!(watch.observe(&pending).is_empty());
     }
 
     #[test]

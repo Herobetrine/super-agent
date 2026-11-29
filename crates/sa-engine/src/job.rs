@@ -223,18 +223,43 @@ pub fn envelope(q: &Q, j: &JobCtx, harness_health: Value, native_images: impl Fn
     let floor = c.as_ref().map(|c| int_of(c, "boundary_job")).unwrap_or(0);
     let mut reports = vec![];
     for r in q.all(
-        "SELECT j.id,j.agent AS sender,j.role,j.body AS assignment,j.state,j.result,f.replacement,o.payload AS outcome,k.payload AS checks
-      FROM jobs j LEFT JOIN job_failovers f ON f.original=j.id LEFT JOIN job_outcomes o ON o.job=j.id LEFT JOIN job_checks k ON k.job=j.id WHERE j.parent=? AND j.id>? ORDER BY j.id",
+        "SELECT j.id,j.agent AS sender,j.role,j.body AS assignment,j.state,j.result,f.replacement,o.turn AS outcome_turn,o.payload AS outcome,k.turn AS checks_turn,k.payload AS checks,j.turn AS child_turn,
+        CASE WHEN j.state='cancelled' THEN (SELECT r.outcome FROM receipts r WHERE r.job=j.id AND r.turn=j.turn AND r.state='cancelled' ORDER BY r.id DESC LIMIT 1) END AS cancellation,
+        EXISTS(SELECT 1 FROM receipts r WHERE r.parent=?1 AND r.delivered_turn IS NULL AND r.disposed IS NULL AND r.job=j.id) AS fresh
+      FROM jobs j LEFT JOIN job_failovers f ON f.original=j.id LEFT JOIN job_outcomes o ON o.job=j.id LEFT JOIN job_checks k ON k.job=j.id WHERE j.parent=?1 AND (j.id>?2 OR fresh) ORDER BY j.id",
         &[&j.id, &floor],
     )? {
         let failure = failure_of(q, j.ticket, int_of(&r, "id"), str_of(&r, "state"))?;
         let mut r = r;
+        let fresh = r.remove("fresh").and_then(|v| v.as_i64()) == Some(1);
+        r.insert("new".into(), json!(fresh));
         let replacement = r.remove("replacement").filter(|v| !v.is_null());
         if let Some(outcome) = r.remove("outcome").and_then(|value| value.as_str().map(parse)) {
             r.insert("outcome".into(), outcome);
         }
         if let Some(checks) = r.remove("checks").and_then(|value| value.as_str().map(parse)) {
             r.insert("checks".into(), checks);
+        }
+        let child_turn = r.remove("child_turn").and_then(|v| v.as_i64());
+        let outcome_turn = r.remove("outcome_turn");
+        let checks_turn = r.remove("checks_turn").and_then(|v| v.as_i64());
+        if let Some(cancel) = r.remove("cancellation").and_then(|v| v.as_str().map(parse))
+            && cancel["status"] == "cancelled" {
+            let previous = q.one("SELECT e.turn,json_extract(e.payload,'$.text') AS result,old.outcome AS saved_outcome
+                FROM events e LEFT JOIN receipts old ON old.job=e.job AND old.turn=e.turn AND old.reply_seq=e.seq
+                WHERE e.ticket=? AND e.job=? AND e.kind='reply' AND e.turn<? ORDER BY e.seq DESC LIMIT 1",
+                &[&j.ticket,&int_of(&r,"id"),&child_turn])?;
+            if let Some(mut previous) = previous {
+                let saved = previous.remove("saved_outcome").and_then(|v| v.as_str().map(parse));
+                let prior = saved.or_else(|| r.get("outcome").filter(|_| outcome_turn.as_ref() == previous.get("turn")).cloned());
+                if let Some(outcome) = prior { previous.insert("outcome".into(), outcome); }
+                r.insert("previous_outcome".into(),Value::Object(previous));
+            }
+            // jobs.result continues to hold the last real reply. Unless one
+            // committed in the stop transaction, it belongs to an older turn.
+            if cancel["reply_seq"].is_null() { r.insert("result".into(), cancel["reason"].clone()); }
+            r.insert("outcome".into(),cancel);
+            if checks_turn != child_turn { r.remove("checks"); }
         }
         if let Some(f) = failure {
             r.insert("failure".into(), f);
@@ -326,6 +351,34 @@ pub fn envelope(q: &Q, j: &JobCtx, harness_health: Value, native_images: impl Fn
     m.insert("assignment".into(), json!(j.body));
     m.insert("objective".into(), objective);
     m.insert("previous_reply".into(), json!(j.result));
+    // A job row is the current projection. A receipt is one immutable
+    // transition, including multiple attempts at the same logical turn.
+    let mut receipts = Vec::new();
+    for row in q.all("SELECT r.id,r.job,r.turn,r.state,r.outcome,r.reply_seq,
+            CASE WHEN r.reply_seq IS NULL THEN r.result ELSE json_extract(e.payload,'$.text') END AS result
+        FROM receipts r LEFT JOIN events e ON e.seq=r.reply_seq
+        WHERE r.parent=? AND r.delivered_turn IS NULL AND r.disposed IS NULL ORDER BY r.job,r.id", &[&j.id])? {
+        anyhow::ensure!(row["reply_seq"].is_null() || row["result"].is_string(), "missing receipt reply {}", row["id"]);
+        let job = int_of(&row, "job");
+        let outcome = row["outcome"].as_str().map(serde_json::from_str::<Value>).transpose()?.unwrap_or(Value::Null);
+        let mut receipt = json!({"id":row["id"],"job":job,"turn":row["turn"],"state":row["state"]});
+        if outcome["status"] == "cancelled" {
+            receipt["by"] = outcome["by"].clone();
+            receipt["reason"] = outcome["reason"].clone();
+        }
+        let current = reports.binary_search_by_key(&job, |r| r["id"].as_i64().expect("job id"))
+            .ok().map(|i| &reports[i]);
+        if current.is_some_and(|r| r["state"] == row["state"] && r["result"] == row["result"] && r["outcome"] == outcome) {
+            receipt["report_job"] = json!(job);
+        } else {
+            receipt["result"] = row["result"].clone();
+            receipt["outcome"] = outcome;
+        }
+        receipts.push(receipt);
+    }
+    if !receipts.is_empty() {
+        m.insert("new_receipts".into(), Value::Array(receipts));
+    }
     m.insert("reports".into(), Value::Array(reports));
     if let Some(question) = q.one(
         "SELECT msgkey AS key,question,asked FROM questions WHERE job=? AND state='pending' ORDER BY id LIMIT 1",

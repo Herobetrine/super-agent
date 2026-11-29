@@ -373,13 +373,15 @@ impl Engine {
 
     /// Reserved for per-job cancel (M1.2).
     pub fn clear_queue(&self, job: i64) -> Result<()> {
-        self.db().tx(|q| {
-            restore_steering(q, job)?;
-            q.run("DELETE FROM follow_queue WHERE job=?", &[&job])?;
-            q.run("DELETE FROM follow_queue_status WHERE job=?", &[&job])?;
-            Ok(())
-        })
+        self.db().tx(|q| clear_queue(q, job))
     }
+}
+
+pub(crate) fn clear_queue(q: &Q, job: i64) -> Result<()> {
+    restore_steering(q, job)?;
+    q.run("DELETE FROM follow_queue WHERE job=?", &[&job])?;
+    q.run("DELETE FROM follow_queue_status WHERE job=?", &[&job])?;
+    Ok(())
 }
 
 fn assign(q: &Q, root: &Map<String, Value>, explicit_resume: bool) -> Result<()> {

@@ -76,6 +76,9 @@ impl Server {
                     "follow" => {
                         engine.follow(ticket, text(&args["body"])?, true)?;
                     }
+                    "cancel_job" => {
+                        cancel_job(&engine, ticket, args)?;
+                    }
                     "stop" => {
                         engine.cancel(ticket)?;
                     }
@@ -206,6 +209,13 @@ fn owned(engine: &Engine, table: &str, id: Option<i64>, ticket: i64) -> Result<i
     Ok(id)
 }
 
+fn cancel_job(engine: &Engine, ticket: i64, args: &Value) -> Result<()> {
+    let job = owned(engine, "jobs", args["job"].as_i64(), ticket)?;
+    let reason = args.get("reason").map(|v| v.as_str().ok_or_else(|| anyhow::anyhow!("invalid request"))).transpose()?;
+    engine.cancel_job(job, reason)?;
+    Ok(())
+}
+
 fn text(value: &Value) -> Result<&str> {
     value.as_str().map(str::trim).filter(|t| !t.is_empty()).ok_or_else(|| anyhow::anyhow!("invalid request"))
 }
@@ -227,14 +237,14 @@ fn read_request(path: &Path, expected_id: &str, generation: &str) -> Result<(Str
     let command = value["command"].as_str().unwrap_or_default();
     let ticket = value["ticket"].as_i64().unwrap_or_default();
     // Operator actions carry one `args` object; status and pause requests have none.
-    let operator = matches!(command, "answer" | "decide" | "retry" | "follow" | "confirm" | "revalidate");
+    let operator = matches!(command, "cancel_job" | "answer" | "decide" | "retry" | "follow" | "confirm" | "revalidate");
     let args = value.get("args").cloned().unwrap_or(Value::Null);
     if object.len() != if operator { 6 } else { 5 }
         || (operator && !args.is_object())
         || value["generation"] != generation
         || value["version"] != 1
         || value["id"] != expected_id
-        || !matches!(command, "status" | "pause_after_handoff" | "resume" | "answer" | "decide" | "retry" | "follow" | "stop" | "confirm" | "revalidate")
+        || !matches!(command, "status" | "pause_after_handoff" | "resume" | "cancel_job" | "answer" | "decide" | "retry" | "follow" | "stop" | "confirm" | "revalidate")
         || ticket <= 0
     {
         bail!("invalid request");
@@ -297,6 +307,76 @@ mod tests {
         let ready = server.root.join("ready.json");
         drop(server);
         assert!(!ready.exists());
+    }
+
+    #[tokio::test]
+    async fn cancel_job_request_reaches_the_engine() {
+        let data = tempfile::tempdir().unwrap();
+        let engine = Engine::open(data.path(), Vec::new(), Default::default()).unwrap();
+        engine.db().tx(|q| Ok(q.conn().execute_batch(
+            "INSERT INTO tickets(id,goal,cwd,writes,lead,created) VALUES(1,'fixture','.',0,'codex',0);
+             INSERT INTO jobs(id,ticket,parent,agent,body,writing,depth,state) VALUES
+             (1,1,NULL,'codex','root',0,0,'waiting'),(2,1,1,'deepseek','child',0,1,'queued');"
+        )?)).unwrap();
+        let server = Server::open(data.path()).unwrap();
+        let response = server.root.join("responses/job.json");
+        publish(&server.root.join("requests/job.json"), &json!({"generation":server.generation,
+            "version":1,"id":"job","command":"cancel_job","ticket":1,"args":{"job":2,"reason":"stop"}})).unwrap();
+        let task = tokio::spawn(server.run(engine.clone(), Arc::new(|| {})));
+        tokio::time::timeout(std::time::Duration::from_secs(10),async {
+            while !response.is_file() { tokio::task::yield_now().await; }
+        }).await.unwrap();
+        let reply: Value = serde_json::from_slice(&fs::read(response).unwrap()).unwrap();
+        assert_eq!(reply["ok"],true);
+        assert_eq!(engine.db().with(|q| q.int("SELECT count(*) FROM receipts WHERE job=2 AND state='cancelled'", &[])).unwrap(),1);
+        task.abort();
+        let _ = task.await;
+        engine.close().await;
+    }
+
+    #[tokio::test]
+    async fn python_cancel_job_client_forwards_the_target_and_optional_reason() {
+        use std::ffi::OsString;
+        use std::process::Command;
+        let data = tempfile::tempdir().unwrap();
+        let engine = Engine::open(data.path(),Vec::new(),Default::default()).unwrap();
+        engine.db().tx(|q| Ok(q.conn().execute_batch(
+            "INSERT INTO tickets(id,goal,cwd,writes,lead,created) VALUES(1,'fixture','.',0,'codex',0);
+             INSERT INTO jobs(id,ticket,parent,agent,body,writing,depth,state) VALUES
+             (1,1,NULL,'codex','root',0,0,'waiting'),(2,1,1,'deepseek','a',0,1,'queued'),(3,1,1,'deepseek','b',0,1,'queued');")?)).unwrap();
+        let server = Server::open(data.path()).unwrap();
+        let task = tokio::spawn(server.run(engine.clone(),Arc::new(|| {})));
+        let directory = data.path().to_owned();
+        tokio::task::spawn_blocking(move || {
+            let mut candidates: Vec<_> = std::env::var_os("PYTHON").into_iter()
+                .chain(["python", "python3", "py"].map(OsString::from)).collect();
+            // A Windows all-users install can omit both PATH and launcher registration.
+            if cfg!(windows) && let Some(root) = std::env::var_os("ProgramFiles")
+                && let Ok(entries) = std::fs::read_dir(root) {
+                candidates.extend(entries.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("Python3"))
+                    .map(|e| e.path().join("python.exe").into_os_string()));
+            }
+            let python = candidates.into_iter()
+                .find(|p| Command::new(p).args(["-I","-c","import sys; sys.exit(sys.version_info < (3, 8))"])
+                    .output().is_ok_and(|o| o.status.success())).expect("Python 3 is required to exercise agent-control.py (PYTHON or PATH)");
+            let client = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/agent-control.py");
+            for args in [json!({"job":2,"reason":"operator request"}),json!({"job":3})] {
+                let output = Command::new(&python).args(["-I","-X","utf8"]).arg(&client).arg("--data").arg(&directory)
+                    .args(["--ticket","1","cancel-job","--args"]).arg(args.to_string()).output().unwrap();
+                assert!(output.status.success(),"client exit {}: {}",output.status,String::from_utf8_lossy(&output.stderr));
+                let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert_eq!(response["ok"],true);
+            }
+        }).await.unwrap();
+        engine.db().with(|q| {
+            assert_eq!(q.int("SELECT count(*) FROM jobs WHERE id IN (2,3) AND state='cancelled'",&[])?,2);
+            assert_eq!(q.int("SELECT count(*) FROM events WHERE kind='job.cancelled' AND
+                ((job=2 AND json_extract(payload,'$.reason')='operator request') OR (job=3 AND json_type(payload,'$.reason')='null'))",&[])?,2);
+            Ok(())
+        }).unwrap();
+        task.abort();
+        let _ = task.await;
+        engine.close().await;
     }
 
     #[test]

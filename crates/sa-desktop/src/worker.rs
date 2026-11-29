@@ -60,6 +60,11 @@ pub enum Msg {
         full: bool,
         snap: Box<Snapshot>,
     },
+    Questions {
+        epoch: u64,
+        ticket: i64,
+        cards: crate::conversation::question_cards::Cards,
+    },
     SnapshotError {
         epoch: u64,
         ticket: i64,
@@ -102,6 +107,7 @@ struct Reader {
     cursor: i64,
     /// Last snapshot sent, without events, to skip unchanged polls.
     last_meta: Option<Snapshot>,
+    cards: crate::conversation::question_cards::Cards,
     last_error: Option<String>,
     /// Change counter read just before the last load.
     seen: Option<i64>,
@@ -130,6 +136,7 @@ impl Reader {
             selected: None,
             cursor: 0,
             last_meta: None,
+            cards: Default::default(),
             last_error: None,
             seen: None,
             history_at: None,
@@ -194,6 +201,7 @@ impl Reader {
     fn handle(&mut self, cmd: Cmd) -> bool {
         match cmd {
             Cmd::Select { ticket, epoch } => {
+                self.cards.clear();
                 self.selected = ticket.map(|t| (t, epoch));
                 self.cursor = 0;
                 self.last_meta = None;
@@ -334,6 +342,14 @@ impl Reader {
                     });
                 }
             };
+            let cards = match src.question_cards(ticket) {
+                Ok(cards) => cards,
+                Err(e) => return self.send(Msg::SnapshotError { epoch, ticket, error: message(&e) }),
+            };
+            if self.cards != cards {
+                self.cards = cards.clone();
+                if !self.send(Msg::Questions { epoch, ticket, cards }) { return false; }
+            }
             if snap.loading {
                 // The history replay has not reached the end: show the visible
                 // events once, then keep loading a full snapshot. A loading

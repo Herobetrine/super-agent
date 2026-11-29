@@ -17,10 +17,10 @@ const CURRENT: &[&str] = &[
     "can_assign_write", "this_turn_can_write", "execution_directory",
     "selected_execution", "claude_route", "isolated_writers", "workspace",
     "harness_health", "recovery", "next_step", "scm_notice", "collaboration_preferences", "usage_budget",
-    "requirements", "requirements_omitted",
+    "requirements", "requirements_omitted", "new_receipts",
 ];
 const APPEND: &[&str] = &["notes", "user_updates", "mcp_results"];
-const DELTA_GUIDE: &str = "继续同一原生会话。context_delivery.mode=delta 时将本包合并到已确认上下文。未列字段沿用旧值，removed_fields 删除旧字段。array_modes 指定 append 追加、upsert 按 id（roster 按 job）更新。object_modes 指定逐字段合并并按其 removed_fields 删除子字段。其余字段整项替换。reports 只含变化项，不能据此认定其他任务消失。若旧上下文已被压缩或缺失，先按 full_context 读取完整快照；读取失败应明确报告缺失并请求恢复完整上下文。";
+const DELTA_GUIDE: &str = "继续同一原生会话。context_delivery.mode=delta 时将本包合并到已确认上下文。未列字段沿用旧值，removed_fields 删除旧字段。array_modes 指定 append 追加、upsert 按 id（roster 按 job）更新。object_modes 指定逐字段合并并按其 removed_fields 删除子字段。其余字段整项替换。reports 只含变化项，不能据此认定其他任务消失。本轮新回执见 new_receipts，report_job 引用对应报告。若旧上下文已被压缩或缺失，先按 full_context 读取完整快照；读取失败应明确报告缺失并请求恢复完整上下文。";
 const KNOWLEDGE_DELTA_GUIDE: &str = "array_modes.project_knowledge 对象的 mode=upsert 按 id 全文替换或新增条目，再按 removed_ids 从当前知识选集移出，最后按 order 的完整 id 顺序排列。持久知识库由原有知识管理指令管理。";
 const RECOVERY_GUIDE: &str = "context_delivery.mode=recovery 是独立可读的新上下文起点。当前授权、目标、活跃任务、新增及变更报告、用户要求均在本包。history_index 仅证明历史材料已成功投递，不证明其原文仍在模型上下文。reports 与 notes 仅含本轮保留全文的项目，其余历史见 history_index。需要历史内容时，在内存读取 history_index.source 指定的不可变文件，先核验 bytes 和 sha256，再按条目 pointer 精确读取并核验条目 bytes 和 sha256，只输出需要的字段。不得将整个归档回灌上下文。历史用户信件仍须遵守。后续 delta 可沿用这些索引，需要原文时仍应读取其绑定的归档。";
 
@@ -58,10 +58,10 @@ pub fn recovery(
         let mut retained = Vec::new();
         let mut archived = Vec::new();
         for (position, row) in rows.iter().enumerate() {
-            let handled = row["id"].as_i64().is_some()
+            let handled = row["new"] != true && row["id"].as_i64().is_some()
                 && row["state"] == "done"
                 && row.get("failure").is_none_or(Value::is_null)
-                && before.is_some_and(|before| before.iter().any(|previous| previous == row));
+                && before.is_some_and(|before| before.iter().any(|previous| same_report_body(previous, row)));
             if handled {
                 if let (Some(sender), Some(id)) = (row["sender"].as_str(), row["id"].as_i64()) {
                     handled_senders.insert(format!("{sender} (#{id})"));
@@ -289,6 +289,14 @@ fn knowledge_delta(rows: &[Value], before: &[Value]) -> Option<(Value, Value)> {
     Some((json!(changed), json!({"mode":"upsert","removed_ids":removed,"order":order})))
 }
 
+// Freshness belongs to the admission. All other fields, including removed
+// fields, are part of the report body.
+fn same_report_body(a: &Value, b: &Value) -> bool {
+    let (Some(a), Some(b)) = (a.as_object(), b.as_object()) else { return a == b };
+    a.iter().filter(|(k, _)| *k != "new").all(|(k,v)| b.get(k) == Some(v))
+        && b.keys().all(|k| k == "new" || a.contains_key(k))
+}
+
 /// Build a reversible view. New and changed reports and knowledge entries stay
 /// complete. Knowledge removals affect only the current selected context.
 pub fn delta(packet: &Map<String, Value>, guide: &str, old: &Baseline) -> (Map<String, Value>, String) {
@@ -335,7 +343,12 @@ pub fn delta(packet: &Map<String, Value>, guide: &str, old: &Baseline) -> (Map<S
                 if unique(rows) && unique(before)
                     && before.iter().all(|r| rows.iter().any(|n| n[id] == r[id]))
                 {
-                    let changed: Vec<_> = rows.iter().filter(|r| !before.contains(r)).cloned().collect();
+                    let changed: Vec<_> = rows.iter().filter(|row| {
+                        !before.iter().any(|old| if key == "reports" {
+                            same_report_body(old, row)
+                        } else { old == *row })
+                    }).cloned().collect();
+                    if changed.is_empty() && key == "reports" { continue; }
                     out.insert(key.clone(), json!(changed));
                     modes.insert(key.clone(), json!("upsert"));
                     continue;
@@ -431,6 +444,16 @@ mod tests {
         assert_eq!(view["context_delivery"]["array_modes"]["reports"], "upsert");
         assert_eq!(view["prerequisites"], current["prerequisites"]);
         assert_eq!(view["open_question"], current["open_question"]);
+    }
+
+    #[test]
+    fn a_new_receipt_with_an_unchanged_body_only_sends_freshness() {
+        let old = baseline(json!({"reports":[{"id":2,"state":"done","result":"same","new":false}]}));
+        let current = json!({"reports":[{"id":2,"state":"done","result":"same","new":true}],
+            "new_receipts":[{"id":12,"job":2,"turn":3,"state":"done","report_job":2}]});
+        let (view, _) = delta(current.as_object().unwrap(),"guide",&old);
+        assert!(!view.contains_key("reports"));
+        assert_eq!(view["new_receipts"],current["new_receipts"]);
     }
 
     #[test]

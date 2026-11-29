@@ -18,6 +18,21 @@ pub(super) fn page_slice<T>(sorted: &[T], after: i64) -> &[T] {
     }
 }
 
+const ROUTING_DECISIONS: &[&str] = &["answer.rejected", "job.cancelled", "question.escalated"];
+
+impl EventView {
+    /// Apply the conversation fold to a projected event, including routing
+    /// decisions that remain visible after a collaborator's round settles.
+    pub fn folded_from_feed(&self, root: Option<i64>, resumed: i64, round: Option<(&str,i64)>) -> bool {
+        !ROUTING_DECISIONS.contains(&self.kind.as_str())
+            && folded_from_feed(&self.kind, self.seq, self.job, self.turn, root, resumed, round)
+    }
+}
+
+fn visible_kinds() -> impl Iterator<Item = &'static str> {
+    VISIBLE.iter().chain(ROUTING_DECISIONS).copied().filter(|k| *k != "delta")
+}
+
 const INCLUDED: &str = "kind NOT IN ('delta','native')";
 
 fn sql_literals(values: &[&str]) -> String {
@@ -262,10 +277,9 @@ impl<'a> Reader<'a> {
             )
         };
         let by_kind = slice(kind, "");
-        let visible = || VISIBLE.iter().copied().filter(|k| *k != "delta");
         let before = fold.resumed.saturating_sub(1);
         let mut ids = Vec::new();
-        for k in visible() {
+        for k in visible_kinds() {
             ids.extend(self.read(
                 &by_kind,
                 params![self.ticket, k, self.after.max(before), self.end],
@@ -278,8 +292,8 @@ impl<'a> Reader<'a> {
             let owned = format!("AND {INCLUDED} AND job IS ?5");
             let by_owner = slice(owner, &owned);
             let by_round = slice(owner, &format!("{owned} AND (turn IS NULL OR turn>=?6)"));
-            for k in visible() {
-                if DECISION_KINDS.contains(&k) {
+            for k in visible_kinds() {
+                if DECISION_KINDS.contains(&k) || ROUTING_DECISIONS.contains(&k) {
                     ids.extend(self.read(
                         &by_kind,
                         params![self.ticket, k, self.after, before],
@@ -322,27 +336,14 @@ impl<'a> Reader<'a> {
                 .job
                 .and_then(|j| open.get(&j))
                 .map(|r| (r.state.as_str(), r.turn));
-            !folded_from_feed(
-                &e.kind,
-                e.seq,
-                e.job,
-                e.turn,
-                fold.root,
-                fold.resumed,
-                round,
-            )
+            !e.folded_from_feed(fold.root, fold.resumed, round)
         });
         Ok(events)
     }
 
     fn legacy_page(&self, fold: &Fold, order: &str) -> Result<Vec<EventView>> {
-        let visible = VISIBLE
-            .iter()
-            .copied()
-            .filter(|k| *k != "delta")
-            .collect::<Vec<_>>();
-        let kinds = sql_literals(&visible);
-        let decisions = sql_literals(DECISION_KINDS);
+        let kinds = sql_literals(&visible_kinds().collect::<Vec<_>>());
+        let decisions = sql_literals(&[DECISION_KINDS, ROUTING_DECISIONS].concat());
         let open = sql_literals(OPEN_JOB_STATES);
         // The pre-index fold from 2fd0831. Resolve an event's owner by id,
         // including owners outside this ticket, before applying the limit.
@@ -360,15 +361,7 @@ impl<'a> Reader<'a> {
                 let event = event(r)?;
                 let state: Option<String> = r.get(6)?;
                 let round = state.as_deref().zip(r.get::<_, Option<i64>>(7)?);
-                let folded = folded_from_feed(
-                    &event.kind,
-                    event.seq,
-                    event.job,
-                    event.turn,
-                    fold.root,
-                    fold.resumed,
-                    round,
-                );
+                let folded = event.folded_from_feed(fold.root, fold.resumed, round);
                 Ok((!folded).then_some(event))
             },
         )?;

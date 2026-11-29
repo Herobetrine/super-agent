@@ -33,6 +33,7 @@ pub mod owner;
 pub mod pause;
 mod power;
 pub mod protocol;
+mod questions;
 pub mod operations;
 pub mod project_git;
 pub mod resilience;
@@ -45,7 +46,7 @@ pub mod stuck;
 pub mod trials;
 
 pub use activity::{ActivityPhase, BadgeTone, JobActivity, RetryInfo};
-pub use engine::{CreateParams, Engine, EngineOptions};
+pub use engine::{CancelJobError, CreateParams, Engine, EngineOptions};
 pub use follow_queue::{FollowOutcome, Promotion, NotQueued, ResumeConfirmationRequired};
 pub use sa_store::{HoldReason, QueuedFollow};
 pub use pause::PauseStatus;
