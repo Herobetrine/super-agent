@@ -168,51 +168,7 @@ CREATE INDEX IF NOT EXISTS native_sessions_job ON native_sessions(job,turn);";
 /// scheduler pragmas: `busy_timeout=5000; journal_mode=WAL; synchronous=FULL;
 /// foreign_keys=ON; journal_size_limit=134217728`.
 pub fn open_journal(dir: &Path) -> Result<Connection> {
-    open_with_migrations(dir, MIGRATIONS)
-        .and_then(upgrade_review_receipts)
-        .map_err(|error| classify_open_error(dir, error))
-}
-
-// A review build of M1.2 already wrote generation 3. Upgrade its trigger
-// once, without a journal snapshot or a rewrite of the existing tables.
-fn upgrade_review_receipts(mut conn: Connection) -> Result<Connection> {
-    const LEGACY: &str = "SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='job_terminal_receipt'";
-    if !conn.prepare(LEGACY)?.exists([])? { return Ok(conn); }
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if tx.prepare(LEGACY)?.exists([])? {
-        tx.execute_batch("DROP TRIGGER job_terminal_receipt")?;
-        tx.execute_batch(TERMINAL_RECEIPT)?;
-        // Recover unconfirmed rows the draft disposed beneath a still
-        // runnable ticket. A cancelled ancestor cannot be continued.
-        tx.execute_batch("WITH RECURSIVE ancestors(holder,id) AS (
-            SELECT DISTINCT parent,parent FROM receipts WHERE disposed='parent_ended'
-              AND delivered_turn IS NULL AND committed IS NULL
-            UNION ALL SELECT a.holder,j.parent FROM ancestors a JOIN jobs j ON j.id=a.id
-              WHERE j.state!='cancelled' AND j.parent IS NOT NULL)
-            UPDATE receipts SET disposed=NULL WHERE disposed='parent_ended' AND delivered_turn IS NULL
-              AND committed IS NULL AND parent IN (
-                SELECT a.holder FROM ancestors a JOIN jobs root ON root.id=a.id
-                WHERE root.parent IS NULL AND root.state NOT IN ('done','cancelled')
-                  AND NOT EXISTS(SELECT 1 FROM follow_queue_status s WHERE s.job=root.id AND s.hold='stopped'))")?;
-        // The old single-job action is already authoritative. Enrich
-        // undelivered receipts only where its ticket, job and turn agree.
-        tx.execute_batch("WITH actions AS MATERIALIZED (
-            SELECT r.id,e.seq AS action,e.payload,
-                (SELECT s.seq FROM events s WHERE s.ticket=r.ticket AND s.job=r.job AND s.turn=r.turn
-                 AND s.kind='cancelled' AND s.seq<e.seq ORDER BY s.seq DESC LIMIT 1) AS stopped
-            FROM receipts r JOIN events e ON e.ticket=r.ticket AND e.job=r.job AND e.turn=r.turn
-            WHERE r.state='cancelled' AND r.committed IS NULL AND e.kind='job.cancelled'
-              AND json_extract(e.payload,'$.by')='user')
-            UPDATE receipts AS r SET outcome=json_patch(json_object('status','cancelled','by',json_extract(a.payload,'$.by'),
-                'reason',coalesce(json_extract(a.payload,'$.reason'),json_extract(s.payload,'$')),
-                'action_seq',a.action,'event_seq',coalesce(a.stopped,a.action),'reply_seq',r.reply_seq),
-                    CASE WHEN r.reply_seq IS NOT NULL AND r.outcome IS NOT NULL
-                      THEN json_object('reply_outcome',json(r.outcome)) ELSE '{}' END),
-                result=CASE WHEN r.reply_seq IS NULL THEN coalesce(json_extract(a.payload,'$.reason'),json_extract(s.payload,'$')) ELSE r.result END
-            FROM actions a LEFT JOIN events s ON s.seq=a.stopped WHERE r.id=a.id")?;
-    }
-    tx.commit()?;
-    Ok(conn)
+    open_with_migrations(dir, MIGRATIONS).map_err(|error| classify_open_error(dir, error))
 }
 
 struct Migration {
@@ -260,7 +216,7 @@ fn migrate_receipts(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-const TERMINAL_RECEIPT: &str = "CREATE TRIGGER job_terminal_receipt_v3 AFTER UPDATE OF state ON jobs
+const TERMINAL_RECEIPT: &str = "CREATE TRIGGER job_terminal_receipt AFTER UPDATE OF state ON jobs
         WHEN NEW.state IN ('done','partial','failed','cancelled')
          AND OLD.state NOT IN ('done','partial','failed','cancelled')
         BEGIN

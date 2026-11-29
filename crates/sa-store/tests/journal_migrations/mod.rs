@@ -57,34 +57,31 @@ fn receipt_upgrade_preserves_v2_rows_without_a_snapshot_or_backfill() {
 }
 
 #[test]
-fn review_v3_reopen_restores_only_redeliverable_receipts() {
+fn receipts_stay_pending_while_the_ticket_can_run_and_are_disposed_when_it_ends() {
     let dir = tempfile::tempdir().unwrap();
     let db = open_journal(dir.path()).unwrap();
     db.execute_batch("INSERT INTO tickets(id,goal,cwd,writes,lead,created) VALUES(1,'g','.',0,'codex',0);
         INSERT INTO jobs(id,ticket,parent,agent,body,writing,depth,state) VALUES
-          (1,1,NULL,'codex','root',0,0,'failed'),(2,1,1,'claude','partial',0,1,'partial'),
-          (3,1,1,'claude','cancelled',0,1,'cancelled'),(4,1,2,'codex','child',0,2,'done'),
-          (5,1,3,'codex','stopped child',0,2,'cancelled');
-        DROP TRIGGER job_terminal_receipt_v3;
-        CREATE TRIGGER job_terminal_receipt AFTER UPDATE OF state ON jobs BEGIN SELECT 1; END;
-        INSERT INTO receipts(ticket,parent,job,turn,state,created,disposed) VALUES
-          (1,1,2,1,'partial',0,'parent_ended'),(1,2,4,1,'done',0,'parent_ended'),
-          (1,3,5,1,'done',0,'parent_ended'),(1,1,3,1,'cancelled',0,'parent_ended');
-        INSERT INTO events(ts,ticket,job,turn,kind,payload,sha256) VALUES
-          (0,1,3,1,'cancelled',json_quote('older cancellation'),''),
-          (0,1,3,1,'job.cancelled',json_object('by','user','reason','older cancellation'),'');").unwrap();
-    drop(db);
-    let db = open_journal(dir.path()).unwrap();
+          (1,1,NULL,'codex','root',0,0,'waiting'),(2,1,1,'claude','child',0,1,'running'),
+          (3,1,2,'codex','grandchild',0,2,'running'),(4,1,1,'claude','stopped',0,1,'running'),
+          (5,1,4,'codex','under stopped',0,2,'running');
+        UPDATE jobs SET state='done' WHERE id IN (2,3);
+        UPDATE jobs SET state='done' WHERE id=5;").unwrap();
     let pending = || db.query_row("SELECT count(*) FROM receipts WHERE disposed IS NULL",[],|r|r.get::<_,i64>(0)).unwrap();
-    assert_eq!(db.query_row("SELECT count(*) FROM receipts WHERE job=3 AND result='older cancellation'
-        AND json_extract(outcome,'$.by')='user' AND json_extract(outcome,'$.action_seq')=2",[],|r|r.get::<_,i64>(0)).unwrap(),1);
-    assert_eq!(pending(),3);
-    db.execute("UPDATE jobs SET state='queued' WHERE id=1",[]).unwrap();
+    // Receipts for 2 (to the root), 3 (to 2) and 5 (to 4).
+    assert_eq!(pending(), 3);
+    // A cancelled parent can never run again: its pending receipts are disposed.
+    db.execute("UPDATE jobs SET state='cancelled' WHERE id=4",[]).unwrap();
+    assert_eq!(db.query_row("SELECT disposed FROM receipts WHERE job=5",[],|r| r.get::<_,String>(0)).unwrap(), "parent_ended");
+    // Receipt for 4 itself goes to the still-runnable root.
+    assert_eq!(pending(), 3);
+    // A failed root can still be retried: nothing is disposed.
     db.execute("UPDATE jobs SET state='failed' WHERE id=1",[]).unwrap();
-    assert_eq!(pending(),3);
+    assert_eq!(pending(), 3);
+    // Once the ticket's root is done, every pending receipt in the ticket is disposed.
     db.execute("UPDATE jobs SET state='queued' WHERE id=1",[]).unwrap();
     db.execute("UPDATE jobs SET state='done' WHERE id=1",[]).unwrap();
-    assert_eq!(pending(),0);
+    assert_eq!(pending(), 0);
     assert!(backup::latest_snapshot(dir.path()).is_none());
 }
 
