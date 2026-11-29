@@ -2922,6 +2922,22 @@ impl Inner {
             .get(&job.agent)
             .cloned()
             .ok_or_else(|| route_error(crate::resilience::CODE_ROUTE_NOT_CONFIGURED, "执行端不可用".into()))?;
+        // Claude rediscovers the selected provider before spawning. Its probes reuse
+        // completed adapter results, but a persisted engine menu cannot warm them.
+        if job.is_root() && job.agent == "claude" {
+            // Full discoveries are serialized per harness, including across config revisions.
+            let refresh = lock(&self.catalogs).iter().find_map(|(key, flight)| {
+                matches!(key, CatalogKey::Full(agent, _) if agent == &job.agent).then(|| flight.clone())
+            });
+            if let Some(refresh) = refresh {
+                tokio::select! {
+                    _ = turn.cancel.cancelled() => return Err(anyhow!("任务已中止").into()),
+                    _ = refresh => {}
+                }
+                // Even a failed refresh leaves the adapter's own preflight in charge.
+                turn.ensure_current()?;
+            }
+        }
         let request = RunRequest {
             ticket: job.ticket,
             job: job.id,

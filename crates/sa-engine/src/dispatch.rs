@@ -267,7 +267,7 @@ fn check(q: &Q, turn: &Turn, cmd: &Value) -> Result<Option<Child>> {
         return Err(forbidden("只有当前获授权的主控可指定子任务模型、思考强度、路由选项和权限"));
     }
     if !job.is_root() && body.trim() == job.body.trim() {
-        return Err(rejected("[invalid] Do your assignment yourself, or report that you cannot."));
+        return Err(rejected("[invalid] This is your own assignment. Carry it out yourself in this turn. Do not delegate it."));
     }
     let requested = o.get("permission_profile").and_then(Value::as_str);
     if has_profile && !requested.is_some_and(|r| p::child_profiles(&job.profile).contains(&r)) {

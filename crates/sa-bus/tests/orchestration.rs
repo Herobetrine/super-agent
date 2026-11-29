@@ -279,7 +279,7 @@ async fn collaborator_can_delegate_a_subtask_but_cannot_copy_its_assignment() {
     let err = call(&peer, "delegate", json!({"to":"codex","body":"Review the change\t"}))
         .await
         .unwrap_err();
-    assert!(err.starts_with("[invalid]") && err.contains("yourself"), "{err}");
+    assert_eq!(err, "[invalid] This is your own assignment. Carry it out yourself in this turn. Do not delegate it.");
     assert_eq!(f.fx.int("SELECT count(*) FROM jobs WHERE depth=2"), 0);
     call(&peer, "delegate", json!({"to":"codex","body":"Check the event cursor"}))
         .await

@@ -136,6 +136,137 @@ fn sys(home: &std::path::Path) -> Sys {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cold_claude_lead_joins_discovery_for_its_persisted_route() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    const MODEL: &str = "claude-haiku-5-5";
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let requests = Arc::new(AtomicUsize::new(0));
+    let refreshing = common::Gate::new();
+    let release = common::Gate::new();
+    let overlap = common::Gate::new();
+    let server = tokio::spawn({
+        let (requests, refreshing, release, overlap) =
+            (requests.clone(), refreshing.clone(), release.clone(), overlap.clone());
+        async move {
+            loop {
+                let (socket, _) = listener.accept().await.unwrap();
+                let (refreshing, release, overlap) = (refreshing.clone(), release.clone(), overlap.clone());
+                let n = requests.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut reader = tokio::io::BufReader::new(socket);
+                    let mut line = String::new();
+                    reader.read_line(&mut line).await.unwrap();
+                    assert!(line.starts_with("GET /v1/models"));
+                    loop {
+                        line.clear();
+                        if reader.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                            break;
+                        }
+                    }
+                    // First GET primes the original journal. Hold the reopened engine's
+                    // refresh. An independent launch probe would receive an incomplete list.
+                    let model = match n {
+                        0 => MODEL,
+                        1 => {
+                            refreshing.open();
+                            release.wait().await;
+                            MODEL
+                        }
+                        _ => {
+                            overlap.open();
+                            "other-model"
+                        }
+                    };
+                    let body = json!({"data":[{"id":model}],"has_more":false}).to_string();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    reader.into_inner().write_all(response.as_bytes()).await.unwrap();
+                });
+            }
+        }
+    });
+
+    let mut fx = common::Fx::new(
+        common::script(|_| async { panic!("unexpected fake turn") }),
+        common::t1_catalog(),
+    );
+    fx.engine.close().await;
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path();
+    let mut env = sys(path);
+    env.set("PATH", path.to_string_lossy());
+    std::fs::copy(
+        env!("CARGO_BIN_EXE_sa-replay-cli"),
+        path.join(format!("claude{}", std::env::consts::EXE_SUFFIX)),
+    )
+    .unwrap();
+    let script = path.join("turn.jsonl");
+    let transcript = [
+        json!({"expect_args":{"pair":["--model",MODEL],"present":true}}),
+        json!({"expect":{"record":{"type":"user"}}}),
+        json!({"emit":{"type":"system","subtype":"init","session_id":"cold-lead","model":MODEL}}),
+        json!({"emit":{"type":"result","subtype":"success","session_id":"cold-lead","result":"first turn complete","is_error":false}}),
+        json!({"wait_for_close":true}),
+    ];
+    std::fs::write(
+        &script,
+        transcript.iter().map(Value::to_string).collect::<Vec<_>>().join("\n"),
+    )
+    .unwrap();
+    env.set("SA_REPLAY_SCRIPT", script.to_string_lossy());
+    env.set("SA_REPLAY_RECEIPT", path.join("calls").to_string_lossy());
+    std::fs::create_dir(path.join(".claude")).unwrap();
+    std::fs::write(
+        path.join(".claude/settings.json"),
+        json!({"env":{
+            "ANTHROPIC_BASE_URL":base,"ANTHROPIC_AUTH_TOKEN":"fixture-only"
+        }})
+        .to_string(),
+    )
+    .unwrap();
+
+    let open = || sa_engine::Engine::open(&fx.data, vec![Arc::new(Claude::new(env.clone()))], common::quiet()).unwrap();
+    fx.engine = open();
+    let catalog = fx.engine.request_catalog("claude", true).await.unwrap();
+    let provider = catalog["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["catalog_complete"] == true && p["models"].as_array().unwrap().iter().any(|m| m["id"] == MODEL))
+        .unwrap();
+    let mut params = fx.params().lead("claude").profile("readonly");
+    params.selections = Some(json!({"claude":{"provider":provider["id"],"mode":"cli","model":MODEL}}));
+    let ticket = fx.create(params).await;
+    fx.engine.close().await;
+    fx.engine = open();
+    let (_, refresh) = fx.engine.catalog_updates("claude", true);
+    tokio::time::timeout(std::time::Duration::from_secs(10), refreshing.wait())
+        .await
+        .unwrap();
+    fx.engine.start().unwrap();
+    fx.until(|| fx.int("SELECT count(*) FROM events WHERE kind='context.selection'") == 1)
+        .await;
+    let early = tokio::time::timeout(std::time::Duration::from_millis(300), overlap.wait()).await;
+    release.open();
+    refresh.unwrap().await.unwrap();
+    assert!(early.is_err(), "launch issued a competing model probe");
+    fx.finish(ticket, "done").await;
+    assert_eq!(fx.int("SELECT count(*) FROM events WHERE kind='turn.admitted'"), 1);
+    assert_eq!(
+        fx.int("SELECT count(*) FROM events WHERE kind='turn.retry_scheduled'"),
+        0
+    );
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
+    fx.engine.close().await;
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn claude_full_access_turn_sends_through_the_bus() {
     if std::env::var("SA_LOCAL_GATEWAY_CLI").is_err() {
         eprintln!("set SA_LOCAL_GATEWAY_CLI=1 to run the installed Claude CLI against loopback stubs");
