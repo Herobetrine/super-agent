@@ -254,7 +254,7 @@ fn act(seq: i64, category: &str, state: &str, label: &str) -> EventView {
 
 fn select_level(w: &mut Window, level: Level) {
     let current = w.ui.state().timeline_level;
-    w.ui.get_by_label(&format!("显示：{} ▾", current.label()))
+    w.ui.get_by_label(&format!("显示：{}", current.label()))
         .click();
     w.ui.run_steps(2);
     w.ui.get_by_label(level.label()).click();
@@ -866,14 +866,15 @@ fn narrow_header_shows_an_icon_and_short_name_with_the_level_on_hover() {
     let mut w = Window::new(false);
     w.show(snapshot(), true);
     w.ui.run_steps(3);
-    assert!(w.painted("显示：全部过程 ▾"));
+    let wide = format!("显示：全部过程 {}", egui_phosphor::regular::CARET_DOWN);
+    assert!(w.painted(&wide));
     w.ui.set_size(egui::vec2(500., 860.));
     w.ui.run_steps(3);
     let short = format!("{}  全部", egui_phosphor::regular::LIST);
     assert!(w.painted(&short));
-    assert!(!w.painted("显示：全部过程 ▾"));
+    assert!(!w.painted(&wide));
     assert!(w.ui.query_by_label("时间线显示：全部过程").is_none());
-    w.ui.get_by_label("显示：全部过程 ▾").hover();
+    w.ui.get_by_label("显示：全部过程").hover();
     w.ui.run_steps(50);
     assert!(w.ui.query_by_label("时间线显示：全部过程").is_some());
 }

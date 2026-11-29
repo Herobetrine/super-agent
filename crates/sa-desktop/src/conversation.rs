@@ -681,11 +681,12 @@ impl App {
     pub(crate) fn timeline_selector(&mut self, ui: &mut Ui, compact: bool) {
         let pal = self.pal.clone();
         let level = self.timeline_level;
-        let name = format!("显示：{} ▾", level.label());
+        // The caret comes from the icon font; a text "▾" is missing from the UI fonts.
+        let name = format!("显示：{}", level.label());
         let button = if compact {
             widgets::quiet_button(ui, icon::LIST, level.short(), &pal, false)
         } else {
-            widgets::quiet_button(ui, "", &name, &pal, false)
+            widgets::quiet_button(ui, "", &format!("{name} {}", icon::CARET_DOWN), &pal, false)
         };
         // The short form keeps the full name for assistive technology.
         button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &name));
