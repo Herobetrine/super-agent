@@ -23,6 +23,7 @@ struct Slow {
     delay: Duration,
     gate: Gate,
     full: AtomicUsize,
+    full_polls: Arc<AtomicUsize>,
     selected: AtomicUsize,
     revision: AtomicUsize,
     fail: AtomicBool,
@@ -39,6 +40,7 @@ impl Slow {
             delay,
             gate: Gate::new(),
             full: 0.into(),
+            full_polls: Arc::new(AtomicUsize::new(0)),
             selected: 0.into(),
             revision: 0.into(),
             fail: false.into(),
@@ -74,10 +76,16 @@ impl Adapter for Slow {
     fn catalog(&self) -> BoxFuture<'static, anyhow::Result<Catalog>> {
         self.full.fetch_add(1, SeqCst);
         let (delay, gate, fail) = (self.delay, self.gate.clone(), self.fail.load(SeqCst));
+        let polls = self.full_polls.clone();
         let generation = self.revision.load(SeqCst);
         let catalog = self.inner.catalog();
         Box::pin(async move {
-            gate.wait().await;
+            let waiting = gate.wait();
+            tokio::pin!(waiting);
+            std::future::poll_fn(|cx| {
+                polls.fetch_add(1, SeqCst);
+                waiting.as_mut().poll(cx)
+            }).await;
             tokio::time::sleep(delay).await;
             anyhow::ensure!(!fail, "injected catalog failure");
             let mut value = catalog.await?.value;
@@ -187,6 +195,93 @@ async fn cold_admissions_share_slow_refresh_then_restart_uses_persisted_menu() {
     assert_eq!(value["cli"]["version"], "1.2.3");
     assert!(row["fingerprint"].as_str().unwrap().contains("1.2.3"));
     fx.engine.close().await;
+}
+
+#[tokio::test]
+async fn cold_selected_leads_use_a_matching_cache_or_join_the_refresh_before_probing() {
+    let _fixture = FIXTURES.read().await;
+    for (agent, provider, model) in [
+        ("antigravity", "google", "gemini-4-hydrogen-low"),
+        ("codex", "test-local", "gpt-6.2-sol"),
+    ] {
+        for revision_changed in [false, true] {
+            let selected = json!({
+                "provider":provider, "model":model, "mode":"cli", "reasoning_effort":"low",
+            });
+            let mut catalog = t1_catalog();
+            catalog["providers"] = json!([{"id":provider,"models":[
+                {"id":model,"reasoningEfforts":["low"]},
+            ]}]);
+            catalog["default"] = selected.clone();
+            let mut fx = Fx::new(script(|_| async { Ok("done".into()) }), catalog);
+            let original = Slow::new(&fx, agent, false, Duration::ZERO);
+            original.gate.open();
+            reopen(&mut fx, std::slice::from_ref(&original)).await;
+            let saved = fx.engine.request_catalog(agent, true).await.unwrap();
+            assert!(
+                sa_engine::protocol::options(Some(&saved), Some(&selected))
+                    .unwrap()
+                    .is_some()
+            );
+            let mut params = fx.params().lead(agent);
+            params.selections = Some(json!({(agent): selected}));
+            let ticket = fx.create(params).await;
+
+            let slow = Slow::new(&fx, agent, false, Duration::ZERO);
+            slow.revision.store(usize::from(revision_changed), SeqCst);
+            reopen(&mut fx, std::slice::from_ref(&slow)).await;
+            let (_, refresh) = fx.engine.catalog_updates(agent, true);
+            fx.until(|| slow.full_polls.load(SeqCst) == 1).await;
+            fx.engine.start().unwrap();
+            if revision_changed {
+                // The background refresh is parked after its first poll.
+                // The admission is the only other poller until we open the gate.
+                fx.until(|| slow.full_polls.load(SeqCst) > 1 || slow.selected.load(SeqCst) > 0)
+                    .await;
+                assert_eq!(slow.selected.load(SeqCst), 0);
+                assert_eq!(
+                    fx.int("SELECT count(*) FROM events WHERE kind='route.requested'"),
+                    0
+                );
+                slow.gate.open();
+            }
+            fx.finish(ticket, "done").await;
+            assert_eq!(
+                fx.shared
+                    .calls(|c| (c.req.ticket == ticket).then(|| c.req.route.clone())),
+                [Route {
+                    provider: provider.into(),
+                    model: model.into(),
+                    mode: "cli".into(),
+                    reasoning_effort: Some("low".into()),
+                    options: Default::default(),
+                }]
+            );
+            assert_eq!(
+                fx.int("SELECT count(*) FROM events WHERE kind='turn.admitted'"),
+                1
+            );
+            assert_eq!(
+                fx.int("SELECT count(*) FROM events WHERE kind='turn.retry_scheduled'"),
+                0
+            );
+            assert_eq!(
+                fx.int("SELECT turn FROM events WHERE kind='route.requested'"),
+                1
+            );
+            assert_eq!(slow.full.load(SeqCst), 1);
+            assert_eq!(slow.selected.load(SeqCst), 0);
+            if !revision_changed {
+                assert!(
+                    !slow.gate.is_open(),
+                    "admission must use the matching snapshot"
+                );
+                slow.gate.open();
+            }
+            refresh.unwrap().await.unwrap();
+            fx.engine.close().await;
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -581,8 +676,8 @@ async fn failover_uses_completed_refresh_for_its_only_provisional_alternative() 
     fx.engine.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn expired_menu_miss_uses_one_targeted_probe_before_running() {
+#[tokio::test]
+async fn expired_menu_miss_uses_one_targeted_probe_after_the_full_refresh() {
     let _fixture = FIXTURES.write().await;
     let mut fx = fixture();
     let lead = Slow::new(&fx, "codex", true, Duration::ZERO);
@@ -607,7 +702,19 @@ async fn expired_menu_miss_uses_one_targeted_probe_before_running() {
         1,
         "creation checks the miss once"
     );
-    packet(&fx, id).await;
+    let (_, refresh) = fx.engine.catalog_updates("codex", true);
+    fx.until(|| fresh.full_polls.load(SeqCst) == 1).await;
+    fx.engine.start().unwrap();
+    fx.until(|| fresh.full_polls.load(SeqCst) > 1 || fresh.selected.load(SeqCst) > 1)
+        .await;
+    assert_eq!(
+        fresh.selected.load(SeqCst),
+        1,
+        "admission waits for the full refresh"
+    );
+    fresh.gate.open();
+    refresh.unwrap().await.unwrap();
+    received_packet(&fx, id).await;
     assert_eq!(
         fresh.selected.load(SeqCst),
         2,
@@ -617,8 +724,7 @@ async fn expired_menu_miss_uses_one_targeted_probe_before_running() {
         fx.shared.calls(|c| Some(c.req.route.model.clone())),
         ["new-model"]
     );
-    fx.until(|| fresh.full.load(SeqCst) == 1).await;
-    fresh.gate.open();
+    assert_eq!(fresh.full.load(SeqCst), 1);
     fx.finish(id, "done").await;
     fx.engine.close().await;
 }

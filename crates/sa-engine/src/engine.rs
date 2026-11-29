@@ -2580,30 +2580,25 @@ impl Inner {
     }
 
     fn catalog_request(self: &Arc<Self>, name: &str, route: Option<Route>) -> CatalogFuture {
-        let Some(route) = route else { return self.catalog(name) };
-        let revision = self.adapters.get(name).map(|a| a.catalog_revision()).unwrap_or_default();
-        let key = CatalogKey::Selected(name.into(), revision, route.clone());
+        let Some(route) = route else {
+            return self.catalog(name);
+        };
+        self.selected_catalog_request(name, route)
+            .unwrap_or_else(|| self.catalog(name))
+    }
+
+    fn selected_catalog_request(self: &Arc<Self>, name: &str, route: Route) -> Option<CatalogFuture> {
+        let adapter = self.adapters.get(name)?;
+        let key = CatalogKey::Selected(name.into(), adapter.catalog_revision(), route.clone());
         let mut map = lock(&self.catalogs);
         if let Some(f) = map.get(&key) {
-            return f.clone();
+            return Some(f.clone());
         }
-        let probe = match self.adapters.get(name) {
-            Some(adapter) => match adapter.catalog_for_route(route) {
-                Some(probe) => Some(probe),
-                None => {
-                    drop(map);
-                    return self.catalog(name);
-                }
-            },
-            None => None,
-        };
+        let probe = adapter.catalog_for_route(route)?;
         let weak = Arc::downgrade(self);
         let completed_key = key.clone();
         let fut: BoxFuture<'static, Result<Value, String>> = Box::pin(async move {
-            let r = match probe {
-                Some(probe) => probe.await.map(|c| c.value).map_err(|e| e.to_string()),
-                None => Err("执行端不可用".to_string()),
-            };
+            let r = probe.await.map(|c| c.value).map_err(|e| e.to_string());
             if let Some(inner) = weak.upgrade() {
                 lock(&inner.catalogs).remove(&completed_key);
             }
@@ -2611,7 +2606,56 @@ impl Inner {
         });
         let shared = fut.shared();
         map.insert(key, shared.clone());
-        shared
+        Some(shared)
+    }
+
+    async fn selected_admission_catalog(
+        self: &Arc<Self>,
+        turn: &Turn,
+        selection: &Value,
+        mut route: Route,
+        refresh: Option<CatalogFuture>,
+    ) -> Result<Value, TurnError> {
+        let name = &turn.job.agent;
+        let refresh = refresh.or_else(|| {
+            let key = CatalogKey::Full(name.clone(), self.adapters.get(name)?.catalog_revision());
+            lock(&self.catalogs).get(&key).cloned()
+        });
+        // A full flight publishes its cache entry before leaving the flight
+        // map. Read the cache after finding the flight so a just-finished
+        // discovery can still satisfy the selection.
+        if let Some(cached) = self.cached_route(name, selection) {
+            return Ok(cached);
+        }
+        // The local catalog is provisional. Finish the current discovery
+        // before starting a standalone probe on a cache miss.
+        let discovered = if let Some(refresh) = refresh {
+            let result = tokio::select! {
+                _ = turn.cancel.cancelled() => return Err(anyhow!("任务已中止").into()),
+                result = refresh => result,
+            };
+            match result {
+                Ok(cat) if matches!(p::options(Some(&cat), Some(selection)), Ok(Some(_))) => {
+                    return Ok(cat);
+                }
+                other => Some(other),
+            }
+        } else {
+            None
+        };
+        // Preserve exact-route discovery for adapters that support it. For
+        // others a completed full flight already provides their probe result.
+        if !route.options.is_empty() {
+            let _ = self.sanitize_stored_options(name, &mut route);
+        }
+        let catalog = match self.selected_catalog_request(name, route) {
+            Some(probe) => probe.await,
+            None => match discovered {
+                Some(result) => result,
+                None => self.catalog(name).await,
+            },
+        };
+        catalog.map_err(|message| route_error(crate::resilience::CODE_ROUTE_PROBE_FAILED, message))
     }
 
     /// `snapshot(cwd, names)` (S:144-174).
@@ -3254,21 +3298,7 @@ impl Inner {
                 malformed_options = true;
             }
             let route = p::route(Some(&value)).map_err(|e| TurnError::Engine(anyhow!(e)))?;
-            let cat = match self.cached_route(&job.agent, &value) {
-                Some(cat) => cat,
-                None if own_is_local && own.as_ref().is_some_and(|cat|
-                    matches!(p::options(Some(cat), Some(&value)), Ok(Some(_)))) =>
-                    own.expect("local catalog matched"),
-                None => {
-                    // Probes also receive the stored route. Strip stale options before
-                    // invoking the adapter, then journal the dropped keys when binding.
-                    let mut probe = route;
-                    if !probe.options.is_empty() {
-                        let _ = self.sanitize_stored_options(&job.agent, &mut probe);
-                    }
-                    self.catalog_request(&job.agent, Some(probe)).await.map_err(probe_error)?
-                }
-            };
+            let cat = self.selected_admission_catalog(turn, &value, route, own_refresh).await?;
             (cat, Some(value))
         } else {
             // A successful but incomplete catalog may have no usable default.
