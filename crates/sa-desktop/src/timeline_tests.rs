@@ -2,6 +2,7 @@
 //! the step 1 benchmark.
 use crate::app::App;
 use crate::cli::Options;
+use crate::data::DataSource;
 use crate::timeline::Level;
 use crate::virtual_list::RowKind;
 use crate::worker::{Cmd, Msg, Worker};
@@ -664,8 +665,14 @@ fn all_level_lays_out_rows_like_the_previous_feed() {
     let mut tops = Vec::new();
     for baseline in [true, false] {
         let mut w = Window::with(baseline, true);
+        // Measure every label in one viewport, at the same wrapping width.
+        // Off-screen rows need not exist in the virtual list's accessibility tree.
+        w.ui.set_size(egui::vec2(1280., 1600.));
         w.show(s.clone(), true);
         w.ui.run_steps(4);
+        if !baseline {
+            assert_eq!(w.reading().last_max, 0.0, "the layout fixture must fit");
+        }
         let y: Vec<f32> = labels
             .iter()
             .map(|l| w.ui.get_by_label(l).rect().top())
