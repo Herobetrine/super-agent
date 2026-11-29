@@ -119,6 +119,182 @@ impl Adapter for Slow {
     }
 }
 
+enum RevisionScenario {
+    OldFailure(Gate),
+    Churn { offers_review: bool },
+}
+
+struct RevisionProbe {
+    inner: Arc<dyn Adapter>,
+    revision: AtomicUsize,
+    full: AtomicUsize,
+    scenario: RevisionScenario,
+}
+
+impl Adapter for RevisionProbe {
+    fn agent(&self) -> &'static str {
+        "codex"
+    }
+
+    fn local_catalog(&self) -> Value {
+        if matches!(self.scenario, RevisionScenario::OldFailure(_)) {
+            self.revision.store(1, SeqCst);
+        }
+        Value::Null
+    }
+
+    fn catalog_revision(&self) -> String {
+        self.revision.load(SeqCst).to_string()
+    }
+
+    fn catalog(&self) -> BoxFuture<'static, anyhow::Result<Catalog>> {
+        self.full.fetch_add(1, SeqCst);
+        match &self.scenario {
+            RevisionScenario::OldFailure(gate) if self.revision.load(SeqCst) == 0 => {
+                let gate = gate.clone();
+                Box::pin(async move {
+                    gate.wait().await;
+                    anyhow::bail!("revision A discovery failed");
+                })
+            }
+            RevisionScenario::OldFailure(_) => self.inner.catalog(),
+            RevisionScenario::Churn { offers_review } => {
+                self.revision.fetch_add(1, SeqCst);
+                let mut value = t1_catalog();
+                if !offers_review {
+                    value["providers"][0]["models"] = json!([{"id":"default"}]);
+                }
+                Box::pin(async move {
+                    tokio::task::yield_now().await;
+                    Ok(Catalog { value })
+                })
+            }
+        }
+    }
+
+    fn run(
+        &self,
+        req: RunRequest,
+        host: Arc<dyn TurnHost>,
+        events: EventSink,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'static, Result<RunOutcome, AdapterError>> {
+        self.inner.run(req, host, events, cancel)
+    }
+}
+
+async fn cold_review_ticket(scenario: RevisionScenario) -> (Fx, i64, Arc<RevisionProbe>) {
+    let mut fx = fixture();
+    let mut params = fx.params().profile("full");
+    params.selections =
+        Some(json!({"codex":{"provider":"test-local","model":"review","mode":"cli"}}));
+    let ticket = fx.create(params).await;
+    fx.engine
+        .db()
+        .tx(|q| q.run("DELETE FROM catalog_cache", &[]))
+        .unwrap();
+    fx.engine.close().await;
+    let adapter = Arc::new(RevisionProbe {
+        inner: adapters(&fx.shared)
+            .into_iter()
+            .find(|a| a.agent() == "codex")
+            .unwrap(),
+        revision: 0.into(),
+        full: 0.into(),
+        scenario,
+    });
+    fx.engine = Engine::open(&fx.data, vec![adapter.clone()], quiet()).unwrap();
+    (fx, ticket, adapter)
+}
+
+#[tokio::test]
+async fn old_catalog_failure_is_retried_with_the_revision_current_when_admission_waits() {
+    let _fixture = FIXTURES.read().await;
+    let release = Gate::new();
+    let (fx, ticket, adapter) =
+        cold_review_ticket(RevisionScenario::OldFailure(release.clone())).await;
+    let (_, old) = fx.engine.catalog_updates("codex", true);
+    fx.until(|| adapter.full.load(SeqCst) == 1).await;
+    fx.engine.start().unwrap();
+    fx.until(|| adapter.revision.load(SeqCst) == 1).await;
+    assert_eq!(
+        fx.int("SELECT count(*) FROM events WHERE kind='route.requested'"),
+        0
+    );
+    release.open();
+    assert_eq!(
+        old.unwrap().await.unwrap_err(),
+        "revision A discovery failed"
+    );
+    fx.until(|| {
+        root_state(&fx.engine, ticket) == "done"
+            || fx.int("SELECT count(*) FROM events WHERE kind='turn.retry_scheduled'") > 0
+    })
+    .await;
+    assert_eq!(
+        fx.int("SELECT count(*) FROM events WHERE kind='turn.retry_scheduled'"),
+        0
+    );
+    assert_eq!(
+        fx.shared.calls(|c| Some(c.req.route.model.clone())),
+        ["review"]
+    );
+    assert_eq!(adapter.full.load(SeqCst), 2);
+    fx.engine.close().await;
+}
+
+#[tokio::test]
+async fn catalog_revision_churn_caps_rediscovery_and_releases_the_writer_slot() {
+    let _fixture = FIXTURES.read().await;
+    for offers_review in [true, false] {
+        let (fx, ticket, adapter) =
+            cold_review_ticket(RevisionScenario::Churn { offers_review }).await;
+        assert_eq!(fx.int("SELECT count(*) FROM jobs WHERE writing=1"), 1);
+        fx.engine.start().unwrap();
+        fx.until(|| {
+            root_state(&fx.engine, ticket) == "done"
+                || fx.int("SELECT count(*) FROM events WHERE kind='turn.retry_scheduled'") > 0
+                || adapter.full.load(SeqCst) > 3
+        })
+        .await;
+        assert_eq!(
+            adapter.full.load(SeqCst),
+            3,
+            "initial probe plus two rediscoveries"
+        );
+        fx.until(|| fx.engine.active_count() == 0).await;
+        assert_eq!(
+            fx.int("SELECT count(*) FROM events WHERE kind='turn.admitted'"),
+            1
+        );
+        if offers_review {
+            assert_eq!(
+                fx.shared.calls(|c| Some(c.req.route.model.clone())),
+                ["review"]
+            );
+            assert_eq!(
+                fx.int("SELECT count(*) FROM events WHERE kind='turn.retry_scheduled'"),
+                0
+            );
+        } else {
+            assert_eq!(
+                fx.int("SELECT count(*) FROM events WHERE kind='route.requested'"),
+                0
+            );
+            let retries = payloads(
+                &fx,
+                "SELECT payload FROM events WHERE kind='turn.retry_scheduled'",
+            );
+            assert_eq!(retries.len(), 1);
+            assert_eq!(
+                retries[0]["code"],
+                sa_engine::resilience::CODE_ROUTE_PROBE_FAILED
+            );
+        }
+        fx.engine.close().await;
+    }
+}
+
 fn fixture() -> Fx {
     Fx::new(script(|_| async { Ok("done".into()) }), t1_catalog())
 }

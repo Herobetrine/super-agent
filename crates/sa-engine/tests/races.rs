@@ -168,7 +168,11 @@ impl Race {
     }
 
     async fn next(&mut self) -> Call {
-        tokio::time::timeout(LIMIT, async {
+        self.next_within(LIMIT).await
+    }
+
+    async fn next_within(&mut self, limit: Duration) -> Call {
+        tokio::time::timeout(limit, async {
             loop {
                 if let Ok(call) = self.calls.try_recv() {
                     return call;
@@ -476,6 +480,93 @@ async fn question_resolution_backlog_is_claimed_in_order_within_the_wire_budget(
     let third = race.next().await;
     assert!(items(&third.ctx.packet, "resolved_questions").is_empty());
     third.finish("fixture verified no replay");
+    race.state(root_id, "done").await;
+    race.fx.engine.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn full_prerequisites_defer_a_resolution_that_cannot_fit_the_compacted_packet() {
+    const MAX: usize = sa_engine::context::MAX_PROMPT_BYTES;
+    let mut race = Race::new(options()).await;
+    let root = race.receive().await;
+    let root_id = root.ctx.job();
+    root.finish(&complete("asker"));
+    let child = race.next().await;
+    let child_id = child.ctx.job();
+    child.finish("fixture child done");
+    let review = race.next().await;
+    assert_eq!(review.ctx.job(), root_id);
+    review.finish("fixture reviewed");
+    race.state(root_id, "done").await;
+
+    // The escaped answer exceeds 20 KiB on the wire, within the 4000 UTF-16
+    // limit. The prerequisite is mandatory; its report also forces compaction.
+    let answer = "\u{0001}".repeat(4000);
+    let result = "x".repeat(MAX - 20 * 1024);
+    race.fx.engine.db().tx(|q| {
+        q.run("INSERT INTO questions(id,ticket,job,turn,msgkey,question,state,answer,asked,closed,holder)
+               VALUES(1,?,?,1,'fixture',?,'answered',?,0,0,?)",
+              &[&race.ticket, &child_id, &QUESTION, &answer, &root_id])?;
+        q.run("INSERT INTO question_resolutions(question,holder) VALUES(1,?)", &[&root_id])?;
+        q.run("UPDATE jobs SET result=? WHERE id=?", &[&result, &child_id])?;
+        q.run("INSERT INTO job_deps(job,needs) VALUES(?,?)", &[&root_id,&child_id])?;
+        Ok(())
+    }).unwrap();
+
+    assert!(matches!(race.follow(FIRST), FollowOutcome::Sent { .. }));
+    let roomy_enough_to_run = race.next_within(Duration::from_secs(30)).await;
+    assert_eq!(roomy_enough_to_run.ctx.job(), root_id);
+    assert!(roomy_enough_to_run.ctx.req.prompt.len() <= MAX);
+    assert!(MAX - roomy_enough_to_run.ctx.req.prompt.len() < 64 * 1024);
+    assert!(roomy_enough_to_run.ctx.packet["full_context"].is_object());
+    assert_eq!(
+        roomy_enough_to_run.ctx.packet["prerequisites"][0]["result"],
+        result
+    );
+    assert!(items(&roomy_enough_to_run.ctx.packet, "resolved_questions").is_empty());
+    roomy_enough_to_run.finish("fixture reviewed the prerequisite");
+    race.state(root_id, "done").await;
+    assert_eq!(race.fx.int("SELECT count(*) FROM question_resolutions WHERE delivered_turn IS NULL AND committed IS NULL"), 1);
+
+    race.fx
+        .engine
+        .db()
+        .tx(|q| {
+            q.run(
+                "UPDATE jobs SET result='fixture child done' WHERE id=?",
+                &[&child_id],
+            )?;
+            q.run(
+                "DELETE FROM job_deps WHERE job=? AND needs=?",
+                &[&root_id, &child_id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(matches!(race.follow(SECOND), FollowOutcome::Sent { .. }));
+    let next = race.next().await;
+    assert_eq!(
+        items(&next.ctx.packet, "resolved_questions"),
+        [json!({
+            "question":1, "from_job":child_id, "question_text":QUESTION,
+            "answer":answer, "answered_by":"user", "state":"answered",
+        })]
+    );
+    next.finish("fixture reviewed the deferred answer");
+    race.state(root_id, "done").await;
+    assert_eq!(
+        race.fx
+            .int("SELECT count(*) FROM question_resolutions WHERE committed=1"),
+        1
+    );
+
+    assert!(matches!(
+        race.follow("fixture verify delivery"),
+        FollowOutcome::Sent { .. }
+    ));
+    let later = race.next().await;
+    assert!(items(&later.ctx.packet, "resolved_questions").is_empty());
+    later.finish("fixture verified no replay");
     race.state(root_id, "done").await;
     race.fx.engine.close().await;
 }

@@ -4,7 +4,7 @@ use anyhow::Result;
 use serde_json::{Map, Value, json};
 use std::time::Duration;
 
-const QUESTION_RESOLUTIONS_MAX_BYTES: usize = 64 * 1024;
+pub(crate) const QUESTION_RESOLUTIONS_MAX_BYTES: usize = 64 * 1024;
 
 impl Q<'_> {
     fn holder_details(&self, event: &mut Value, holder: i64) -> Result<()> {
@@ -61,10 +61,10 @@ impl Q<'_> {
         Ok(())
     }
 
-    pub(crate) fn claim_question_resolutions(&self, who: Who) -> Result<Vec<Value>> {
+    pub(crate) fn claim_question_resolutions(&self, who: Who, budget: usize) -> Result<Vec<Value>> {
         let mut batch = Vec::new();
         let mut last = None;
-        let mut remaining = QUESTION_RESOLUTIONS_MAX_BYTES - 2; // Array brackets.
+        let mut remaining = budget.min(QUESTION_RESOLUTIONS_MAX_BYTES).saturating_sub(2);
         {
             let mut stmt = self.conn().prepare_cached(
                 "SELECT r.question,json_object(

@@ -54,6 +54,7 @@ const READS_PER_SLICE: usize = 8;
 const TIMEOUT_REASON: &str = "任务超时，重试前须核对实际副作用。";
 const BUDGET_REASON: &str = "旧版自动工单达到运行预算，请追加目标继续。";
 const UNAVAILABLE: &str = "所选供应商、模型或执行端当前不可用";
+const ADMISSION_CATALOG_REDISCOVERIES: usize = 2;
 /// Retries per hour allowed to a continuous root after its class budget is
 /// spent (spec §9.2 A `retry_max`).
 const CONTINUOUS_RETRIES_PER_HOUR: i64 = 30;
@@ -212,6 +213,13 @@ impl CreateParams {
 
 pub type CatalogFuture = Shared<BoxFuture<'static, Result<Value, String>>>;
 
+#[derive(Clone)]
+struct CatalogFlight {
+    revision: String,
+    result: CatalogFuture,
+    full: bool,
+}
+
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum CatalogKey {
     Full(String, String),
@@ -243,7 +251,7 @@ pub(crate) struct Inner {
     opts: EngineOptions,
     sched: Mutex<Sched>,
     power: Power,
-    catalogs: Mutex<HashMap<CatalogKey, CatalogFuture>>,
+    catalogs: Mutex<HashMap<CatalogKey, CatalogFlight>>,
     catalog_cache: Mutex<HashMap<String, Entry>>,
     catalog_shutdown: CancellationToken,
     project_preparations: Mutex<HashMap<String, ProjectPreparation>>,
@@ -655,7 +663,7 @@ impl Engine {
 
     /// Snapshot to display now and, when due, the shared live result.
     pub fn catalog_updates(&self, agent: &str, force: bool) -> (Option<Value>, Option<CatalogFuture>) {
-        let (cached, refresh) = self.inner.catalog_snapshot(agent, force);
+        let (cached, refresh) = self.inner.updating_catalog(agent, force);
         (if force { None } else { cached }, refresh)
     }
 
@@ -2296,10 +2304,6 @@ impl Inner {
                     let id = receipt["id"].as_i64().expect("journal receipt id");
                     crate::orchestration::claim_receipt(q, job.who(), id)?;
                 }
-                let resolutions = q.claim_question_resolutions(job.who())?;
-                if !resolutions.is_empty() {
-                    packet.insert("resolved_questions".into(), Value::Array(resolutions));
-                }
                 // Keep the ordinary fresh-session envelope (previous reply,
                 // reports and outstanding work), including progress reported
                 // during the oversized attempt which never produced a reply.
@@ -2482,9 +2486,24 @@ impl Inner {
 
     /// Hold the flights lock across freshness check and registration. The
     /// finisher publishes the new entry before removing its flight.
-    fn catalog_snapshot(self: &Arc<Self>, name: &str, force: bool) -> (Option<Value>, Option<CatalogFuture>) {
+    /// The last value indicates that the returned flight predates this lookup's revision.
+    fn catalog_snapshot(
+        self: &Arc<Self>,
+        name: &str,
+        force: bool,
+    ) -> (Option<Value>, Option<CatalogFlight>, bool) {
         let Some(adapter) = self.adapters.get(name).cloned() else {
-            return (None, Some(futures::future::ready(Err("执行端不可用".into())).boxed().shared()));
+            return (
+                None,
+                Some(CatalogFlight {
+                    revision: String::new(),
+                    result: futures::future::ready(Err("执行端不可用".into()))
+                        .boxed()
+                        .shared(),
+                    full: true,
+                }),
+                false,
+            );
         };
         let revision = adapter.catalog_revision();
         let mut flights = lock(&self.catalogs);
@@ -2493,37 +2512,27 @@ impl Inner {
         let same_revision = entry.filter(|e| e.fingerprint == catalog_fingerprint(&revision, &e.value));
         let stale = same_revision.is_none_or(|e| now() - e.fetched_at >= 20.0 * 60.0);
         let value = entry.map(|e| e.value.clone());
-        let previous_version = same_revision.filter(|e| e.value["cli"]["version"].is_string())
+        let previous_version = same_revision
+            .filter(|e| e.value["cli"]["version"].is_string())
             .map(|e| e.value["cli"].clone());
         drop(cache);
         if !force && !stale {
-            return (value, None);
+            return (value, None, false);
         }
         let key = CatalogKey::Full(name.into(), revision.clone());
         if let Some(flight) = flights.get(&key) {
-            return (value, Some(flight.clone()));
+            return (value, Some(flight.clone()), false);
         }
-        // A provider edit can race a refresh from the old configuration.
-        // Serialize discovery, then recheck freshness for the new revision.
+        // Keep full discovery serialized per harness, also across revisions.
         if let Some(previous) = flights.iter().find_map(|(key, flight)| {
             matches!(key, CatalogKey::Full(agent, _) if agent == name).then(|| flight.clone())
         }) {
-            let inner = Arc::clone(self);
-            let name = name.to_owned();
-            let next = async move {
-                let _ = previous.await;
-                let (cached, refresh) = inner.catalog_snapshot(&name, false);
-                match refresh {
-                    Some(future) => future.await,
-                    None => cached.ok_or_else(|| "执行端不可用".into()),
-                }
-            }.boxed().shared();
-            tokio::spawn(next.clone());
-            return (value, Some(next));
+            return (value, Some(previous), true);
         }
         let inner = Arc::downgrade(self);
         let name = name.to_owned();
         let flight_key = key.clone();
+        let launch_revision = revision.clone();
         let shutdown = self.catalog_shutdown.clone();
         let future = async move {
             let mut result = async {
@@ -2542,16 +2551,23 @@ impl Inner {
                     info
                 };
                 Ok(catalog)
-            }.await;
+            }
+            .await;
             if let Some(inner) = inner.upgrade() {
                 if let Ok(value) = &mut result {
                     let fingerprint = catalog_fingerprint(&revision, value);
                     if let Some(previous) = lock(&inner.catalog_cache).get(&name) {
                         previous.merge_failed_sources(value, previous.fingerprint == fingerprint);
                     }
-                    let entry = Entry { fingerprint,
-                        fetched_at: now(), value: value.clone() };
-                    if let Err(error) = inner.db.with(|q| catalog_cache::save(q.conn(), &name, &entry)) {
+                    let entry = Entry {
+                        fingerprint,
+                        fetched_at: now(),
+                        value: value.clone(),
+                    };
+                    if let Err(error) = inner
+                        .db
+                        .with(|q| catalog_cache::save(q.conn(), &name, &entry))
+                    {
                         lock(&inner.catalogs).remove(&key);
                         return Err(error.to_string());
                     }
@@ -2560,36 +2576,80 @@ impl Inner {
                 lock(&inner.catalogs).remove(&key);
             }
             result
-        }.boxed().shared();
-        flights.insert(flight_key, future.clone());
-        tokio::spawn(future.clone());
-        (value, Some(future))
+        }
+        .boxed()
+        .shared();
+        let flight = CatalogFlight {
+            revision: launch_revision,
+            result: future,
+            full: true,
+        };
+        flights.insert(flight_key, flight.clone());
+        tokio::spawn(flight.result.clone());
+        (value, Some(flight), false)
+    }
+
+    /// UI and ticket creation follow provider edits independently of the
+    /// bounded single-flight waits in turn admission.
+    fn updating_catalog(
+        self: &Arc<Self>,
+        name: &str,
+        force: bool,
+    ) -> (Option<Value>, Option<CatalogFuture>) {
+        let (cached, refresh, previous_revision) = self.catalog_snapshot(name, force);
+        let refresh = refresh.map(|flight| {
+            if !previous_revision {
+                return flight.result;
+            }
+            let inner = Arc::clone(self);
+            let name = name.to_owned();
+            let next = async move {
+                let _ = flight.result.await;
+                let (cached, refresh) = inner.updating_catalog(&name, false);
+                match refresh {
+                    Some(future) => future.await,
+                    None => cached.ok_or_else(|| "执行端不可用".into()),
+                }
+            }
+            .boxed()
+            .shared();
+            tokio::spawn(next.clone());
+            next
+        });
+        (cached, refresh)
     }
 
     fn cached_route(&self, name: &str, route: &Value) -> Option<Value> {
         let revision = self.adapters.get(name)?.catalog_revision();
-        lock(&self.catalog_cache).get(name)
+        lock(&self.catalog_cache)
+            .get(name)
             .filter(|e| e.fingerprint == catalog_fingerprint(&revision, &e.value))
             .filter(|e| matches!(p::options(Some(&e.value), Some(route)), Ok(Some(_))))
             .map(|e| e.value.clone())
     }
 
     /// One in-flight probe per harness and scope.
-    fn catalog(self: &Arc<Self>, name: &str) -> CatalogFuture {
-        self.catalog_snapshot(name, true).1.expect("forced snapshot starts a refresh")
+    fn catalog(self: &Arc<Self>, name: &str) -> CatalogFlight {
+        self.catalog_snapshot(name, true)
+            .1
+            .expect("forced snapshot starts a refresh")
     }
 
     fn catalog_request(self: &Arc<Self>, name: &str, route: Option<Route>) -> CatalogFuture {
-        let Some(route) = route else {
-            return self.catalog(name);
-        };
-        self.selected_catalog_request(name, route)
-            .unwrap_or_else(|| self.catalog(name))
+        route
+            .and_then(|route| self.selected_catalog_request(name, route))
+            .map(|flight| flight.result)
+            .unwrap_or_else(|| {
+                self.updating_catalog(name, true)
+                    .1
+                    .expect("forced snapshot starts a refresh")
+            })
     }
 
-    fn selected_catalog_request(self: &Arc<Self>, name: &str, route: Route) -> Option<CatalogFuture> {
+    fn selected_catalog_request(self: &Arc<Self>, name: &str, route: Route) -> Option<CatalogFlight> {
         let adapter = self.adapters.get(name)?;
-        let key = CatalogKey::Selected(name.into(), adapter.catalog_revision(), route.clone());
+        let revision = adapter.catalog_revision();
+        let key = CatalogKey::Selected(name.into(), revision.clone(), route.clone());
         let mut map = lock(&self.catalogs);
         if let Some(f) = map.get(&key) {
             return Some(f.clone());
@@ -2604,43 +2664,62 @@ impl Inner {
             }
             r
         });
-        let shared = fut.shared();
-        map.insert(key, shared.clone());
-        Some(shared)
+        let flight = CatalogFlight {
+            revision,
+            result: fut.shared(),
+            full: false,
+        };
+        map.insert(key, flight.clone());
+        Some(flight)
     }
 
     async fn await_admission_catalog(
         self: &Arc<Self>,
         turn: &Turn,
-        mut refresh: CatalogFuture,
+        mut refresh: CatalogFlight,
+        remaining: &mut usize,
+        offers_selection: impl Fn(&Value) -> bool,
     ) -> Result<Result<Value, String>, TurnError> {
         let name = &turn.job.agent;
         let Some(adapter) = self.adapters.get(name) else {
             return Ok(Err("执行端不可用".into()));
         };
         loop {
-            let revision = adapter.catalog_revision();
             let result = tokio::select! {
                 _ = turn.cancel.cancelled() => return Err(anyhow!("任务已中止").into()),
-                result = refresh => result,
+                result = refresh.result => result,
             };
             let current = adapter.catalog_revision();
-            match result {
-                Ok(_) => {
-                    // The flight publishes its fingerprinted entry before
-                    // returning. Use only a catalog of the current revision.
-                    let cache = lock(&self.catalog_cache);
-                    if let Some(entry) = cache
-                        .get(name)
-                        .filter(|e| e.fingerprint == catalog_fingerprint(&current, &e.value))
-                    {
-                        return Ok(Ok(entry.value.clone()));
-                    }
-                }
-                Err(error) if current == revision => return Ok(Err(error)),
-                Err(_) => {}
+            if refresh.revision == current {
+                return Ok(result);
             }
-            // A configuration edit made the completed probe obsolete.
+            let cached = lock(&self.catalog_cache).get(name).cloned();
+            if let Some(entry) = &cached
+                && entry.fingerprint == catalog_fingerprint(&current, &entry.value)
+            {
+                return Ok(Ok(entry.value.clone()));
+            }
+            if *remaining == 0 {
+                // Cache files can be rewritten by other CLI runs. Stop waiting
+                // on churn, and use the last completed result only if it works.
+                let cached = cached.map(|entry| entry.value);
+                let completed = result.ok();
+                let latest = if refresh.full {
+                    cached.or(completed)
+                } else {
+                    completed.or(cached)
+                };
+                if let Some(catalog) = latest
+                    && offers_selection(&catalog)
+                {
+                    return Ok(Ok(catalog));
+                }
+                return Err(route_error(
+                    crate::resilience::CODE_ROUTE_PROBE_FAILED,
+                    "模型目录配置在探测期间持续变化，请重试".into(),
+                ));
+            }
+            *remaining -= 1;
             refresh = self.catalog(name);
         }
     }
@@ -2650,17 +2729,17 @@ impl Inner {
         turn: &Turn,
         selection: &Value,
         route: Route,
-        refresh: Option<CatalogFuture>,
+        refresh: Option<CatalogFlight>,
     ) -> Result<Value, TurnError> {
         let name = &turn.job.agent;
         let probe_error = |message| route_error(crate::resilience::CODE_ROUTE_PROBE_FAILED, message);
-        let adapter = self
-            .adapters
-            .get(name)
-            .ok_or_else(|| probe_error(UNAVAILABLE.into()))?;
-        let mut refresh = refresh.or_else(|| {
-            let key = CatalogKey::Full(name.clone(), adapter.catalog_revision());
-            lock(&self.catalogs).get(&key).cloned()
+        if !self.adapters.contains_key(name) {
+            return Err(probe_error(UNAVAILABLE.into()));
+        }
+        let refresh = refresh.or_else(|| {
+            lock(&self.catalogs).iter().find_map(|(key, flight)| {
+                matches!(key, CatalogKey::Full(agent, _) if agent == name).then(|| flight.clone())
+            })
         });
         // A full flight publishes its cache entry before leaving the flight
         // map. Read the cache after finding the flight so a just-finished
@@ -2670,43 +2749,36 @@ impl Inner {
         }
         // The local catalog is provisional. Finish the current discovery
         // before starting a standalone probe on a cache miss.
-        loop {
-            let discovered = if let Some(flight) = refresh.take() {
-                match self.await_admission_catalog(turn, flight).await? {
-                    Ok(cat) if matches!(p::options(Some(&cat), Some(selection)), Ok(Some(_))) => {
-                        return Ok(cat);
-                    }
-                    other => Some(other),
-                }
-            } else {
-                None
-            };
-
-            // Exact-route probes can refine a complete catalog. Adapters
-            // without one use the full result from the current revision.
-            let revision = adapter.catalog_revision();
-            let mut probe_route = route.clone();
-            if !probe_route.options.is_empty() {
-                let _ = self.sanitize_stored_options(name, &mut probe_route);
+        let offers_selection =
+            |cat: &Value| matches!(p::options(Some(cat), Some(selection)), Ok(Some(_)));
+        let mut remaining = ADMISSION_CATALOG_REDISCOVERIES;
+        let discovered = if let Some(flight) = refresh {
+            match self
+                .await_admission_catalog(turn, flight, &mut remaining, offers_selection)
+                .await?
+            {
+                Ok(cat) if offers_selection(&cat) => return Ok(cat),
+                other => Some(other),
             }
-            let catalog = match self.selected_catalog_request(name, probe_route) {
-                Some(probe) => probe.await,
-                None => {
-                    let full = match discovered {
-                        Some(result) => result,
-                        None => {
-                            self.await_admission_catalog(turn, self.catalog(name))
-                                .await?
-                        }
-                    };
-                    return full.map_err(probe_error);
-                }
-            };
-            if revision == adapter.catalog_revision() {
-                return catalog.map_err(probe_error);
-            }
-            refresh = Some(self.catalog(name));
+        } else {
+            None
+        };
+        // Exact-route probes can refine a complete catalog. Adapters without
+        // one use the full result already obtained for this admission.
+        let mut probe_route = route;
+        if !probe_route.options.is_empty() {
+            let _ = self.sanitize_stored_options(name, &mut probe_route);
         }
+        let flight = match self.selected_catalog_request(name, probe_route) {
+            Some(probe) => probe,
+            None => match discovered {
+                Some(result) => return result.map_err(probe_error),
+                None => self.catalog(name),
+            },
+        };
+        self.await_admission_catalog(turn, flight, &mut remaining, offers_selection)
+            .await?
+            .map_err(probe_error)
     }
 
     /// `snapshot(cwd, names)` (S:144-174).
@@ -2935,8 +3007,7 @@ impl Inner {
         }
         // Keep the admission/enrichment snapshot separate from the delivery
         // view. Reports used by commit_reply must retain every known child.
-        let snapshot = packet.clone();
-        let snapshot_sha256 = digest(&stringify(&context::sort_keys(&Value::Object(snapshot.clone()))));
+        let mut snapshot = packet.clone();
         let lazy_mcp_schemas = efficiency.lazy_mcp_schemas && p::is_full(&job.profile);
         // Recovery files live outside the project. Restricted harness policies
         // have no confirmed read grant there, so they retain complete prompts.
@@ -2951,7 +3022,6 @@ impl Inner {
         let full_context = if baseline.is_some() {
             Some(context::archive(&snapshot, &self.data_dir)?)
         } else { None };
-        let full_prompt_bytes = guide.len() + 1 + stringify(&Value::Object(snapshot.clone())).len();
         let delivered_guide = if let Some(baseline) = baseline {
             let (delta, delivered_guide) = if recovery_delivery {
                 context::delivery::recovery(&packet, &guide, &baseline, full_context.as_ref().expect("archived continuation"))
@@ -2989,6 +3059,23 @@ impl Inner {
             }
             prompt = format!("{guide}\n{}", stringify(&Value::Object(packet.clone())));
         }
+        turn.ensure_current()?;
+        let room = context::resolution_room(&packet, prompt.len());
+        if room > 2 {
+            let resolutions = self.db.tx(|q| {
+                ensure!(q.live(job.who())? && !turn.aborted(), "任务已中止");
+                q.claim_question_resolutions(job.who(), room)
+            })?;
+            if !resolutions.is_empty() {
+                let resolutions = Value::Array(resolutions);
+                context::include_resolutions(&mut packet, &mut snapshot, resolutions, &self.data_dir)?;
+                turn.packet().insert("resolved_questions".into(), snapshot["resolved_questions"].clone());
+                let wire_guide = if compacted { &guide } else { &delivered_guide };
+                prompt = format!("{wire_guide}\n{}", stringify(&Value::Object(packet.clone())));
+            }
+        }
+        let full_prompt_bytes = guide.len() + 1 + stringify(&Value::Object(snapshot.clone())).len();
+        let snapshot_sha256 = digest(&stringify(&context::sort_keys(&Value::Object(snapshot.clone()))));
         turn.ensure_current()?;
         let snapshot_seq = self.db.tx(|q| {
             let snapshot_seq = q.log(job.who(), "context.snapshot", &Value::Object(snapshot.clone()))?;
@@ -3031,7 +3118,7 @@ impl Inner {
             if let Some(refresh) = refresh {
                 tokio::select! {
                     _ = turn.cancel.cancelled() => return Err(anyhow!("任务已中止").into()),
-                    _ = refresh => {}
+                    _ = refresh.result => {}
                 }
                 // Even a failed refresh leaves the adapter's own preflight in charge.
                 turn.ensure_current()?;
@@ -3283,7 +3370,12 @@ impl Inner {
         if full_menus {
             let mut menus = Map::new();
             for name in AGENTS {
-                let (cached, refresh) = self.catalog_snapshot(name, false);
+                let (cached, refresh) = if name == job.agent {
+                    let (cached, refresh, _) = self.catalog_snapshot(name, false);
+                    (cached, refresh)
+                } else {
+                    (self.updating_catalog(name, false).0, None)
+                };
                 let provisional = cached.is_none();
                 let catalog = cached.unwrap_or_else(|| self.adapters.get(name)
                     .map(|a| a.local_catalog()).unwrap_or_default());
@@ -3361,8 +3453,12 @@ impl Inner {
             let (cat, picked) = match resolved {
                 Some(pair) => pair,
                 None => {
-                    let future = own_refresh.unwrap_or_else(|| self.catalog(&job.agent));
-                    let cat = self.await_admission_catalog(turn, future).await?.map_err(probe_error)?;
+                    let flight = own_refresh.unwrap_or_else(|| self.catalog(&job.agent));
+                    let mut remaining = ADMISSION_CATALOG_REDISCOVERIES;
+                    let cat = self.await_admission_catalog(turn, flight, &mut remaining, |cat| {
+                        let picked = pick(&job.agent, Some(cat));
+                        matches!(p::options(Some(cat), picked.as_ref()), Ok(Some(_)))
+                    }).await?.map_err(probe_error)?;
                     let picked = pick(&job.agent, Some(&cat));
                     (cat, picked)
                 }
