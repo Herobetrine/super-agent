@@ -699,11 +699,16 @@ impl eframe::App for App {
                     if !ui.is_sizing_pass()
                         && !ctx.will_discard()
                         && let Some(view) = &self.view
-                        && view.snap.is_some()
-                        && let Some(event) = view.events.last()
+                        && let Some(snap) = &view.snap
+                        && let Some(host) = &self.host
                     {
                         let window = self.notification_window(Some(view.id));
-                        self.notification_gate.displayed(window, event.seq);
+                        self.notification_gate.record_visit(
+                            window,
+                            snap.cursor,
+                            snap.ticket.unread,
+                            |action| host.submit(action),
+                        );
                     }
                     if let Some(ticket) = self.notification_cards.show(ctx, conversation, &pal) {
                         self.select(Some(ticket));

@@ -687,6 +687,7 @@ fn recent_projects_list_tickets_first_then_up_to_eight_with_t3_names() {
         pinned: false,
         archived: false,
         attention: None,
+        ..Default::default()
     }];
     h.state_mut().t3_history_changed();
     until(&mut h, "recent cache updated from history", |a| {

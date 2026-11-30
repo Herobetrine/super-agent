@@ -1190,6 +1190,7 @@ mod tests {
             pause_status: None,
             attention: None,
             state: "running".into(),
+            ..Default::default()
         }
     }
 
