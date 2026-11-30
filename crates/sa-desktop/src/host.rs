@@ -387,6 +387,12 @@ pub struct Outcome {
     pub result: Result<Option<i64>, String>,
 }
 
+pub(crate) struct VisitOutcome {
+    pub ticket: i64,
+    pub seq: i64,
+    pub persisted: bool,
+}
+
 /// A harness catalog probe answered off the action queue.
 #[derive(Debug)]
 pub struct CatalogReply {
@@ -432,6 +438,7 @@ async fn action_loop(
     shared: &Shared,
     mut rx: tokio::sync::mpsc::UnboundedReceiver<Action>,
     out: &mpsc::Sender<Outcome>,
+    visits: &mpsc::Sender<VisitOutcome>,
     wake: &Notify,
 ) {
     let mut maintenance = tokio::task::JoinSet::new();
@@ -440,6 +447,12 @@ async fn action_loop(
         tokio::select! {
             next = rx.recv() => {
                 let Some(action) = next else { break; };
+                if let Action::TicketVisited { ticket, seq } = action {
+                    let persisted = execute(engine, shared, action).await.is_ok();
+                    let _ = visits.send(VisitOutcome { ticket, seq, persisted });
+                    wake();
+                    continue;
+                }
                 let kind = action.kind();
                 if action.background() {
                     let (engine, shared) = (engine.clone(), shared.clone());
@@ -449,12 +462,7 @@ async fn action_loop(
                     });
                     kinds.insert(task.id(), kind);
                 } else {
-                    let visit = matches!(action, Action::TicketVisited { .. });
                     let result = execute(engine, shared, action).await;
-                    if visit && result.is_ok() {
-                        // data_version wakes the read model after the commit.
-                        continue;
-                    }
                     let kind = match (&result, kind) {
                         (Err(e), ActionKind::Queue(QueueAction::Resume { ticket }))
                             if e.is::<sa_engine::ResumeConfirmationRequired>() =>
@@ -540,6 +548,7 @@ type TicketActivity = (i64, Vec<sa_engine::JobActivity>);
 pub struct Host {
     tx: Option<tokio::sync::mpsc::UnboundedSender<Action>>,
     pub rx: mpsc::Receiver<Outcome>,
+    pub(crate) visit_outcomes: mpsc::Receiver<VisitOutcome>,
     engine: Engine,
     thread: Option<JoinHandle<()>>,
     runtime: tokio::runtime::Handle,
@@ -589,6 +598,7 @@ impl Host {
         let wake = notify.clone();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<Ready>>();
         let (out_tx, out_rx) = mpsc::channel();
+        let (visit_tx, visit_outcomes) = mpsc::channel();
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Action>();
         let thread = std::thread::Builder::new()
             .name("sa-desktop-scheduler".into())
@@ -655,7 +665,7 @@ impl Host {
                     });
                     let handle = tokio::runtime::Handle::current();
                     let _ = ready_tx.send(Ok((engine.clone(), handle, ext.clone())));
-                    action_loop(&engine, &for_thread, rx, &out_tx, &wake).await;
+                    action_loop(&engine, &for_thread, rx, &out_tx, &visit_tx, &wake).await;
                     control_task.abort();
                     let _ = control_task.await;
                     engine.close().await;
@@ -681,6 +691,7 @@ impl Host {
                     ext,
                     tx: Some(tx),
                     rx: out_rx,
+                    visit_outcomes,
                     engine,
                     thread: Some(thread),
                     runtime,

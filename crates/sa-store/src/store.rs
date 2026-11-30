@@ -239,19 +239,36 @@ impl Store {
             pattern.push(c);
         }
         pattern.push('%');
+        let title_match = if titles.joins.is_empty() {
+            ""
+        } else {
+            " OR m.title LIKE ?1 ESCAPE '\\'"
+        };
         let parameters = if let Some(ids) = fts {
-            message.push_str(" JOIN json_each(?1) hit ON t.id=hit.value ORDER BY hit.key");
-            serde_json::to_string(&ids)?
+            // Preserve FTS rank, then fill remaining slots with path and
+            // title matches. Group before loading the full ticket projection.
+            let matches = format!(
+                "WITH matched AS (
+                    SELECT value AS ticket,key AS rank FROM json_each(?2)
+                    UNION ALL
+                    SELECT t.id,NULL FROM tickets t {} WHERE t.cwd LIKE ?1 ESCAPE '\\'{title_match}
+                 ), ranked AS (
+                    SELECT ticket,min(rank) AS rank FROM matched GROUP BY ticket
+                    ORDER BY rank IS NULL,rank,ticket DESC LIMIT 150
+                 ) ",
+                titles.joins
+            );
+            message.insert_str(0, &matches);
+            message.push_str(" JOIN ranked hit ON t.id=hit.ticket ORDER BY hit.rank IS NULL,hit.rank,t.id DESC");
+            vec![pattern, serde_json::to_string(&ids)?]
         } else {
             message.push_str(" WHERE t.goal LIKE ?1 ESCAPE '\\' OR t.cwd LIKE ?1 ESCAPE '\\'");
-            if !titles.joins.is_empty() {
-                message.push_str(" OR m.title LIKE ?1 ESCAPE '\\'");
-            }
+            message.push_str(title_match);
             message.push_str(" ORDER BY t.id DESC LIMIT 150");
-            pattern
+            vec![pattern]
         };
         let rows = tx.prepare_cached(&message)?
-            .query_map([parameters], |r| {
+            .query_map(rusqlite::params_from_iter(parameters), |r| {
                 let state: String = r.get(5)?;
                 let title: Option<String> = r.get(6)?;
                 let flag: Option<String> = r.get(9)?;

@@ -129,3 +129,67 @@ fn triage_read_model_connecting_running_and_snooze_wakes() {
     assert_eq!(status(&store).status, StatusCode::FailedUnread);
     assert!(status(&store).snoozed_until.is_none());
 }
+
+#[test]
+fn triage_interruption_and_terminal_pause_failure_are_unread_and_wake_snooze() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let db = writer(dir.path());
+    for (kind, state, terminal) in [
+        ("interrupted", "interrupted", true),
+        ("turn.pause_failure", "failed", true),
+        ("turn.pause_failure", "waiting", false),
+    ] {
+        let root = create_ticket(&db, ".", "Inspect root exit", "codex");
+        triage::snooze(&db, root.ticket, Some(now() + 300.0), now()).unwrap();
+        db.execute(
+            "UPDATE jobs SET state=?1 WHERE id=?2",
+            rusqlite::params![state, root.id],
+        )
+        .unwrap();
+        let seq = log(&db, root, kind, &json!({"state":state}));
+        let row = store.history("").unwrap().remove(0);
+        assert_eq!(row.unread, terminal, "{kind} {state}");
+        assert_eq!(row.snoozed_until.is_none(), terminal, "{kind} {state}");
+        let notified = db
+            .prepare(&triage::completion_rows_sql())
+            .unwrap()
+            .exists([seq - 1, seq])
+            .unwrap();
+        assert_eq!(notified, terminal, "{kind} {state}");
+    }
+}
+
+#[test]
+fn triage_unread_continuation_is_not_done_and_success_replaces_old_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path()).unwrap();
+    let db = writer(dir.path());
+    let root = create_ticket(&db, ".", "Inspect retry outcome", "codex");
+    let status = |store: &mut Store| {
+        let row = store.snapshot(root.ticket, 0).unwrap().ticket;
+        assert!(row.unread);
+        row.status
+    };
+    log(
+        &db,
+        root,
+        "reply",
+        &json!({"text":"continuing", "state":"queued"}),
+    );
+    assert_eq!(status(&mut store), StatusCode::None);
+    db.execute("UPDATE jobs SET state='failed' WHERE id=?", [root.id])
+        .unwrap();
+    log(&db, root, "failed", &json!("failed"));
+    assert_eq!(status(&mut store), StatusCode::FailedUnread);
+    db.execute("UPDATE jobs SET turn=2,state='done' WHERE id=?", [root.id])
+        .unwrap();
+    let retry = common::Job { turn: 2, ..root };
+    log(
+        &db,
+        retry,
+        "reply",
+        &json!({"text":"fixed", "state":"done"}),
+    );
+    assert_eq!(status(&mut store), StatusCode::DoneUnread);
+}

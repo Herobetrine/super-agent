@@ -232,4 +232,52 @@ mod tests {
         assert_eq!(rows[1].status, StatusCode::Question);
         Ok(())
     }
+
+    #[test]
+    fn triage_merged_child_pr_waits_for_the_root_and_pending_receipts() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let engine = Engine::open(dir.path(), vec![], EngineOptions::default())?;
+        let db = engine.db();
+        db.tx(|q| {
+            root(q, 1, "queued", NOW)?;
+            q.conn().execute_batch(
+                "UPDATE jobs SET ready_after=1000010 WHERE id=1;
+                 INSERT INTO jobs(id,ticket,parent,agent,body,writing,depth,state)
+                    VALUES(2,1,1,'codex','child',0,1,'done');
+                 INSERT INTO scm_bindings(job,url) VALUES(2,'https://github.com/a/b/pull/1');
+                 INSERT INTO scm_observations(job,url,head,digest,summary,created)
+                    VALUES(2,'https://github.com/a/b/pull/1','head','digest','{\"state\":\"MERGED\"}',999999);",
+            )?;
+            Ok(())
+        })?;
+        let settle = || {
+            db.tx(|q| {
+                triage::maintain_slice(q.conn(), 0, 64, NOW)?;
+                q.int(
+                    "SELECT count(*) FROM ticket_triage WHERE settled_at IS NOT NULL",
+                    &[],
+                )
+            })
+        };
+        assert_eq!(settle()?, 0, "queued root in backoff");
+        db.tx(|q| {
+            q.conn().execute_batch(
+                "UPDATE jobs SET state='done' WHERE id=1;
+                 INSERT INTO receipts(ticket,parent,job,turn,state,created) VALUES(1,1,2,1,'done',1000000);",
+            )?;
+            Ok(())
+        })?;
+        assert_eq!(settle()?, 0, "pending child receipt");
+        db.tx(|q| {
+            q.run("UPDATE receipts SET delivered_turn=1", &[])?;
+            Ok(())
+        })?;
+        assert_eq!(settle()?, 0, "delivery has not committed");
+        db.tx(|q| {
+            q.run("UPDATE receipts SET committed=1", &[])?;
+            Ok(())
+        })?;
+        assert_eq!(settle()?, 1, "terminal root and no pending work");
+        Ok(())
+    }
 }

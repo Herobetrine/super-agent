@@ -89,13 +89,39 @@ const HEAD: &str =
     "coalesce((SELECT seq FROM events e WHERE e.ticket=t.id ORDER BY seq DESC LIMIT 1),0)";
 const APPROVAL: &str =
     "EXISTS(SELECT 1 FROM approvals a WHERE a.ticket=t.id AND a.decision='pending')";
-const WAKE: &str = "EXISTS(SELECT 1 FROM events e WHERE e.ticket=t.id AND e.seq>c.snoozed_seq
-    AND e.kind IN ('approval.request','question.escalated','ask','failed','reply')
-    AND (e.kind IN ('approval.request','question.escalated')
-      OR (e.kind='failed' AND e.job=j.id)
-      OR (e.kind='reply' AND e.job=j.id AND j.state='failed'
-          AND CASE WHEN json_valid(e.payload) THEN json_extract(e.payload,'$.state') END='failed')
-      OR (e.kind='ask' AND CASE WHEN json_valid(e.payload) THEN json_extract(e.payload,'$.holder') END IS NULL)))";
+
+// These fragments classify the journal's result events (aliased as e) for
+// completion notices, unread projection and snooze wakeups.
+const RESULT_KINDS: &str =
+    "'reply','turn.pause_failure','done','failed','partial','interrupted','cancelled'";
+const RESULT_STATES: &str = "'done','failed','partial','interrupted','cancelled'";
+const FAILURE_STATES: &str = "'failed','interrupted'";
+const RESULT_STATE: &str = "CASE WHEN e.kind IN ('reply','turn.pause_failure')
+    THEN CASE WHEN json_valid(e.payload) THEN json_extract(e.payload,'$.state') END
+    ELSE e.kind END";
+
+pub fn completion_rows_sql() -> String {
+    // Keep the new rowid range first. An explicit user cancellation stays
+    // unread but does not generate a completion card.
+    format!(
+        "SELECT seq,ticket,job,turn,state FROM (
+           SELECT e.seq,e.ticket,e.job,coalesce(e.turn,j.turn) AS turn,{RESULT_STATE} AS state
+           FROM events e CROSS JOIN jobs j ON j.id=e.job AND j.ticket=e.ticket
+           WHERE e.seq>?1 AND e.seq<=?2 AND j.parent IS NULL AND e.kind IN ({RESULT_KINDS})
+         ) WHERE state IN ({RESULT_STATES}) AND state!='cancelled' ORDER BY seq"
+    )
+}
+
+fn snooze_wake() -> String {
+    format!(
+        "(EXISTS(SELECT 1 FROM events e WHERE e.ticket=t.id AND e.seq>c.snoozed_seq
+            AND e.kind IN ('approval.request','question.escalated','ask')
+            AND (e.kind!='ask' OR CASE WHEN json_valid(e.payload) THEN json_extract(e.payload,'$.holder') END IS NULL))
+          OR EXISTS(SELECT 1 FROM events e WHERE e.ticket=t.id AND e.job=j.id AND e.seq>c.snoozed_seq
+            AND e.kind IN ({RESULT_KINDS}) AND e.kind NOT IN ('delta','native')
+            AND ({RESULT_STATE}) IN ({FAILURE_STATES})))"
+    )
+}
 
 /// Columns shared by history, snapshots and the desktop notification reader.
 /// The optional joins let older journals be observed without a writer.
@@ -106,6 +132,10 @@ pub(crate) struct ReadSql {
 
 impl ReadSql {
     pub fn new(conn: &Connection) -> rusqlite::Result<Self> {
+        Self::with_clock(conn, "unixepoch('subsec')")
+    }
+
+    fn with_clock(conn: &Connection, clock: &str) -> rusqlite::Result<Self> {
         let durable = has_table(conn, "ticket_triage")?;
         let question = if has_table(conn, "questions")? {
             let holder = conn
@@ -124,17 +154,45 @@ impl ReadSql {
         } else {
             "0"
         };
-        let latest = |kind| {
+        let latest = |kind: &str, condition: &str| {
             format!(
                 "(SELECT max(seq) FROM events e WHERE e.ticket=t.id AND e.job=j.id
-            AND e.kind='{kind}' AND e.kind NOT IN ('delta','native') AND e.seq>{visit})"
+            AND e.kind='{kind}' AND e.kind NOT IN ('delta','native') AND e.seq>{visit} {condition})"
             )
         };
-        let unread = ["reply", "report", "failed", "done", "partial", "cancelled"]
-            .map(|kind| format!("coalesce({},0)", latest(kind)))
+        let terminal = format!("AND ({RESULT_STATE}) IN ({RESULT_STATES})");
+        let result_kinds = RESULT_KINDS.split(',').map(|kind| kind.trim_matches('\''));
+        let unread = result_kinds
+            .clone()
+            .chain(["report"])
+            .map(|kind| {
+                let condition = if kind == "turn.pause_failure" {
+                    terminal.as_str()
+                } else {
+                    ""
+                };
+                format!("coalesce({},0)", latest(kind, condition))
+            })
+            .collect::<Vec<_>>()
             .join(",");
         let unread = format!("nullif(max({unread}),0)");
-        let failed = format!("{} IS NOT NULL", latest("failed"));
+        // One indexed seek per kind keeps the terminal lookup off the raw
+        // event sequence even for a large ticket with no recorded result.
+        let terminal_seqs = result_kinds
+            .map(|kind| {
+                let condition = if matches!(kind, "reply" | "turn.pause_failure") {
+                    &terminal
+                } else {
+                    ""
+                };
+                format!("coalesce({},0)", latest(kind, condition))
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let result = format!(
+            "CASE WHEN j.state IN ({RESULT_STATES}) THEN (
+            SELECT {RESULT_STATE} FROM events e WHERE e.seq=nullif(max({terminal_seqs}),0)) END"
+        );
         let connecting = "CASE WHEN j.state='running' THEN EXISTS(
             SELECT 1 FROM events a WHERE a.ticket=t.id AND a.job=j.id AND a.kind='turn.admitted'
             AND a.seq=(SELECT max(seq) FROM events WHERE ticket=t.id AND kind='turn.admitted' AND job=j.id)
@@ -152,9 +210,10 @@ impl ReadSql {
         }
         let waiting_children = format!("j.state='waiting' AND ({waiting_children})");
         let (snooze, settle, joins) = if durable {
+            let wake = snooze_wake();
             (
                 format!(
-                    "CASE WHEN x.snoozed_until>unixepoch('subsec') AND NOT ({WAKE}) THEN x.snoozed_until END"
+                    "CASE WHEN x.snoozed_until>{clock} AND NOT {wake} THEN x.snoozed_until END"
                 ),
                 format!(
                     "CASE WHEN x.settled_at IS NOT NULL AND c.settled_seq={HEAD} THEN x.settled_at END"
@@ -166,7 +225,7 @@ impl ReadSql {
         };
         Ok(Self {
             columns: format!(
-                "{APPROVAL},{question},({connecting}),({waiting_children}),{failed},{unread},{snooze},{settle}"
+                "{APPROVAL},{question},({connecting}),({waiting_children}),{result},{unread},{snooze},{settle}"
             ),
             joins,
         })
@@ -176,16 +235,20 @@ impl ReadSql {
         let connecting: bool = row.get(offset + 2)?;
         let unread_seq: Option<i64> = row.get(offset + 5)?;
         let unread = unread_seq.is_some();
+        let result: Option<String> = row.get(offset + 4)?;
+        // Older replies/reports may omit a terminal outcome. In that case the
+        // current root state supplies the result.
+        let unread_result = unread && result.as_deref().is_none_or(|result| result == state);
         let status = resolve_status(StatusInputs {
             approval: row.get(offset)?,
             question: row.get(offset + 1)?,
             running: state == "running" && !connecting,
             connecting,
             waiting_background: row.get(offset + 3)?,
-            failed_unread: row.get(offset + 4)? || (state == "failed" && unread),
+            failed_unread: unread_result && matches!(state, "failed" | "interrupted"),
             // A studio plan is a checklist and has no awaiting-start state.
             plan_ready: false,
-            done_unread: unread,
+            done_unread: unread_result && matches!(state, "done" | "partial" | "cancelled"),
         });
         Ok(Projection {
             status,
@@ -202,27 +265,27 @@ pub struct TicketBadge {
     pub ticket: i64,
     pub status: StatusCode,
     pub unread_seq: Option<i64>,
-    pub snoozed: bool,
+    pub snoozed_until: Option<f64>,
 }
 
 /// `None` indicates a journal opened before durable triage was installed.
-pub fn read_badges(conn: &Connection) -> rusqlite::Result<Option<Vec<TicketBadge>>> {
+pub fn read_badges(conn: &Connection, at: f64) -> rusqlite::Result<Option<Vec<TicketBadge>>> {
     if !has_table(conn, "ticket_triage")? {
         return Ok(None);
     }
-    let read = ReadSql::new(conn)?;
+    let read = ReadSql::with_clock(conn, "?1")?;
     let mut stmt = conn.prepare_cached(&format!(
         "SELECT t.id,j.state,{} FROM tickets t JOIN jobs j ON j.ticket=t.id AND j.parent IS NULL {}",
         read.columns, read.joins
     ))?;
-    stmt.query_map([], |row| {
+    stmt.query_map([at], |row| {
         let state: String = row.get(1)?;
         let triage = ReadSql::project(row, 2, &state)?;
         Ok(TicketBadge {
             ticket: row.get(0)?,
             status: triage.status,
             unread_seq: triage.unread_seq,
-            snoozed: triage.snoozed_until.is_some(),
+            snoozed_until: triage.snoozed_until,
         })
     })?
     .collect::<rusqlite::Result<Vec<_>>>()
@@ -293,15 +356,26 @@ pub fn maintain_slice(conn: &Connection, after: i64, limit: u32, now: f64) -> Re
         .prepare_cached("SELECT id FROM tickets WHERE id>?1 ORDER BY id LIMIT ?2")?
         .query_map(params![after, limit], |row| row.get::<_, i64>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    let wake = snooze_wake();
     let candidates = format!(
-        "SELECT {HEAD}, x.settled_at IS NOT NULL, c.settled_seq=?2,
-            x.snoozed_until IS NOT NULL AND (x.snoozed_until<=?3 OR {WAKE}),
-            coalesce(x.auto_settle,1)<>0
+        "SELECT x.settled_at IS NOT NULL, c.settled_seq=?2,
+            x.snoozed_until IS NOT NULL AND (x.snoozed_until<=?3 OR {wake}),
+            j.state IN ('done','partial','failed','cancelled') AND coalesce(x.auto_settle,1)<>0
                 AND NOT ({APPROVAL})
                 AND NOT EXISTS(SELECT 1 FROM questions q WHERE q.ticket=t.id AND q.state='pending')
                 AND NOT EXISTS(SELECT 1 FROM jobs active WHERE active.ticket=t.id
-                    AND active.state IN ('running','draining'))
-                AND NOT EXISTS(SELECT 1 FROM follow_queue f WHERE f.job=j.id),
+                    AND active.state NOT IN ('done','partial','failed','cancelled'))
+                AND NOT EXISTS(SELECT 1 FROM follow_queue f WHERE f.job=j.id)
+                AND NOT EXISTS(SELECT 1 FROM jobs owner JOIN receipts r ON r.parent=owner.id
+                    WHERE owner.ticket=t.id AND r.delivered_turn IS NULL AND r.disposed IS NULL)
+                AND NOT EXISTS(SELECT 1 FROM jobs owner JOIN receipts r ON r.parent=owner.id
+                    WHERE owner.ticket=t.id AND r.delivered_turn IS NOT NULL AND r.disposed IS NULL AND r.committed IS NULL)
+                AND NOT EXISTS(SELECT 1 FROM jobs owner JOIN mailbox m ON m.target=owner.id
+                    WHERE owner.ticket=t.id AND m.consumed_turn IS NULL)
+                AND NOT EXISTS(SELECT 1 FROM jobs owner JOIN bus_waits w ON w.owner=owner.id
+                    WHERE owner.ticket=t.id AND w.delivered_turn IS NULL)
+                AND NOT EXISTS(SELECT 1 FROM jobs owner JOIN bus_observations o ON o.owner=owner.id
+                    WHERE owner.ticket=t.id AND o.committed IS NULL),
             j.state IN ('done','partial') AND coalesce((SELECT ts FROM events WHERE seq=?2),t.created)<=?3-604800,
             (SELECT max(o.id) FROM jobs k
              JOIN scm_bindings b ON b.job=k.id
@@ -322,12 +396,12 @@ pub fn maintain_slice(conn: &Connection, after: i64, limit: u32, now: f64) -> Re
         )?;
         let mut rows = select.query(params![ticket, head, now])?;
         let Some(row) = rows.next()? else { continue };
-        let settled: bool = row.get(1)?;
-        let unchanged: Option<bool> = row.get(2)?;
-        let wake: bool = row.get(3)?;
-        let eligible: bool = row.get(4)?;
-        let quiet: bool = row.get(5)?;
-        let merged: Option<i64> = row.get(6)?;
+        let settled: bool = row.get(0)?;
+        let unchanged: Option<bool> = row.get(1)?;
+        let wake: bool = row.get(2)?;
+        let eligible: bool = row.get(3)?;
+        let quiet: bool = row.get(4)?;
+        let merged: Option<i64> = row.get(5)?;
         if wake {
             conn.execute(
                 "UPDATE ticket_triage SET snoozed_until=NULL WHERE ticket=?",

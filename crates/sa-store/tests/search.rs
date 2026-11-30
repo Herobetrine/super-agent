@@ -12,6 +12,42 @@ fn search_bundled_sqlite_supports_fts5() {
         .unwrap();
 }
 
+#[test]
+fn search_history_merges_path_and_title_matches_with_fts_without_duplicates() {
+    let dir = tempfile::tempdir().unwrap();
+    drop(Store::open(dir.path()).unwrap());
+    let mut db = writer(dir.path());
+    let path_only = create_ticket(&db, "C:/work/Studio", "Inspect the backend", "codex");
+    let both = create_ticket(&db, "C:/work/Studio", "Inspect Studio routing", "codex");
+    let title_only = create_ticket(&db, ".", "Inspect the cache", "codex");
+    title::rename(&db, title_only.ticket, Some("StudioCache")).unwrap();
+    let read = Store::open_read_only(dir.path()).unwrap();
+    let ids = |query| {
+        read.history(query)
+            .unwrap()
+            .into_iter()
+            .map(|row| row.id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        ids("Studio"),
+        [title_only.ticket, both.ticket, path_only.ticket]
+    );
+    index(&mut db, 500);
+    assert!(
+        read.search("Studio", 10)
+            .unwrap()
+            .iter()
+            .all(|hit| hit.ticket != path_only.ticket)
+    );
+    assert_eq!(ids("work/Studio"), [both.ticket, path_only.ticket]);
+    let mut merged = ids("Studio");
+    merged.sort_unstable();
+    assert_eq!(merged, [path_only.ticket, both.ticket, title_only.ticket]);
+    // An infix in the saved title is still discoverable without a token prefix.
+    assert_eq!(ids("udioCache"), [title_only.ticket]);
+}
+
 fn index(db: &mut Connection, size: u32) -> search::Slice {
     let tx = db.transaction().unwrap();
     let slice = search::backfill_slice(&tx, size).unwrap();
