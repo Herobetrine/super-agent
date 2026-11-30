@@ -464,7 +464,7 @@ async fn unselected_claude_provider_failure_expires_after_ten_minutes() {
 }
 
 #[tokio::test]
-async fn claude_retries_the_same_failed_provider_when_selected() {
+async fn claude_reprobes_a_cached_failure_when_selected_and_continues_after_two_503s() {
     let mut fixture = Fixture::new("claude");
     let endpoint = ModelEndpoint::new().await;
     endpoint.failed.store(true, Relaxed);
@@ -475,14 +475,29 @@ async fn claude_retries_the_same_failed_provider_when_selected() {
     assert_eq!(endpoint.count(), 1);
 
     fixture.select_endpoint("failing-provider", &endpoint);
-    for expected in [2, 3] {
-        let (outcome, _) = fixture.run(adapter.as_ref()).await;
-        assert_eq!(
-            outcome.unwrap_err().code.as_deref(),
-            Some(sa_engine::resilience::CODE_ROUTE_PROBE_FAILED),
-        );
+    let slot = probe_slot("provider", &json!(fixture.request.route.provider));
+    for expected in [3, 5] {
+        let (outcome, events) = fixture.run(adapter.as_ref()).await;
+        assert_eq!(outcome.unwrap().text, "fixture-ok");
+        assert_timing(&events, "refresh");
         assert_eq!(endpoint.count(), expected);
+        let misses: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                AdapterEvent::Journal { kind, data } if kind == "catalog.probe_miss" => Some(data),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(misses.len(), 1);
+        assert_eq!(misses[0]["continued"], true);
+        let attempts = misses[0]["attempts"].as_array().unwrap();
+        assert_eq!(attempts.len(), 2);
+        for attempt in attempts {
+            assert_eq!(attempt["slots"][&slot]["source"], "fresh");
+            assert_eq!(attempt["slots"][&slot]["http_status"], 503);
+        }
     }
+    fixture.assert_discoveries(1);
 }
 
 #[tokio::test]
