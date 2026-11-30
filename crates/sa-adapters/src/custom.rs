@@ -299,6 +299,21 @@ pub(crate) async fn probe_catalog(
     sys: &Sys,
     cancel: &CancellationToken,
 ) -> Result<(Vec<Value>, Option<String>)> {
+    probe_catalog_observed(
+        provider,
+        sys,
+        cancel,
+        &mut crate::catalog::ModelListProbe::default(),
+    )
+    .await
+}
+
+pub(crate) async fn probe_catalog_observed(
+    provider: &CustomProvider,
+    sys: &Sys,
+    cancel: &CancellationToken,
+    observation: &mut crate::catalog::ModelListProbe,
+) -> Result<(Vec<Value>, Option<String>)> {
     let p = validate(provider)?;
     let key = match key(&p, sys) {
         Ok(k) => k,
@@ -309,11 +324,20 @@ pub(crate) async fn probe_catalog(
     let key = key.or_else(|| {
         local_host(url.host_str().unwrap_or_default()).then(|| LOCAL_PLACEHOLDER.to_string())
     });
-    let (mut models, error) = crate::catalog::fetch_with_status(&models_url(&p), &auth_headers(&p, key.as_deref()), cancel)
-        .await
-        .map_err(|e| anyhow!("获取模型失败：{e}"))?;
+    let (mut models, error) = crate::catalog::fetch_observed(
+        &models_url(&p),
+        &auth_headers(&p, key.as_deref()),
+        cancel,
+        observation,
+    )
+    .await
+    .map_err(|e| anyhow!("获取模型失败：{e}"))?;
     if error.is_some() {
-        let mut saved: Vec<_> = p.models.iter().map(|id| json!({"id":id,"label":id})).collect();
+        let mut saved: Vec<_> = p
+            .models
+            .iter()
+            .map(|id| json!({"id":id,"label":id}))
+            .collect();
         sa_store::catalog_cache::supplement_models(&mut saved, &models);
         models = saved;
     }
