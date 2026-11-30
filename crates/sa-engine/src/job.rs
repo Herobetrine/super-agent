@@ -88,6 +88,10 @@ impl JobCtx {
         }
     }
 
+    pub fn turn_can_write(&self) -> bool {
+        p::is_full(&self.profile) || self.writing
+    }
+
     pub fn is_root(&self) -> bool {
         self.parent.is_none()
     }
@@ -454,7 +458,7 @@ pub fn envelope(q: &Q, j: &JobCtx, harness_health: Value, native_images: impl Fn
     );
     m.insert(
         "this_turn_can_write".into(),
-        json!(p::is_full(&j.profile) || j.writing),
+        json!(j.turn_can_write()),
     );
     m.insert("harness_capabilities".into(), Value::Object(caps));
     m.insert("selected_execution".into(), selected);

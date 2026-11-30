@@ -695,7 +695,7 @@ impl Engine {
         let overlaps = |path: &str| crate::workspaces::overlaps(&key, &crate::workspaces::scope(path));
         if sched.active.values().any(|s| {
             let j = &s.turn.job;
-            ((p::is_full(&j.profile) || j.writing) && overlaps(&j.cwd))
+            (j.turn_can_write() && overlaps(&j.cwd))
                 || s.turn.prerequisite_lease().any(|w| overlaps(&w.path))
         }) || sched.maintenance.iter().any(|k| crate::workspaces::overlaps(k, &key)) {
             return Err(crate::git_checkpoints::RestoreError::WriterRunning.into());
@@ -2244,7 +2244,7 @@ impl Inner {
             candidates.extend(q.all(&queued, &[&time, &1, &256])?);
             candidates.sort_by_key(|r| int_of(r, "id"));
             let plan = q.exists("SELECT 1 FROM sqlite_master WHERE type='table' AND name='studio_plan'", &[])?;
-            let mut slots = vec![];
+            let mut slots: Vec<Turn> = vec![];
             let mut occupied: Vec<String> = sched.active.values().filter(|s| s.turn.job.writing)
                 .flat_map(|s| std::iter::once(crate::workspaces::scope(&s.turn.job.cwd))
                     .chain(s.turn.prerequisite_lease().map(|w|crate::workspaces::scope(&w.path))))
@@ -2367,6 +2367,14 @@ impl Inner {
                 }
                 q.run("UPDATE jobs SET state='running' WHERE id=?", &[&job.id])?;
                 job.admission = q.log(job.who(), "turn.admitted", &json!({}))?;
+                if job.turn_can_write() {
+                    for peer in sched.active.values().map(|s| &s.turn.job).chain(slots.iter().map(|s| &s.job)) {
+                        if peer.turn_can_write()
+                            && crate::workspaces::overlaps(&key, &crate::workspaces::scope(&peer.cwd)) {
+                            q.run("INSERT INTO checkpoint_overlaps(earlier,later) VALUES(?,?)", &[&peer.admission,&job.admission])?;
+                        }
+                    }
+                }
                 q.run(
                     "UPDATE mailbox SET consumed_turn=? WHERE target=? AND consumed_turn IS NULL",
                     &[&job.turn, &job.id],
@@ -3178,7 +3186,7 @@ impl Inner {
             } else {
                 job.profile.clone()
             },
-            writable: p::is_full(&job.profile) || job.writing,
+            writable: job.turn_can_write(),
             session_id: job.session.clone(),
             bus: grant,
         };
@@ -3293,11 +3301,12 @@ impl Inner {
     async fn capture_turn_checkpoint(self: &Arc<Self>, job: &JobCtx, phase: &'static str) {
         let engine = Engine { inner: self.clone() };
         let who = job.who();
+        let attempt = job.admission;
         let cwd = job.cwd.clone();
         let started = Instant::now();
         let deadline = started + self.opts.checkpoint_timeout.min(Duration::from_secs(5));
         let mut worker = self.power.spawn_blocking(move || {
-            if let Err(error) = crate::git_checkpoints::capture(&engine, who, &cwd, phase, started, deadline) {
+            if let Err(error) = crate::git_checkpoints::capture(&engine, who, &cwd, attempt, phase, started, deadline) {
                 eprintln!("无法记录或清理工单 {} 的文件检查点：{error}", who.ticket);
             }
         });

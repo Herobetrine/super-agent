@@ -868,8 +868,8 @@ impl Host {
     }
 
     #[allow(dead_code)]
-    pub fn checkpoint_restore(&self, checkpoint: i64, scope: sa_engine::RestoreScope) -> Result<sa_engine::RestoreReceipt> {
-        self.engine.checkpoint_restore(checkpoint, scope)
+    pub fn checkpoint_restore(&self, checkpoint: i64, scope: sa_engine::RestoreScope, token: &str) -> Result<sa_engine::RestoreReceipt> {
+        self.engine.checkpoint_restore(checkpoint, scope, token)
     }
     pub fn scm_bindings(&self, ticket: i64) -> Result<Vec<Value>> {
         self.read(|q| sa_engine::scm::bindings(q, ticket))

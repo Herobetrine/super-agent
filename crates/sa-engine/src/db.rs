@@ -110,7 +110,7 @@ impl Db {
                 tx.execute_batch(crate::workspaces::hydrate::SCHEMA)?;
                 tx.execute_batch(crate::scm::SCHEMA)?;
                 tx.execute_batch(crate::checkpoints::SCHEMA)?;
-                tx.execute_batch(crate::git_checkpoints::SCHEMA)?;
+                crate::git_checkpoints::install_schema(&tx)?;
                 tx.execute_batch(crate::execution_policy::SCHEMA)?;
                 tx.execute_batch(sa_store::delivery::SCHEMA)?;
                 tx.execute_batch(sa_store::catalog_cache::SCHEMA)?;

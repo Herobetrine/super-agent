@@ -254,7 +254,7 @@ fn check_command(cwd: &Path, argv: &[String]) -> Result<Command> {
 /// Checkpoint Git is the only caller that can install its own private index.
 /// stdout is binary (NUL-delimited paths and blobs); never mix stderr into it.
 pub(crate) fn checkpoint_git(
-    cwd: &Path, args: &[&str], index: Option<&Path>, deadline: Instant, limit: usize,
+    cwd: &Path, args: &[&str], index: Option<&Path>, deadline: Instant, limit: usize, stdin: Option<fs::File>,
 ) -> Result<CommandOutput> {
     use std::io::Read;
     let mut flags = vec!["--no-replace-objects", "--literal-pathspecs", "-c", "core.autocrlf=false",
@@ -262,6 +262,7 @@ pub(crate) fn checkpoint_git(
         "-c", "core.sparseCheckout=false", "-c", "core.attributesFile=", "-c", "core.safecrlf=false"];
     flags.extend_from_slice(args);
     let mut cmd = check_command(cwd, &git_argv(&flags))?;
+    if let Some(input) = stdin { cmd.stdin(input); }
     if let Some(index) = index {
         // Keep the canonical path for containment checks. Git for Windows
         // cannot create index.lock from a verbatim path in GIT_INDEX_FILE.

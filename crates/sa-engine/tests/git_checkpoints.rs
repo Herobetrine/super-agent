@@ -23,6 +23,284 @@ fn selected(paths: &[&str]) -> RestoreScope {
     RestoreScope::Paths(paths.iter().map(|p| p.to_string()).collect())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn changing_ignore_rules_cannot_claim_existing_user_files() {
+    let f = Fx::new(
+        script(|ctx| async move {
+            fs::write(ctx.req.cwd.join(".gitignore"), "").unwrap();
+            Ok("done".into())
+        }),
+        t1_catalog(),
+    );
+    f.reserve_git_fixture().await;
+    project_file(&f.project, ".gitignore", b"private/\nuser.bin\n");
+    project_file(&f.project, "user.bin", b"existing");
+    fs::create_dir(f.project.join("private")).unwrap();
+    project_file(&f.project, "private/secret", b"also existing");
+    let ticket = f.begin(f.params().profile("partial")).await;
+    completed(&f, ticket).await;
+    let id = points(&f, ticket)[0].id;
+    let p = f.engine.checkpoint_preview(id).unwrap();
+    assert_eq!(
+        p.files.iter().map(|v| v.path.as_str()).collect::<Vec<_>>(),
+        [".gitignore"]
+    );
+    assert_eq!(
+        p.external_changes
+            .iter()
+            .map(|v| v.path.as_str())
+            .collect::<Vec<_>>(),
+        ["private/secret", "user.bin"]
+    );
+    for path in ["private/secret", "user.bin"] {
+        assert_eq!(
+            f.engine
+                .checkpoint_restore(id, selected(&[path]), &p.token)
+                .unwrap_err()
+                .downcast::<RestoreError>()
+                .unwrap(),
+            RestoreError::UnauthorizedPath
+        );
+    }
+    assert_eq!(fs::read(f.project.join("user.bin")).unwrap(), b"existing");
+    assert_eq!(
+        fs::read(f.project.join("private/secret")).unwrap(),
+        b"also existing"
+    );
+    f.engine.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn visibility_changes_outside_the_tree_do_not_prove_absence() {
+    let f = Fx::new(
+        script(|ctx| async move {
+            fs::write(ctx.req.cwd.join(".git/info/exclude"), "").unwrap();
+            fs::remove_dir(ctx.req.cwd.join("empty")).unwrap();
+            fs::write(ctx.req.cwd.join("empty"), "replacement").unwrap();
+            fs::write(ctx.req.cwd.join("new"), "authored").unwrap();
+            Ok("done".into())
+        }),
+        t1_catalog(),
+    );
+    f.reserve_git_fixture().await;
+    let ticket = f.create(f.params().profile("partial")).await;
+    fs::write(f.project.join(".git/info/exclude"), "private.bin\n").unwrap();
+    project_file(&f.project, "private.bin", b"pre-existing");
+    fs::create_dir(f.project.join("empty")).unwrap();
+    f.engine.start().unwrap();
+    completed(&f, ticket).await;
+    let point = points(&f, ticket)[0].id;
+    let p = f.engine.checkpoint_preview(point).unwrap();
+    assert_eq!(
+        p.files.iter().map(|v| v.path.as_str()).collect::<Vec<_>>(),
+        ["new"]
+    );
+    assert_eq!(
+        p.external_changes
+            .iter()
+            .map(|v| v.path.as_str())
+            .collect::<Vec<_>>(),
+        ["empty", "private.bin"]
+    );
+    assert_eq!(
+        f.engine
+            .checkpoint_restore(point, selected(&["private.bin"]), &p.token)
+            .unwrap_err()
+            .downcast::<RestoreError>()
+            .unwrap(),
+        RestoreError::UnauthorizedPath
+    );
+    assert_eq!(
+        fs::read(f.project.join("private.bin")).unwrap(),
+        b"pre-existing"
+    );
+    f.engine.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn manual_retry_pairs_distinct_attempts_of_the_same_turn() {
+    let f = Fx::new(
+        script(|ctx| async move {
+            let path = ctx.req.cwd.join("result");
+            if !path.exists() {
+                fs::write(path, "failed attempt").unwrap();
+                return Err(AdapterError::new(ErrorClass::Permission, "failed"));
+            }
+            fs::write(path, "retried").unwrap();
+            Ok("done".into())
+        }),
+        t1_catalog(),
+    );
+    f.reserve_git_fixture().await;
+    let ticket = f.begin(f.params().profile("partial")).await;
+    f.finish(ticket, "failed").await;
+    f.until(|| f.engine.active_count() == 0).await;
+    let job = points(&f, ticket)[0].job;
+    f.engine.retry(job).unwrap();
+    completed(&f, ticket).await;
+    let rows = points(&f, ticket);
+    assert_eq!(rows.len(), 4, "{rows:?}");
+    assert_eq!(rows[0].turn, rows[3].turn);
+    for [start, end] in rows.as_chunks::<2>().0 {
+        assert!(start.attempt.is_some());
+        assert_eq!(start.attempt, end.attempt);
+        assert_eq!((start.phase.as_str(), end.phase.as_str()), ("start", "end"));
+    }
+    assert_ne!(rows[0].attempt, rows[2].attempt);
+    for row in &rows {
+        assert_eq!(row.state, "captured");
+        assert_eq!(
+            text(git(
+                &f.project,
+                &["rev-parse", row.reference.as_deref().unwrap()]
+            )),
+            *row.commit_id.as_ref().unwrap()
+        );
+    }
+    let p = f.engine.checkpoint_preview(rows[1].id).unwrap();
+    assert_eq!(p.files.len(), 1);
+    #[cfg(windows)]
+    {
+        f.engine
+            .checkpoint_restore(rows[1].id, selected(&["result"]), &p.token)
+            .unwrap();
+        assert_eq!(
+            fs::read(f.project.join("result")).unwrap(),
+            b"failed attempt"
+        );
+    }
+    f.engine.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn overlapping_full_profile_reader_cannot_donate_an_authored_path() {
+    let peer_running = Gate::new();
+    let owner_running = Gate::new();
+    let release_peer = Gate::new();
+    let release_owner = Gate::new();
+    let gates = (
+        peer_running.clone(),
+        owner_running.clone(),
+        release_peer.clone(),
+        release_owner.clone(),
+    );
+    let f = Fx::new(
+        script(move |ctx| {
+            let (pr, ow, rp, ro) = gates.clone();
+            async move {
+                if ctx.depth() > 0 {
+                    assert_eq!(ctx.packet["this_turn_can_write"], true);
+                    pr.open();
+                    rp.wait().await;
+                    fs::write(ctx.req.cwd.join("foreign"), "peer bytes").unwrap();
+                } else if ctx.req.ticket == 1 && ctx.turn() == 1 {
+                    return Ok(send(json!({"body":"peer","write":false})));
+                } else if ctx.req.ticket != 1 {
+                    ow.open();
+                    ro.wait().await;
+                    fs::write(ctx.req.cwd.join("own"), "owner bytes").unwrap();
+                }
+                Ok("done".into())
+            }
+        }),
+        t1_catalog(),
+    );
+    f.reserve_git_fixture().await;
+    let other = f.begin(f.params().profile("full")).await;
+    assert_eq!(other, 1);
+    f.until(|| peer_running.is_open()).await;
+    let owner = f.create(f.params().profile("full")).await;
+    f.until(|| owner_running.is_open()).await;
+    release_peer.open();
+    // Both turns are already admitted. Keep subsequent admissions out of
+    // the measured overlap while the peer ends and the owner's own edit runs.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while f.int("SELECT count(*) FROM turn_checkpoints c JOIN jobs j ON j.id=c.job WHERE j.parent IS NOT NULL AND j.writing=0 AND c.phase='end' AND c.state='captured'") != 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        release_owner.open();
+        while !points(&f,owner).iter().any(|r|r.phase=="end") {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }).await.unwrap();
+    completed(&f, owner).await;
+    f.finish(other, "done").await;
+    let id = points(&f, owner)[0].id;
+    let p = f.engine.checkpoint_preview(id).unwrap();
+    assert!(
+        p.external_changes.iter().any(|v| v.path == "foreign"),
+        "{p:?}"
+    );
+    assert!(p.files.iter().any(|v| v.path == "own"), "{p:?}");
+    assert_eq!(
+        f.engine
+            .checkpoint_restore(id, selected(&["foreign"]), &p.token)
+            .unwrap_err()
+            .downcast::<RestoreError>()
+            .unwrap(),
+        RestoreError::UnauthorizedPath
+    );
+    assert_eq!(fs::read(f.project.join("foreign")).unwrap(), b"peer bytes");
+    // If the overlapping peer could not publish an end snapshot, none of the
+    // changes in this window can be separated from its writes.
+    f.engine
+        .db()
+        .tx(|q| {
+            q.run(
+                "UPDATE turn_checkpoints SET state='skipped' WHERE job IN
+        (SELECT id FROM jobs WHERE ticket=? AND parent IS NOT NULL) AND phase='end'",
+                &[&other],
+            )
+        })
+        .unwrap();
+    let unknown = f.engine.checkpoint_preview(id).unwrap();
+    assert!(unknown.files.is_empty());
+    assert_eq!(unknown.external_changes.len(), 2);
+    f.engine.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sandboxed_reader_does_not_taint_an_overlapping_writer() {
+    let entered = Gate::new();
+    let release = Gate::new();
+    let gates = (entered.clone(), release.clone());
+    let f = Fx::new(
+        script(move |ctx| {
+            let (entered, release) = gates.clone();
+            async move {
+                if ctx.req.writable {
+                    fs::write(ctx.req.cwd.join("authored"), "owned").unwrap();
+                } else {
+                    entered.open();
+                    release.wait().await;
+                }
+                Ok("done".into())
+            }
+        }),
+        t1_catalog(),
+    );
+    f.reserve_git_fixture().await;
+    let reader = f.begin(f.params().profile("readonly")).await;
+    f.until(|| entered.is_open()).await;
+    let writer = f.create(f.params().profile("partial")).await;
+    f.finish(writer, "done").await;
+    release.open();
+    completed(&f, reader).await;
+    let id = points(&f, writer)[0].id;
+    let preview = f.engine.checkpoint_preview(id).unwrap();
+    assert_eq!(
+        preview
+            .files
+            .iter()
+            .map(|p| p.path.as_str())
+            .collect::<Vec<_>>(),
+        ["authored"]
+    );
+    assert!(preview.external_changes.is_empty());
+    assert_eq!(f.int("SELECT count(*) FROM checkpoint_overlaps"), 0);
+    f.engine.close().await;
+}
+
 fn text(bytes: Vec<u8>) -> String {
     String::from_utf8(bytes).unwrap().trim_end().into()
 }
@@ -45,6 +323,9 @@ async fn writing_turn_captures_disk_bytes_and_preserves_staged_index_branch_and_
     project_file(&f.project, "a.txt", b"staged\n");
     git(&f.project, &["add", "a.txt"]);
     project_file(&f.project, "a.txt", b"unstaged\r\n");
+    project_file(&f.project, "forced.tmp", b"staged");
+    git(&f.project, &["add", "-f", "forced.tmp"]);
+    project_file(&f.project, "forced.tmp", b"working bytes");
     let index = fs::read(f.project.join(".git/index")).unwrap();
     let head_file = fs::read(f.project.join(".git/HEAD")).unwrap();
     let head = text(git(&f.project, &["rev-parse", "HEAD"]));
@@ -76,6 +357,13 @@ async fn writing_turn_captures_disk_bytes_and_preserves_staged_index_branch_and_
             content
         );
         assert!(git(&f.project, &["ls-tree", reference, "ignored.tmp"]).is_empty());
+        assert_eq!(
+            git(
+                &f.project,
+                &["cat-file", "blob", &format!("{reference}:forced.tmp")]
+            ),
+            b"working bytes"
+        );
     }
     assert_eq!(
         text(git(
@@ -95,7 +383,7 @@ async fn writing_turn_captures_disk_bytes_and_preserves_staged_index_branch_and_
                 &format!("{}^", rows[1].reference.as_ref().unwrap())
             ]
         )),
-        *rows[0].commit_id.as_ref().unwrap()
+        head
     );
     assert_eq!(fs::read(f.project.join(".git/index")).unwrap(), index);
     assert_eq!(fs::read(f.project.join(".git/HEAD")).unwrap(), head_file);
@@ -168,7 +456,25 @@ async fn preview_follows_turn_boundaries_and_safe_restore_binds_to_preview() {
     completed(&f, ticket).await;
     let rows = points(&f, ticket);
     let id = rows[0].id;
+    assert_eq!(
+        f.engine
+            .checkpoint_restore(id, selected(&["edited"]), "")
+            .unwrap_err()
+            .downcast::<RestoreError>()
+            .unwrap(),
+        RestoreError::PreviewRequired
+    );
+    let stale = f.engine.checkpoint_preview(id).unwrap();
     let preview = f.engine.checkpoint_preview(id).unwrap();
+    assert_ne!(stale.token, preview.token);
+    assert_eq!(
+        f.engine
+            .checkpoint_restore(id, selected(&["edited"]), &stale.token)
+            .unwrap_err()
+            .downcast::<RestoreError>()
+            .unwrap(),
+        RestoreError::PreviewRequired
+    );
     let names = preview
         .files
         .iter()
@@ -200,7 +506,7 @@ async fn preview_follows_turn_boundaries_and_safe_restore_binds_to_preview() {
     );
     let error = |scope| {
         f.engine
-            .checkpoint_restore(id, scope)
+            .checkpoint_restore(id, scope, &preview.token)
             .unwrap_err()
             .downcast::<RestoreError>()
             .unwrap()
@@ -221,7 +527,7 @@ async fn preview_follows_turn_boundaries_and_safe_restore_binds_to_preview() {
         project_file(&f.project, "new", b"added");
         let receipt = f
             .engine
-            .checkpoint_restore(id, selected(&["edited", "new", "removed"]))
+            .checkpoint_restore(id, selected(&["edited", "new", "removed"]), &preview.token)
             .unwrap();
         assert_eq!(receipt.records.len(), 3);
         for r in &receipt.records {
@@ -278,10 +584,11 @@ async fn isolated_worktree_restores_only_authored_paths() {
         .unwrap();
     let cwd = Path::new(&r.cwd);
     fs::write(cwd.join("external"), "keep").unwrap();
-    assert_eq!(f.engine.checkpoint_preview(r.id).unwrap().files.len(), 2);
+    let preview = f.engine.checkpoint_preview(r.id).unwrap();
+    assert_eq!(preview.files.len(), 2);
     let receipt = f
         .engine
-        .checkpoint_restore(r.id, RestoreScope::AuthoredPaths)
+        .checkpoint_restore(r.id, RestoreScope::AuthoredPaths, &preview.token)
         .unwrap();
     assert_eq!(receipt.paths, ["added", "tracked"]);
     assert_eq!(fs::read(cwd.join("tracked")).unwrap(), b"initial");
@@ -324,7 +631,11 @@ async fn failure_cancel_and_wall_deadline_capture_final_bytes_and_hold_writer_ex
             let id = points(&f, ticket)[0].id;
             assert_eq!(
                 f.engine
-                    .checkpoint_restore(id, selected(&["partial"]))
+                    .checkpoint_restore(
+                        id,
+                        selected(&["partial"]),
+                        &f.engine.checkpoint_preview(id).unwrap().token
+                    )
                     .unwrap_err()
                     .downcast::<RestoreError>()
                     .unwrap(),
@@ -361,8 +672,36 @@ async fn reaching_the_retention_limit_deletes_only_the_oldest_refs() {
     let job = f.engine.root(ticket).unwrap()["id"].as_i64().unwrap();
     let head = text(git(&f.project, &["rev-parse", "HEAD"]));
     let tree = text(git(&f.project, &["rev-parse", "HEAD^{tree}"]));
-    // Seed actual refs in a single Git transaction so this test need only
-    // execute one normal turn to exercise retention on both of its captures.
+    // Two actual consecutive attempts expose any cross-turn parent chain.
+    f.engine.start().unwrap();
+    completed(&f, ticket).await;
+    f.engine.follow(ticket, "second", false).unwrap();
+    completed(&f, ticket).await;
+    let original = points(&f, ticket);
+    assert_eq!(original.len(), 4);
+    let gone = tempfile::tempdir().unwrap();
+    let source = gone.path().join("source");
+    let worktree = gone.path().join("isolated");
+    fs::create_dir(&source).unwrap();
+    git(&source, &["init", "-q"]);
+    git(&source, &["commit", "--allow-empty", "-qm", "lost"]);
+    git(
+        &source,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            worktree.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    let lost_commit = text(git(&worktree, &["rev-parse", "HEAD"]));
+    let lost_ref = format!("refs/sa/checkpoints/t{ticket}/j{job}/499-end");
+    git(&worktree, &["update-ref", &lost_ref, &lost_commit]);
+    f.engine.db().tx(|q| q.run("INSERT INTO turn_checkpoints(id,ticket,job,turn,phase,cwd,main_tree,ref,commit_id,tree,state,elapsed_ms,created,common_dir)
+        VALUES(0,?,?,499,'end',?,0,?,?,?,'captured',0,0,?)", &[&ticket,&job,&worktree.to_string_lossy().as_ref(),&lost_ref,&lost_commit,&tree,&source.join(".git").to_string_lossy().as_ref()])).unwrap();
+    gone.close().unwrap();
+    // Fill the quota without spawning hundreds of turns.
     let mut child = Command::new("git")
         .current_dir(&f.project)
         .args(["update-ref", "--stdin"])
@@ -374,7 +713,7 @@ async fn reaching_the_retention_limit_deletes_only_the_oldest_refs() {
         .unwrap();
     let mut input = child.stdin.take().unwrap();
     f.engine.db().tx(|q| {
-        for turn in 500_i64..700 {
+        for turn in 500_i64..697 {
             let reference=format!("refs/sa/checkpoints/t{ticket}/j{job}/{turn}-end");
             writeln!(input,"create {reference} {head}")?;
             q.run("INSERT INTO turn_checkpoints(ticket,job,turn,phase,cwd,main_tree,ref,commit_id,tree,state,elapsed_ms,created)
@@ -384,18 +723,28 @@ async fn reaching_the_retention_limit_deletes_only_the_oldest_refs() {
     }).unwrap();
     drop(input);
     assert!(child.wait().unwrap().success());
-    f.engine.start().unwrap();
+    f.engine.follow(ticket, "third", false).unwrap();
     completed(&f, ticket).await;
     let rows = points(&f, ticket);
-    assert_eq!(rows.len(), 202);
-    assert!(rows[..2].iter().all(|p| p.state == "pruned"));
-    assert!(rows[2..].iter().all(|p| p.state == "captured"));
+    assert_eq!(rows.len(), 204);
+    assert!(rows[0].reason.is_some(), "{:?}", rows[0]);
+    assert!(rows[..4].iter().all(|p| p.state == "pruned"));
+    assert!(rows[4..].iter().all(|p| p.state == "captured"));
+    let reachable = text(git(&f.project, &["rev-list", "--all"]));
+    for old in &original[..3] {
+        assert!(
+            !reachable
+                .lines()
+                .any(|oid| Some(oid) == old.commit_id.as_deref()),
+            "{old:?}"
+        );
+    }
     let refs = text(git(
         &f.project,
         &["for-each-ref", "--format=%(refname)", "refs/sa/checkpoints"],
     ));
     assert_eq!(refs.lines().count(), 200);
-    for old in &rows[..2] {
+    for old in &rows[..4] {
         assert!(!refs.lines().any(|r| Some(r) == old.reference.as_deref()));
     }
     assert_eq!(text(git(&f.project, &["rev-parse", "HEAD"])), head);
@@ -419,13 +768,13 @@ async fn engine_restore_refuses_a_hardlink_and_a_junction_after_preview() {
     let ticket = f.begin(f.params().profile("partial")).await;
     completed(&f, ticket).await;
     let id = points(&f, ticket)[0].id;
-    f.engine.checkpoint_preview(id).unwrap();
+    let preview = f.engine.checkpoint_preview(id).unwrap();
     let outside = tempfile::tempdir().unwrap();
     let alias = outside.path().join("alias");
     fs::hard_link(f.project.join("nested/file"), &alias).unwrap();
     let restore = || {
         f.engine
-            .checkpoint_restore(id, selected(&["nested/file"]))
+            .checkpoint_restore(id, selected(&["nested/file"]), &preview.token)
             .unwrap_err()
     };
     assert!(format!("{:#}", restore()).contains("硬链接"));
@@ -557,7 +906,7 @@ async fn nested_project_paths_are_relative_to_the_turn_directory() {
     #[cfg(windows)]
     {
         f.engine
-            .checkpoint_restore(start.id, selected(&["a"]))
+            .checkpoint_restore(start.id, selected(&["a"]), &preview.token)
             .unwrap();
         assert_eq!(fs::read(f.project.join("sub/a")).unwrap(), b"before");
     }
@@ -580,22 +929,41 @@ async fn five_second_deadline_kills_git_waiting_for_a_real_ref_lock() {
         .project
         .join(format!(".git/refs/sa/checkpoints/t{ticket}/j{job}"));
     fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("1-start.lock"), "owned by fixture").unwrap();
+    // Hold project preparation until admission has allocated the execution ID.
+    use sha2::{Digest, Sha256};
+    let mut path = fs::canonicalize(&f.project)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    if cfg!(windows) {
+        path = path.to_lowercase();
+    }
+    let lock = fs::File::open(
+        std::env::temp_dir()
+            .join("super-agent-project-git-locks")
+            .join(format!("{:x}.lock", Sha256::digest(path.as_bytes()))),
+    )
+    .unwrap();
+    lock.lock().unwrap();
     f.engine.start().unwrap();
+    f.until(|| f.int("SELECT count(*) FROM events WHERE kind='turn.admitted'") == 1)
+        .await;
+    let attempt = f.int("SELECT seq FROM events WHERE kind='turn.admitted'");
+    let reference = format!("1-a{attempt}-start");
+    let ref_lock = dir.join(format!("{reference}.lock"));
+    fs::write(&ref_lock, "owned by fixture").unwrap();
+    drop(lock);
     completed(&f, ticket).await;
     let rows = points(&f, ticket);
     let start = rows.iter().find(|r| r.phase == "start").unwrap();
     assert_eq!(start.state, "skipped", "{start:?}");
     assert!(start.reason.as_deref().unwrap().contains("超时"));
     assert!((4900..10_000).contains(&start.elapsed_ms), "{start:?}");
-    assert!(!dir.join("1-start").exists());
+    assert!(!dir.join(reference).exists());
     assert_eq!(
         rows.iter().find(|r| r.phase == "end").unwrap().state,
         "captured"
     );
-    assert_eq!(
-        fs::read(dir.join("1-start.lock")).unwrap(),
-        b"owned by fixture"
-    );
+    assert_eq!(fs::read(ref_lock).unwrap(), b"owned by fixture");
     f.engine.close().await;
 }

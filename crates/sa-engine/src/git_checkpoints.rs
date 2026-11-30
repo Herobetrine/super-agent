@@ -18,9 +18,32 @@ CREATE TABLE IF NOT EXISTS turn_checkpoints(
  id INTEGER PRIMARY KEY, ticket INTEGER NOT NULL, job INTEGER NOT NULL, turn INTEGER NOT NULL,
  phase TEXT NOT NULL CHECK(phase IN ('start','end')), cwd TEXT NOT NULL, main_tree INTEGER NOT NULL,
  ref TEXT, commit_id TEXT, tree TEXT, state TEXT NOT NULL CHECK(state IN ('captured','skipped','failed','pruned')),
- reason TEXT, elapsed_ms INTEGER NOT NULL, created REAL NOT NULL);
+ reason TEXT, elapsed_ms INTEGER NOT NULL, created REAL NOT NULL, attempt INTEGER, ignored TEXT, common_dir TEXT);
+CREATE TABLE IF NOT EXISTS checkpoint_overlaps(earlier INTEGER NOT NULL, later INTEGER NOT NULL, PRIMARY KEY(earlier,later));
+CREATE INDEX IF NOT EXISTS checkpoint_overlap_later ON checkpoint_overlaps(later);
 CREATE INDEX IF NOT EXISTS turn_checkpoints_turn ON turn_checkpoints(ticket,job,turn);
 CREATE INDEX IF NOT EXISTS turn_checkpoints_retained ON turn_checkpoints(ticket,id) WHERE state='captured';";
+
+pub(crate) fn install_schema(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(SCHEMA)?;
+    for (name, ty) in [
+        ("attempt", "INTEGER"),
+        ("ignored", "TEXT"),
+        ("common_dir", "TEXT"),
+    ] {
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('turn_checkpoints') WHERE name=?)",
+            [name],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            conn.execute_batch(&format!(
+                "ALTER TABLE turn_checkpoints ADD COLUMN {name} {ty}"
+            ))?;
+        }
+    }
+    conn.execute_batch("CREATE UNIQUE INDEX IF NOT EXISTS turn_checkpoints_attempt ON turn_checkpoints(attempt,phase) WHERE attempt IS NOT NULL")
+}
 
 const KEEP: i64 = 200;
 const LIST_LIMIT: usize = 64 * 1024 * 1024;
@@ -32,6 +55,11 @@ pub struct TurnCheckpoint {
     pub ticket: i64,
     pub job: i64,
     pub turn: i64,
+    pub attempt: Option<i64>,
+    #[serde(skip)]
+    ignored: Option<String>,
+    #[serde(skip)]
+    common_dir: Option<String>,
     pub phase: String,
     pub cwd: String,
     pub main_tree: bool,
@@ -52,6 +80,9 @@ impl TurnCheckpoint {
             ticket: r.get("ticket")?,
             job: r.get("job")?,
             turn: r.get("turn")?,
+            attempt: r.get("attempt")?,
+            ignored: r.get("ignored")?,
+            common_dir: r.get("common_dir")?,
             phase: r.get("phase")?,
             cwd: r.get("cwd")?,
             main_tree: r.get("main_tree")?,
@@ -81,18 +112,40 @@ impl TurnCheckpoint {
     fn reference(&self) -> Result<&str> {
         let saved = self.reference.as_deref().context("缺少检查点引用")?;
         ensure!(
-            saved == reference_name(self.who(), &self.phase),
+            saved == reference_name(self.who(), self.attempt, &self.phase),
             "检查点引用不匹配"
         );
         Ok(saved)
     }
 }
 
-fn reference_name(who: Who, phase: &str) -> String {
+fn reference_name(who: Who, attempt: Option<i64>, phase: &str) -> String {
+    let suffix = attempt.map(|id| format!("-a{id}")).unwrap_or_default();
     format!(
-        "refs/sa/checkpoints/t{}/j{}/{}-{phase}",
+        "refs/sa/checkpoints/t{}/j{}/{}{suffix}-{phase}",
         who.ticket, who.id, who.turn
     )
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct IgnoreEvidence {
+    hidden: BTreeSet<String>,
+    tracked: BTreeSet<String>,
+}
+
+fn path_key(path: &str) -> String {
+    if cfg!(windows) {
+        path.to_lowercase()
+    } else {
+        path.to_string()
+    }
+}
+
+struct Snapshot {
+    tree: String,
+    head: Option<String>,
+    ignored: IgnoreEvidence,
+    common: PathBuf,
 }
 
 struct Git<'a> {
@@ -122,7 +175,7 @@ impl<'a> Git<'a> {
         let deadline = self
             .deadline
             .unwrap_or_else(|| Instant::now() + Duration::from_secs(60));
-        workspaces::checkpoint_git(self.cwd, args, self.index.as_deref(), deadline, cap)
+        workspaces::checkpoint_git(self.cwd, args, self.index.as_deref(), deadline, cap, None)
     }
 
     fn bytes(&self, args: &[&str], cap: usize) -> Result<Vec<u8>> {
@@ -136,7 +189,7 @@ impl<'a> Git<'a> {
         object_id(&bytes)
     }
 
-    fn snapshot(&self, data: &Path) -> Result<(String, Option<String>)> {
+    fn snapshot(&self, data: &Path) -> Result<Snapshot> {
         // Do not create even the temporary index in a directory tracked by this repo.
         let repo = self.run(
             &[
@@ -168,7 +221,9 @@ impl<'a> Git<'a> {
             _ => bail!("无法确定 Git 对象格式"),
         };
         let head = if repo.ok {
-            Some(object_id(lines.next().context("缺少 Git HEAD")?.as_bytes())?)
+            Some(object_id(
+                lines.next().context("缺少 Git HEAD")?.as_bytes(),
+            )?)
         } else {
             None
         };
@@ -188,20 +243,89 @@ impl<'a> Git<'a> {
         } else {
             temp
         };
-        ensure!(!outside.starts_with(root), "临时索引必须位于仓库外");
+        ensure!(!outside.starts_with(&root), "临时索引必须位于仓库外");
         let temp = tempfile::tempdir_in(outside)?;
         let git = Git {
             index: Some(temp.path().join("index")),
             ..*self
         };
         git.bytes(&["read-tree", head.as_deref().unwrap_or("--empty")], 1024)?;
+        // Seed ignored entries tracked only by the real index, including forced
+        // adds and merge stages. add -A below takes their bytes from disk.
+        let tracked = self.seed_ignored_tracked(&git, &root, temp.path())?;
         // An empty attribute source prevents .gitattributes text/eol/encoding
         // and clean filters from converting the working bytes. .gitignore still applies.
         git.bytes(
             &[&format!("--attr-source={empty}"), "add", "-A", "--", "."],
             1024,
         )?;
-        Ok((git.id(&["write-tree"])?, head))
+        // Everything still outside the staged snapshot is evidence of presence.
+        // Omitting excludes here includes ignored files and empty directories;
+        // --directory keeps whole untracked trees as a single prefix.
+        let ignored = git.bytes(
+            &["ls-files", "--others", "--directory", "-z", "--", "."],
+            LIST_LIMIT,
+        )?;
+        let hidden = std::str::from_utf8(&ignored)?
+            .split_terminator('\0')
+            .map(path_key)
+            .collect();
+        let ignored = IgnoreEvidence { hidden, tracked };
+        Ok(Snapshot {
+            tree: git.id(&["write-tree"])?,
+            head,
+            ignored,
+            common: common.to_owned(),
+        })
+    }
+
+    fn seed_ignored_tracked(
+        &self,
+        private: &Git<'_>,
+        root: &Path,
+        temp: &Path,
+    ) -> Result<BTreeSet<String>> {
+        let staged = self.bytes(
+            &[
+                "ls-files",
+                "--cached",
+                "--ignored",
+                "--exclude-standard",
+                "--stage",
+                "--full-name",
+                "-z",
+                "--",
+                ".",
+            ],
+            LIST_LIMIT,
+        )?;
+        let mut tracked = BTreeSet::new();
+        if staged.is_empty() {
+            return Ok(tracked);
+        }
+        let cwd = fs::canonicalize(self.cwd)?;
+        for entry in std::str::from_utf8(&staged)?.split_terminator('\0') {
+            let (_, path) = entry.split_once('\t').context("无效 Git 索引路径")?;
+            let absolute = root.join(path);
+            let relative = absolute
+                .strip_prefix(&cwd)?
+                .to_str()
+                .context("无效工作区路径")?;
+            tracked.insert(path_key(&relative.replace(std::path::MAIN_SEPARATOR, "/")));
+        }
+        let entries = temp.join("tracked");
+        fs::write(&entries, staged)?;
+        let import = workspaces::checkpoint_git(
+            root,
+            &["update-index", "-z", "--index-info"],
+            private.index.as_deref(),
+            self.deadline
+                .unwrap_or_else(|| Instant::now() + Duration::from_secs(60)),
+            1024,
+            Some(fs::File::open(entries)?),
+        )?;
+        ensure!(import.ok, "无法读取已跟踪的忽略文件");
+        Ok(tracked)
     }
 }
 
@@ -227,40 +351,33 @@ pub(crate) fn capture(
     engine: &Engine,
     who: Who,
     cwd: &str,
+    attempt: i64,
     phase: &str,
     started: Instant,
     deadline: Instant,
 ) -> Result<()> {
-    let (main_tree, previous) = engine.db().with(|q| {
-        let isolated = q.exists("SELECT 1 FROM job_workspaces WHERE job=? AND path=?", &[&who.id, &cwd])?;
-        let previous = q.one(
-            "SELECT cwd,commit_id FROM turn_checkpoints WHERE job=? AND state='captured' ORDER BY id DESC LIMIT 1",
-            &[&who.id])?.map(|r| (crate::db::str_of(&r,"cwd").to_owned(), crate::db::str_of(&r,"commit_id").to_owned()));
-        Ok((!isolated, previous))
+    let main_tree = engine.db().with(|q| {
+        Ok(!q.exists(
+            "SELECT 1 FROM job_workspaces WHERE job=? AND path=?",
+            &[&who.id, &cwd],
+        )?)
     })?;
     let git = Git::new(Path::new(cwd), deadline);
-    let reference = reference_name(who, phase);
+    let reference = reference_name(who, Some(attempt), phase);
     let mut intent = None;
     let result = (|| -> Result<()> {
-        let (tree, head) = git.snapshot(engine.data_dir())?;
+        let Snapshot {
+            tree,
+            head,
+            ignored,
+            common,
+        } = git.snapshot(engine.data_dir())?;
         let mut args = vec!["commit-tree", &tree];
-        // A redirected job can still be in the same object database.
-        let parent = match &previous {
-            Some((prior_cwd, id))
-                if prior_cwd == cwd
-                    || git
-                        .run(&["cat-file", "-e", &format!("{id}^{{commit}}")], 128)?
-                        .ok =>
-            {
-                Some(id.as_str())
-            }
-            _ => head.as_deref(),
-        };
-        if let Some(parent) = parent {
+        if let Some(parent) = head.as_deref() {
             args.extend(["-p", parent]);
         }
         let message = format!(
-            "sa checkpoint t{} j{} turn {} {phase}",
+            "sa checkpoint t{} j{} turn {} {phase}\n\nExecution-attempt: {attempt}",
             who.ticket, who.id, who.turn
         );
         args.extend(["-m", &message]);
@@ -268,9 +385,9 @@ pub(crate) fn capture(
         // Persist the intended object before publishing its ref. Opening the
         // journal after a crash can settle this row by observation alone.
         intent = Some(engine.db().tx(|q| q.insert(
-            "INSERT INTO turn_checkpoints(ticket,job,turn,phase,cwd,main_tree,ref,commit_id,tree,state,reason,elapsed_ms,created)
-             VALUES(?,?,?,?,?,?,?,?,?,'failed',?,0,?)",
-            &[&who.ticket,&who.id,&who.turn,&phase,&cwd,&main_tree,&reference,&commit,&tree,&PUBLISHING,&now()],
+            "INSERT INTO turn_checkpoints(ticket,job,turn,phase,cwd,main_tree,ref,commit_id,tree,state,reason,elapsed_ms,created,attempt,ignored,common_dir)
+             VALUES(?,?,?,?,?,?,?,?,?,'failed',?,0,?,?,?,?)",
+            &[&who.ticket,&who.id,&who.turn,&phase,&cwd,&main_tree,&reference,&commit,&tree,&PUBLISHING,&now(),&attempt,&serde_json::to_string(&ignored)?,&common.to_string_lossy().as_ref()],
         ))?);
         // Creation only, and never follow a symbolic ref into a user's branch.
         let publish = git.bytes(&["update-ref", "--no-deref", &reference, &commit, ""], 1024);
@@ -328,8 +445,8 @@ pub(crate) fn capture(
                     &[&state,&reason,&elapsed,&id])?;
                 id
             }
-            None => q.insert("INSERT INTO turn_checkpoints(ticket,job,turn,phase,cwd,main_tree,state,reason,elapsed_ms,created)
-                VALUES(?,?,?,?,?,?,?,?,?,?)", &[&who.ticket,&who.id,&who.turn,&phase,&cwd,&main_tree,&state,&reason,&elapsed,&now()])?,
+            None => q.insert("INSERT INTO turn_checkpoints(ticket,job,turn,phase,cwd,main_tree,state,reason,elapsed_ms,created,attempt)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?)", &[&who.ticket,&who.id,&who.turn,&phase,&cwd,&main_tree,&state,&reason,&elapsed,&now(),&attempt])?,
         };
         log_capture(q, who, id, phase, state, elapsed, reason.as_deref())
     })?;
@@ -375,7 +492,13 @@ pub(crate) fn recover(engine: &Engine) -> Result<()> {
             .collect::<rusqlite::Result<Vec<_>>>()?)
     })?;
     for row in pending {
-        let git = Git::new(Path::new(&row.cwd), Instant::now() + Duration::from_secs(5));
+        let cwd = row
+            .common_dir
+            .as_deref()
+            .map(Path::new)
+            .filter(|p| p.is_dir())
+            .unwrap_or(Path::new(&row.cwd));
+        let git = Git::new(cwd, Instant::now() + Duration::from_secs(5));
         let observed = git.run(&["rev-parse", "--verify", "-q", row.reference()?], 128);
         let Ok(observed) = observed else { continue };
         if !observed.ok && observed.exit != Some(1) {
@@ -426,39 +549,12 @@ fn prune(engine: &Engine, ticket: i64) -> Result<()> {
             .collect::<rusqlite::Result<Vec<_>>>()?)
     })?;
     for point in old.into_iter().rev() {
-        // A removed isolated worktree still shares the main repository's refs.
-        let fallback = engine.db().with(|q| {
-            Ok(q.one(
-                "SELECT coalesce(w.source,t.cwd) AS source FROM tickets t
-                 LEFT JOIN job_workspaces w ON w.job=? WHERE t.id=?",
-                &[&point.job, &point.ticket],
-            )?
-            .and_then(|r| r["source"].as_str().map(PathBuf::from)))
-        })?;
-        let cwd = Path::new(&point.cwd);
-        let cwd = if cwd.is_dir() {
-            cwd
-        } else {
-            fallback.as_deref().unwrap_or(cwd)
-        };
-        let git = Git::new(cwd, Instant::now() + Duration::from_secs(5));
-        let reference = point.reference()?;
-        let commit = point.commit_id.as_deref().context("缺少提交")?;
-        if git
-            .bytes(&["update-ref", "--no-deref", "-d", reference, commit], 1024)
-            .is_err()
-        {
-            // A crash (or another ticket capture's pruning pass) can separate
-            // deletion from the journal update. Only accept a confirmed missing ref.
-            let probe = git.run(&["rev-parse", "--verify", "-q", reference], 128)?;
-            ensure!(probe.exit == Some(1), "待清理的检查点引用已改变或不可读取");
-        }
+        let reason = prune_ref(engine, &point).err().map(|e| e.to_string());
         engine.db().tx(|q| {
             q.run(
-                "UPDATE turn_checkpoints SET state='pruned' WHERE id=? AND state='captured'",
-                &[&point.id],
-            )?;
-            Ok(())
+                "UPDATE turn_checkpoints SET state='pruned',reason=?,ignored=NULL WHERE id=? AND state='captured'",
+                &[&reason, &point.id],
+            )
         })?;
         engine
             .checkpoint_previews()
@@ -467,6 +563,56 @@ fn prune(engine: &Engine, ticket: i64) -> Result<()> {
             .remove(&point.id);
     }
     Ok(())
+}
+
+fn prune_ref(engine: &Engine, point: &TurnCheckpoint) -> Result<()> {
+    let reference = point.reference()?;
+    let commit = point.commit_id.as_deref().context("缺少提交")?;
+    let candidates = engine.db().with(|q| {
+        let mut stmt = q.conn().prepare(
+            "SELECT source FROM job_workspaces WHERE job=?1
+            UNION SELECT cwd FROM tickets WHERE id=?2
+            UNION SELECT cwd FROM turn_checkpoints WHERE common_dir=?3",
+        )?;
+        Ok(stmt
+            .query_map(params![point.job, point.ticket, point.common_dir], |r| {
+                r.get::<_, String>(0)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+    })?;
+    let mut tried = BTreeSet::new();
+    for dir in point
+        .common_dir
+        .iter()
+        .chain([&point.cwd])
+        .chain(&candidates)
+    {
+        if !tried.insert(dir) || !Path::new(dir).is_dir() {
+            continue;
+        }
+        let git = Git::new(Path::new(dir), Instant::now() + Duration::from_secs(5));
+        let probe = git.run(&["rev-parse", "--verify", "-q", reference], 128);
+        let Ok(probe) = probe else { continue };
+        if probe.ok && object_id(&probe.output)? == commit {
+            if let Err(error) =
+                git.bytes(&["update-ref", "--no-deref", "-d", reference, commit], 1024)
+            {
+                // A parallel prune may have removed the same immutable ref.
+                if git
+                    .run(&["rev-parse", "--verify", "-q", reference], 128)?
+                    .exit
+                    != Some(1)
+                {
+                    return Err(error);
+                }
+            }
+            return Ok(());
+        }
+        if probe.exit == Some(1) && point.common_dir.as_ref() == Some(dir) {
+            return Ok(());
+        }
+    }
+    bail!("无法在原仓库确认或删除检查点引用")
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -487,6 +633,7 @@ pub struct PathChange {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct CheckpointPreview {
+    pub token: String,
     pub checkpoint: i64,
     pub files: Vec<PathChange>,
     pub external_changes: Vec<PathChange>,
@@ -540,8 +687,16 @@ struct FilePair {
 }
 
 pub(crate) struct BoundPreview {
+    token: String,
+    expires: Instant,
     latest: i64,
     files: BTreeMap<String, FilePair>,
+}
+
+impl BoundPreview {
+    fn confirms(&self, token: &str, at: Instant) -> bool {
+        self.token == token && at < self.expires
+    }
 }
 
 pub(crate) type Previews = Mutex<HashMap<i64, BoundPreview>>;
@@ -571,6 +726,31 @@ impl Git<'_> {
             .split_terminator('\0')
             .map(str::to_owned)
             .collect())
+    }
+
+    fn overlapping_changes(
+        &self,
+        start: &TurnCheckpoint,
+        end: &TurnCheckpoint,
+        peer_start: &TurnCheckpoint,
+        peer_end: &TurnCheckpoint,
+    ) -> Result<BTreeSet<String>> {
+        let mut paths: BTreeSet<_> = self
+            .changed(peer_start.tree()?, peer_end.tree()?)?
+            .into_iter()
+            .collect();
+        // Include net changes within the intersection too: a peer can revert
+        // its own change after our snapshot. The journal orders the boundaries.
+        let left = if peer_start.id > start.id {
+            peer_start
+        } else {
+            start
+        };
+        let right = if peer_end.id < end.id { peer_end } else { end };
+        if left.id < right.id && (left.id != peer_start.id || right.id != peer_end.id) {
+            paths.extend(self.changed(left.tree()?, right.tree()?)?);
+        }
+        Ok(paths)
     }
 
     fn files(&self, tree: &str) -> Result<BTreeMap<String, Blob>> {
@@ -630,7 +810,8 @@ impl Engine {
         let baseline = point.tree()?;
         let cwd = Path::new(&point.cwd);
         let git = Git::query(cwd);
-        let (current, _) = git.snapshot(self.data_dir())?;
+        let snapshot = git.snapshot(self.data_dir())?;
+        let current = snapshot.tree;
         let history = self.db().with(|q| {
             let mut stmt = q.conn().prepare(
                 "SELECT * FROM turn_checkpoints WHERE ticket=? AND cwd=? AND id>=? ORDER BY id",
@@ -643,12 +824,13 @@ impl Engine {
                 .collect::<rusqlite::Result<Vec<_>>>()?)
         })?;
         let latest = history.last().context("检查点记录不存在")?.id;
+        let mut changed_ignore_dirs = BTreeSet::new();
         let mut authored = BTreeSet::new();
         let mut external = BTreeSet::new();
         let mut starts = HashMap::new();
         let mut intervals = Vec::new();
         for row in &history {
-            let key = (row.job, row.turn);
+            let Some(key) = row.attempt else { continue };
             if row.phase == "start" && row.state == "captured" {
                 starts.insert(key, row);
             } else if let Some(start) = starts.remove(&key)
@@ -661,7 +843,22 @@ impl Engine {
         intervals.sort_by_key(|(start, _)| start.id);
         let mut last_end = &point;
         for (start, end) in intervals {
-            authored.extend(git.changed(start.tree()?, end.tree()?)?);
+            let changed = git.changed(start.tree()?, end.tree()?)?;
+            if !changed.is_empty() {
+                // Historical exclude rules need not survive a rewrite. Without a
+                // matching rule set, additions in that subtree stay external.
+                for name in &changed {
+                    if let Some(parent) = Path::new(name).parent()
+                        && Path::new(name)
+                            .file_name()
+                            .is_some_and(|f| f == ".gitignore")
+                    {
+                        changed_ignore_dirs.insert(path_key(&parent.to_string_lossy()));
+                    }
+                }
+                self.exclude_overlaps(&git, start, end, &changed, &mut external)?;
+                authored.extend(changed);
+            }
             if last_end.id < start.id {
                 external.extend(git.changed(last_end.tree()?, start.tree()?)?);
             }
@@ -672,7 +869,26 @@ impl Engine {
         external.extend(git.changed(last_end.tree()?, &current)?);
         let before = git.files(baseline)?;
         let after = git.files(&current)?;
+        let previous_directories: BTreeSet<_> = before
+            .keys()
+            .flat_map(|p| Path::new(p).ancestors().skip(1))
+            .filter_map(Path::to_str)
+            .map(path_key)
+            .collect();
+        let mut exclusions = snapshot.ignored;
+        for row in &history {
+            if let Some(saved) = &row.ignored {
+                let evidence: IgnoreEvidence = serde_json::from_str(saved)?;
+                exclusions.hidden.extend(evidence.hidden);
+                exclusions.tracked.extend(evidence.tracked);
+            }
+        }
+        let token: String = self.db().with(|q| {
+            Ok(q.conn()
+                .query_row("SELECT lower(hex(randomblob(32)))", [], |r| r.get(0))?)
+        })?;
         let mut preview = CheckpointPreview {
+            token: token.clone(),
             checkpoint: checkpoint_id,
             files: vec![],
             external_changes: vec![],
@@ -695,7 +911,25 @@ impl Engine {
                 checkpoint_size: old.and_then(|b| b.size),
                 current_size: new.and_then(|b| b.size),
             };
-            if authored.contains(path) && !external.contains(path) {
+            // Ignored directories are collapsed by Git. Absence from the tree
+            // alone says nothing about bytes that existed under one of them.
+            let key = path_key(path);
+            let hidden = Path::new(&key)
+                .ancestors()
+                .filter_map(Path::to_str)
+                .any(|p| {
+                    exclusions.hidden.contains(p)
+                        || exclusions.hidden.contains(&format!("{p}/"))
+                        || (old.is_none() && changed_ignore_dirs.contains(p))
+                })
+                || (old.is_none()
+                    && (exclusions.tracked.contains(&key) || previous_directories.contains(&key)));
+            if point.attempt.is_some()
+                && point.ignored.is_some()
+                && !hidden
+                && authored.contains(path)
+                && !external.contains(path)
+            {
                 bindings.insert(
                     path.clone(),
                     FilePair {
@@ -708,17 +942,68 @@ impl Engine {
                 preview.external_changes.push(change);
             }
         }
-        self.checkpoint_previews()
+        let mut cache = self
+            .checkpoint_previews()
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                checkpoint_id,
-                BoundPreview {
-                    latest,
-                    files: bindings,
-                },
-            );
+            .unwrap_or_else(|e| e.into_inner());
+        let issued = Instant::now();
+        cache.retain(|_, previous| issued < previous.expires);
+        cache.insert(
+            checkpoint_id,
+            BoundPreview {
+                token,
+                expires: issued + Duration::from_secs(300),
+                latest,
+                files: bindings,
+            },
+        );
         Ok(preview)
+    }
+
+    fn exclude_overlaps(
+        &self,
+        git: &Git<'_>,
+        start: &TurnCheckpoint,
+        end: &TurnCheckpoint,
+        changed: &[String],
+        external: &mut BTreeSet<String>,
+    ) -> Result<()> {
+        let peers = self.db().with(|q| {
+            let mut stmt = q.conn().prepare(
+                "SELECT earlier FROM checkpoint_overlaps WHERE later=?1
+                UNION ALL SELECT later FROM checkpoint_overlaps WHERE earlier=?1",
+            )?;
+            let attempts = stmt
+                .query_map([start.attempt], |r| r.get::<_, i64>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut rows = q.conn().prepare(
+                "SELECT * FROM turn_checkpoints WHERE attempt=? AND state='captured' ORDER BY id",
+            )?;
+            Ok(attempts
+                .into_iter()
+                .map(|id| {
+                    rows.query_map([id], TurnCheckpoint::row)?
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                })
+                .collect::<rusqlite::Result<Vec<_>>>()?)
+        })?;
+        for peer in peers {
+            if let [a, b] = peer.as_slice()
+                && a.phase == "start"
+                && b.phase == "end"
+                && a.cwd == start.cwd
+                && b.cwd == start.cwd
+                && let Ok(suspect) = git.overlapping_changes(start, end, a, b)
+            {
+                external.extend(changed.iter().filter(|p| suspect.contains(*p)).cloned());
+                continue;
+            }
+            // Missing, unreadable, active or differently rooted snapshots
+            // cannot bound the peer's contribution.
+            external.extend(changed.iter().cloned());
+            break;
+        }
+        Ok(())
     }
 
     /// Apply a selection from the latest preview of this checkpoint. Commits and
@@ -727,7 +1012,11 @@ impl Engine {
         &self,
         checkpoint_id: i64,
         scope: RestoreScope,
+        token: &str,
     ) -> Result<RestoreReceipt> {
+        if token.is_empty() {
+            return Err(RestoreError::PreviewRequired.into());
+        }
         let point = self.checkpoint(checkpoint_id)?;
         point.tree()?;
         if point.main_tree && matches!(scope, RestoreScope::AuthoredPaths) {
@@ -738,13 +1027,15 @@ impl Engine {
             ensure!(q.exists("SELECT 1 FROM tickets WHERE id=? AND writes<>0 AND permission_profile<>'readonly'", &[&point.ticket])?, "工单缺少写权限");
             Ok(())
         })?;
+        // Serialize confirmation with publication of a superseding preview.
+        let mut cache = self
+            .checkpoint_previews()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let (latest, selected) = {
-            let cache = self
-                .checkpoint_previews()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
             let preview = cache
                 .get(&checkpoint_id)
+                .filter(|p| p.confirms(token, Instant::now()))
                 .ok_or(RestoreError::PreviewRequired)?;
             let paths: BTreeSet<_> = match scope {
                 RestoreScope::Paths(paths) => paths.into_iter().collect(),
@@ -853,6 +1144,7 @@ impl Engine {
             })?;
         }
         result?;
+        cache.remove(&checkpoint_id);
         Ok(receipt)
     }
 }
@@ -924,6 +1216,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn existing_checkpoint_rows_survive_the_additive_upgrade() -> Result<()> {
+        let db = rusqlite::Connection::open_in_memory()?;
+        db.execute_batch("CREATE TABLE turn_checkpoints(id INTEGER PRIMARY KEY,ticket INTEGER,job INTEGER,turn INTEGER,
+            phase TEXT,cwd TEXT,main_tree INTEGER,ref TEXT,commit_id TEXT,tree TEXT,state TEXT,reason TEXT,elapsed_ms INTEGER,created REAL);
+            INSERT INTO turn_checkpoints VALUES(17,1,2,3,'start','project',1,'refs/sa/checkpoints/t1/j2/3-start','commit','tree','captured',NULL,0,1)")?;
+        install_schema(&db)?;
+        install_schema(&db)?;
+        let old = db.query_row("SELECT * FROM turn_checkpoints", [], TurnCheckpoint::row)?;
+        assert_eq!(old.id, 17);
+        assert!(old.attempt.is_none() && old.ignored.is_none());
+        assert_eq!(old.reference()?, "refs/sa/checkpoints/t1/j2/3-start");
+        Ok(())
+    }
+
+    #[test]
+    fn preview_token_expires_at_its_deadline() {
+        let issued = Instant::now();
+        let preview = BoundPreview {
+            token: "confirmed".into(),
+            latest: 1,
+            files: BTreeMap::new(),
+            expires: issued + Duration::from_secs(300),
+        };
+        assert!(preview.confirms("confirmed", issued));
+        assert!(!preview.confirms("different", issued));
+        assert!(!preview.confirms("confirmed", preview.expires));
+    }
+
+    #[test]
     fn snapshot_preserves_raw_bytes_in_an_unborn_sha256_repository() -> Result<()> {
         let project = tempfile::tempdir()?;
         let git = Git::query(project.path());
@@ -931,7 +1252,7 @@ mod tests {
         fs::write(project.path().join(".gitattributes"), "*.txt text\n")?;
         fs::write(project.path().join("a.txt"), b"line\r\n")?;
 
-        let (tree, head) = git.snapshot(project.path())?;
+        let Snapshot { tree, head, .. } = git.snapshot(project.path())?;
         assert!(head.is_none());
         assert_eq!(tree.len(), 64);
         assert_eq!(

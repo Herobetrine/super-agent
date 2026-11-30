@@ -83,16 +83,8 @@ impl Server {
                         let id = owned(&engine, "turn_checkpoints", args["checkpoint"].as_i64(), ticket)?;
                         let paths: Vec<String> = serde_json::from_value(args["paths"].clone())?;
                         let scope = sa_engine::RestoreScope::Paths(paths);
-                        tokio::task::block_in_place(|| -> Result<()> {
-                            match engine.checkpoint_restore(id, scope.clone()) {
-                                Err(e) if e.downcast_ref() == Some(&sa_engine::RestoreError::PreviewRequired) => {
-                                    engine.checkpoint_preview(id)?;
-                                    engine.checkpoint_restore(id, scope)?;
-                                }
-                                result => { result?; }
-                            }
-                            Ok(())
-                        })?;
+                        let token = text(&args["token"])?;
+                        tokio::task::block_in_place(|| engine.checkpoint_restore(id, scope, token))?;
                     }
                     "stop" => {
                         engine.cancel(ticket)?;
@@ -264,6 +256,9 @@ fn read_request(path: &Path, expected_id: &str, generation: &str) -> Result<(Str
     {
         bail!("invalid request");
     }
+    if command == "checkpoint_restore" {
+        text(&args["token"])?;
+    }
     Ok((command.to_owned(), ticket, args))
 }
 
@@ -429,6 +424,7 @@ mod tests {
         let mut server = Server::open(data.path()).unwrap();
         let g = server.generation.clone();
         for (id, value) in [
+            ("unconfirmed", json!({"generation":g,"version":1,"id":"unconfirmed","command":"checkpoint_restore","ticket":1,"args":{"checkpoint":7,"paths":["file"]}})),
             ("noargs", json!({"generation":g,"version":1,"id":"noargs","command":"answer","ticket":1})),
             ("scalar", json!({"generation":g,"version":1,"id":"scalar","command":"retry","ticket":1,"args":5})),
             ("extra", json!({"generation":g,"version":1,"id":"extra","command":"status","ticket":1,"args":{}})),
