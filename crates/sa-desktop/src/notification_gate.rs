@@ -552,8 +552,18 @@ fn read_titles(
         return Ok(titles);
     }
     let sql = if super::table_exists(connection, "studio_ticket_meta")? {
-        "SELECT m.title,t.goal FROM tickets t
-         LEFT JOIN studio_ticket_meta m ON m.ticket=t.id WHERE t.id=?1"
+        if connection
+            .prepare("SELECT 1 FROM pragma_table_info('studio_ticket_meta') WHERE name='title_source'")?
+            .exists([])?
+        {
+            // Automatic titles are part of the sidebar read model. Cards
+            // keep their operator title or goal while the sidebar is updated.
+            "SELECT m.title,t.goal FROM tickets t LEFT JOIN studio_ticket_meta m
+             ON m.ticket=t.id AND m.title_source IS NOT 'automatic' WHERE t.id=?1"
+        } else {
+            "SELECT m.title,t.goal FROM tickets t
+             LEFT JOIN studio_ticket_meta m ON m.ticket=t.id WHERE t.id=?1"
+        }
     } else {
         "SELECT NULL,goal FROM tickets WHERE id=?1"
     };
@@ -577,6 +587,24 @@ fn read_titles(
 mod tests {
     use super::*;
     use rusqlite::Connection;
+
+    #[test]
+    fn card_titles_keep_the_goal_after_sidebar_title_generation() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE tickets(id INTEGER PRIMARY KEY,goal TEXT);
+             CREATE TABLE studio_ticket_meta(ticket INTEGER PRIMARY KEY,title TEXT,title_source TEXT);
+             INSERT INTO tickets VALUES (1,'Full goal'),(2,'Renamed goal'),(3,'Legacy goal');
+             INSERT INTO studio_ticket_meta VALUES
+                (1,'Automatic sidebar title','automatic'),
+                (2,'Operator title','user'),
+                (3,'Legacy operator title',NULL);",
+        ).unwrap();
+        let titles = read_titles(&conn, BTreeSet::from([1, 2, 3])).unwrap();
+        assert_eq!(titles[&1], "Full goal");
+        assert_eq!(titles[&2], "Operator title");
+        assert_eq!(titles[&3], "Legacy operator title");
+    }
 
     fn window(focused: bool, ticket: Option<i64>, mode: Mode) -> Window {
         Window {
@@ -781,6 +809,7 @@ mod tests {
                 pending,
                 results: vec![result(2, 8, 1, "failed"), result(3, 8, 1, "failed")],
                 checked,
+                badges: None,
             },
             now + GRACE,
             view,
