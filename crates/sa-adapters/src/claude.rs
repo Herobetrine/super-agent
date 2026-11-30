@@ -2,6 +2,7 @@
 
 use crate::catalog::ModelListProbe;
 use crate::common::{
+    EFFORT_PROBE_MISS, MODEL_PROBE_MISS,
     Emit, cc_rows, endpoint, fingerprint, local_host, modes, probe_failed, read_json, read_json_or,
     route_gone, scope, select, session_mismatch,
 };
@@ -196,6 +197,7 @@ struct Record {
     models: Vec<String>,
     model_info: Vec<Value>,
     catalog_error: Option<String>,
+    catalog_timeout: bool,
     catalog_fallback: bool,
     preferred: String,
     reason: String,
@@ -277,7 +279,9 @@ async fn first_party(sys: &Sys, exe: Option<&PathBuf>, cancel: &CancellationToke
         rec.catalog_error = None;
         return rec;
     }
-    if status_code != 0 { return rec; }
+    if status_code != 0 {
+        return rec;
+    }
     rec.catalog_error = Some("官方模型目录初始化失败".into());
     let msg = format!(
         "{}\n",
@@ -299,7 +303,7 @@ async fn first_party(sys: &Sys, exe: Option<&PathBuf>, cancel: &CancellationToke
         ]
         .map(String::from),
     );
-    if let Ok(buf) = capture(
+    let buf = match capture(
         exe,
         &args,
         &sys.temp,
@@ -310,32 +314,39 @@ async fn first_party(sys: &Sys, exe: Option<&PathBuf>, cancel: &CancellationToke
     )
     .await
     {
-        for line in buf.trim().lines() {
-            let Ok(v) = serde_json::from_str::<Value>(line) else {
-                continue;
-            };
-            let r = &v["response"];
-            if r["request_id"] == json!("catalog") && r["subtype"] == json!("success")
-                && r["response"]["models"].is_array() {
-                rec.catalog_error = None;
-                rec.models = r["response"]["models"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|m| {
-                        m["value"]
-                            .as_str()
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string)
-                    })
-                    .collect();
-                rec.model_info = r["response"]["models"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(crate::catalog::model)
-                    .collect();
-            }
+        Ok(buf) => buf,
+        Err(error) => {
+            rec.catalog_timeout = error.code.as_deref() == Some("probe:timeout");
+            return rec;
+        }
+    };
+    for line in buf.trim().lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let r = &v["response"];
+        if r["request_id"] == json!("catalog")
+            && r["subtype"] == json!("success")
+            && r["response"]["models"].is_array()
+        {
+            rec.catalog_error = None;
+            rec.models = r["response"]["models"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|m| {
+                    m["value"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+                .collect();
+            rec.model_info = r["response"]["models"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(crate::catalog::model)
+                .collect();
         }
     }
     if logged_in && !rec.models.is_empty() {
@@ -406,6 +417,7 @@ async fn discover_official(
             "fresh",
             outcome,
             ModelListProbe {
+                timeout: record.catalog_timeout,
                 elapsed_ms: clock.elapsed().as_millis(),
                 model_count: record
                     .catalog_error
@@ -714,6 +726,7 @@ struct Discovery {
     records: Vec<Record>,
     catalog: Value,
     selected_member_slot: Option<String>,
+    selected_stack_member_check: Option<Result<(), &'static str>>,
 }
 
 impl Discovery {
@@ -830,10 +843,21 @@ fn stack_id(key: &str, model: &str) -> String {
     }
 }
 
+// CC Switch sends both variants to the same member model.
+fn strip_context_suffix(model: &str) -> &str {
+    model
+        .strip_suffix("[1M]")
+        .or_else(|| model.strip_suffix("[1m]"))
+        .unwrap_or(model)
+}
+
 fn add_routed(rec: &mut Record, id: String, source: &Record, model: &str, tag: &str) {
-    // `x` and `x[1M]` reach the same upstream model through CC Switch.
-    let bare = |m: &str| m.strip_suffix("[1M]").or_else(|| m.strip_suffix("[1m]")).unwrap_or(m).to_string();
-    if rec.models.iter().any(|m| bare(m) == bare(&id)) || id.encode_utf16().count() >= 200 {
+    if rec
+        .models
+        .iter()
+        .any(|m| strip_context_suffix(m) == strip_context_suffix(&id))
+        || id.encode_utf16().count() >= 200
+    {
         return;
     }
     let mut info = source
@@ -850,6 +874,46 @@ fn add_routed(rec: &mut Record, id: String, source: &Record, model: &str, tag: &
     }
     rec.models.push(id);
     rec.model_info.push(info);
+}
+
+fn stack_member_check(
+    member: &Record,
+    route: &Route,
+    launch: &LaunchProbes,
+) -> Option<Result<(), &'static str>> {
+    let (_, upstream) = route.model.strip_prefix(STACK_PREFIX)?.split_once("--")?;
+    let slot = member.probe_slot.as_ref()?;
+    let observed = launch.0.lock().unwrap();
+    let observation = observed.get(slot)?;
+    let probe = &observation.probe;
+    if probe.complete && probe.model_count == Some(0) {
+        return Some(Err(MODEL_PROBE_MISS));
+    }
+    if member.catalog_error.is_some() {
+        return None;
+    }
+    if observation.outcome == "unavailable" {
+        return Some(Err(MODEL_PROBE_MISS));
+    }
+    // Read the member's own rows before aggregation and inferred effort metadata.
+    let matches_model = |id: &str| strip_context_suffix(id) == strip_context_suffix(upstream);
+    let mut models = member
+        .model_info
+        .iter()
+        .filter(|m| m["id"].as_str().is_some_and(matches_model))
+        .peekable();
+    if models.peek().is_none() {
+        return Some(Err(MODEL_PROBE_MISS));
+    }
+    if let Some(effort) = &route.reasoning_effort
+        && models.any(|model| {
+            model.get("reasoningEfforts").is_some()
+                && !crate::catalog::efforts(model).contains(effort)
+        })
+    {
+        return Some(Err(EFFORT_PROBE_MISS));
+    }
+    Some(Ok(()))
 }
 
 /// Adds every model the gateway can route: the default member's models as
@@ -870,13 +934,20 @@ fn aggregate(rec: &mut Record, gateway: &Gateway, records: &[Record]) {
         for model in route.models.iter().filter(|m| !m.starts_with(STACK_PREFIX)) {
             add_routed(rec, model.clone(), route, model, &tag);
         }
-        let default = route.route()["model"].as_str().unwrap_or_default().to_string();
+        let default = route.route()["model"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
         if !rec.models.contains(&rec.preferred) && rec.models.contains(&default) {
             rec.preferred = default;
         }
     }
     // The default member's models are already listed without a prefix.
-    for (key, row) in gateway.members.iter().filter(|(_, row)| *row != gateway.route) {
+    for (key, row) in gateway
+        .members
+        .iter()
+        .filter(|(_, row)| *row != gateway.route)
+    {
         if let Some(source) = member(row) {
             for model in &source.models {
                 add_routed(rec, stack_id(key, model), source, model, &source.name);
@@ -1016,10 +1087,14 @@ async fn discover_with(
     let (official, mut records, mut native) =
         tokio::join!(official_probe.clone(), records, native,);
     drop(official_probe);
-    let selected_member_slot = routed_member.and_then(|row| {
-        records.iter().find(|record| record.app == "claude" && record.row == row)?
-            .probe_slot.clone()
+    let selected_member = routed_member.and_then(|row| {
+        records.iter().find(|record| record.app == "claude" && record.row == row)
     });
+    let selected_stack_member_check = selected_member
+        .zip(selected)
+        .zip(launch)
+        .and_then(|((member, route), launch)| stack_member_check(member, route, launch));
+    let selected_member_slot = selected_member.and_then(|record| record.probe_slot.clone());
     if let Some(gateway) = &gateway {
         // Routing-only mode may publish no models; a reachable listener with an
         // empty catalog still routes every member model aggregated below.
@@ -1169,6 +1244,7 @@ async fn discover_with(
         records,
         catalog,
         selected_member_slot,
+        selected_stack_member_check,
     })
 }
 
@@ -1386,6 +1462,7 @@ async fn select_for_launch(
     let mut positive_refresh = HashSet::new();
     let mut transient_retry = None;
     let mut attempts = Vec::new();
+    let mut last_member_check = None;
     let (selection, used, continued) = loop {
         let forced_slots = transient_retry
             .as_ref()
@@ -1441,17 +1518,39 @@ async fn select_for_launch(
         if let Some(donor) = &donor {
             slots.extend(d.route_slots(donor));
         }
-        let used = probes.observed(&slots);
         if let Some(member_slot) = &d.selected_member_slot
-            && !d
-                .records
-                .iter()
-                .any(|record| record.id() == route.provider && record.models.contains(&route.model))
+            && (route.model.starts_with(STACK_PREFIX)
+                || !d.records.iter().any(|record| {
+                    record.id() == route.provider && record.models.contains(&route.model)
+                }))
+            && !slots.contains(&member_slot.as_str())
         {
             slots.push(member_slot);
         }
+        let used = probes.observed(&slots);
         let outcomes = launch.relevant(&slots);
+        // Keep this member's definitive answer if a later probe fails to list it.
+        if let Some(slot) = &d.selected_member_slot
+            && let Some(check) = d.selected_stack_member_check
+        {
+            last_member_check = Some((slot.clone(), check));
+        }
+        let member_miss = last_member_check
+            .as_ref()
+            .filter(|(slot, _)| d.selected_member_slot.as_ref() == Some(slot))
+            .and_then(|(_, check)| check.as_ref().err().copied());
         let selection = select(&d.catalog, route);
+        let selection = match member_miss {
+            Some(message)
+                if selection
+                    .as_ref()
+                    .err()
+                    .is_none_or(|error| error.code.as_deref() == Some(CODE_ROUTE_PROBE_FAILED)) =>
+            {
+                Err(probe_failed(message))
+            }
+            _ => selection,
+        };
         if !attempts.is_empty()
             || selection
                 .as_ref()
@@ -1482,7 +1581,7 @@ async fn select_for_launch(
                     .routed_slots
                     .get(&route.model)
             });
-            let transient: HashSet<_> = outcomes
+            let mut transient: HashSet<_> = outcomes
                 .iter()
                 .filter(|(_, outcome)| outcome.probe.transient())
                 .map(|(slot, _)| slot)
@@ -1490,10 +1589,20 @@ async fn select_for_launch(
                 .cloned()
                 .collect();
             if let Some(retried) = &transient_retry {
-                if !refused && !transient.is_disjoint(retried) {
+                if !refused && member_miss.is_none() && !transient.is_disjoint(retried) {
                     break (Ok((d, route.clone())), used, true);
                 }
             } else if !refused && !transient.is_empty() {
+                // A cached member response may predate the engine's route.
+                // Refresh it alongside a transient listener before deciding.
+                if member_miss.is_some()
+                    && let Some(slot) = &d.selected_member_slot
+                    && outcomes
+                        .get(slot)
+                        .is_some_and(|outcome| outcome.source == "reused")
+                {
+                    transient.insert(slot.clone());
+                }
                 transient_retry = Some(transient);
                 reuse = true;
                 tokio::select! {

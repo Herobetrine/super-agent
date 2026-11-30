@@ -522,6 +522,9 @@ pub async fn scope(
     Ok("workspace-write")
 }
 
+pub(crate) const MODEL_PROBE_MISS: &str = "已选供应商或模型在本次发现中缺失，请刷新配置";
+pub(crate) const EFFORT_PROBE_MISS: &str = "所选模型在本次发现中未声明该思考强度，请刷新模型目录";
+
 /// `select(catalog, request)` (AC:347-361). The engine already validated the
 /// route against the catalog before admission, so a provider, model or effort
 /// missing from this run's rediscovery is treated as a transient discovery
@@ -546,14 +549,14 @@ pub fn select(catalog: &Value, request: &Route) -> Result<Route, AdapterError> {
         })
     });
     if !listed {
-        return Err(probe_failed("已选供应商或模型在本次发现中缺失，请刷新配置"));
+        return Err(probe_failed(MODEL_PROBE_MISS));
     }
     if let Some(effort) = &request.reasoning_effort {
         let model = provider
             .and_then(|p| p["models"].as_array())
             .and_then(|ms| ms.iter().find(|m| m["id"] == request.model));
         if model.is_none_or(|m| !crate::catalog::efforts(m).contains(effort)) {
-            return Err(probe_failed("所选模型在本次发现中未声明该思考强度，请刷新模型目录"));
+            return Err(probe_failed(EFFORT_PROBE_MISS));
         }
     }
     Ok(request.clone())

@@ -247,6 +247,8 @@ pub(crate) struct ModelListProbe {
     pub elapsed_ms: u128,
     pub model_count: Option<usize>,
     pub last_good: bool,
+    #[serde(skip)]
+    pub complete: bool,
 }
 
 impl ModelListProbe {
@@ -364,6 +366,7 @@ async fn fetch_online(
         } else if let Some(link) = body["next"].as_str().filter(|v| !v.is_empty()) {
             next = next.join(link).map_err(|_| anyhow!("模型分页地址无效"))?;
         } else {
+            observation.complete = true;
             ensure!(!rows.is_empty(), "端点未返回可用模型");
             return Ok(rows);
         }
