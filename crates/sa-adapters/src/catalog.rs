@@ -252,10 +252,19 @@ pub(crate) struct ModelListProbe {
 }
 
 impl ModelListProbe {
+    fn transient_status(status: u16) -> bool {
+        matches!(status, 408 | 429 | 500..=599)
+    }
+
     pub(crate) fn transient(&self) -> bool {
         self.timeout
             || self.network_error.is_some()
-            || matches!(self.http_status, Some(429 | 500..=599))
+            || self.http_status.is_some_and(Self::transient_status)
+    }
+
+    pub(crate) fn http_refused(&self) -> bool {
+        self.http_status
+            .is_some_and(|status| (400..500).contains(&status) && !Self::transient_status(status))
     }
 }
 

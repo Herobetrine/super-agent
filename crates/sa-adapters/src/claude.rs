@@ -198,6 +198,7 @@ struct Record {
     model_info: Vec<Value>,
     catalog_error: Option<String>,
     catalog_timeout: bool,
+    official_login_verified: bool,
     catalog_fallback: bool,
     preferred: String,
     reason: String,
@@ -258,7 +259,7 @@ async fn first_party(sys: &Sys, exe: Option<&PathBuf>, cancel: &CancellationToke
     let mut status_args = flags.to_vec();
     status_args.extend(["auth", "status"].map(String::from));
     rec.catalog_error = Some("官方登录状态探测失败".into());
-    let Ok((out, status_code)) = crate::proc::capture_status::<true>(
+    let (out, status_code) = match crate::proc::capture_status::<true>(
         exe,
         &status_args,
         &sys.temp,
@@ -268,8 +269,12 @@ async fn first_party(sys: &Sys, exe: Option<&PathBuf>, cancel: &CancellationToke
         cancel,
     )
     .await
-    else {
-        return rec;
+    {
+        Ok(status) => status,
+        Err(error) => {
+            rec.catalog_timeout = error.code.as_deref() == Some("probe:timeout");
+            return rec;
+        }
     };
     let Ok(status) = serde_json::from_str::<Value>(&out) else {
         return rec;
@@ -282,6 +287,7 @@ async fn first_party(sys: &Sys, exe: Option<&PathBuf>, cancel: &CancellationToke
     if status_code != 0 {
         return rec;
     }
+    rec.official_login_verified = logged_in;
     rec.catalog_error = Some("官方模型目录初始化失败".into());
     let msg = format!(
         "{}\n",
@@ -412,18 +418,21 @@ async fn discover_official(
         } else {
             "unavailable"
         };
-        launch.record(
+        launch.observe(
             OFFICIAL_SLOT,
-            "fresh",
-            outcome,
-            ModelListProbe {
-                timeout: record.catalog_timeout,
-                elapsed_ms: clock.elapsed().as_millis(),
-                model_count: record
-                    .catalog_error
-                    .is_none()
-                    .then_some(record.models.len()),
-                ..Default::default()
+            SlotObservation {
+                source: "fresh",
+                outcome,
+                login_verified: Some(record.official_login_verified),
+                probe: ModelListProbe {
+                    timeout: record.catalog_timeout,
+                    elapsed_ms: clock.elapsed().as_millis(),
+                    model_count: record
+                        .catalog_error
+                        .is_none()
+                        .then_some(record.models.len()),
+                    ..Default::default()
+                },
             },
         );
     }
@@ -452,6 +461,8 @@ type ModelCache = AsyncMutex<HashMap<(String, String, String), ModelProbe>>;
 struct SlotObservation {
     source: &'static str,
     outcome: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    login_verified: Option<bool>,
     #[serde(flatten)]
     probe: ModelListProbe,
 }
@@ -460,6 +471,10 @@ struct SlotObservation {
 struct LaunchProbes(Mutex<HashMap<String, SlotObservation>>);
 
 impl LaunchProbes {
+    fn observe(&self, slot: &str, observation: SlotObservation) {
+        self.0.lock().unwrap().insert(slot.into(), observation);
+    }
+
     fn record(
         &self,
         slot: &str,
@@ -467,11 +482,12 @@ impl LaunchProbes {
         outcome: &'static str,
         probe: ModelListProbe,
     ) {
-        self.0.lock().unwrap().insert(
-            slot.into(),
+        self.observe(
+            slot,
             SlotObservation {
                 source,
                 outcome,
+                login_verified: None,
                 probe,
             },
         );
@@ -726,7 +742,8 @@ struct Discovery {
     records: Vec<Record>,
     catalog: Value,
     selected_member_slot: Option<String>,
-    selected_stack_member_check: Option<Result<(), &'static str>>,
+    selected_member_check: Option<MemberCatalogCheck>,
+    gateway_mapping_missing: bool,
 }
 
 impl Discovery {
@@ -799,6 +816,18 @@ struct Gateway {
     route: String,
     /// `(key, provider row)` in membership order; empty in routing-only mode.
     members: Vec<(String, String)>,
+}
+
+impl Gateway {
+    fn member_for_model<'a>(&'a self, model: &'a str) -> Option<(&'a str, &'a str)> {
+        if let Some(model) = model.strip_prefix(STACK_PREFIX) {
+            let (key, upstream) = model.split_once("--")?;
+            let (_, row) = self.members.iter().find(|(known, _)| known == key)?;
+            (!upstream.is_empty()).then_some((row.as_str(), upstream))
+        } else {
+            (!self.route.is_empty()).then_some((self.route.as_str(), model))
+        }
+    }
 }
 
 fn gateway(sys: &Sys, state: &Value) -> Option<Gateway> {
@@ -876,24 +905,43 @@ fn add_routed(rec: &mut Record, id: String, source: &Record, model: &str, tag: &
     rec.model_info.push(info);
 }
 
-fn stack_member_check(
+#[derive(Clone, Copy)]
+enum MemberCatalogCheck {
+    Listed,
+    MissingModel,
+    UnsupportedEffort,
+    UndeclaredEffort,
+}
+
+impl MemberCatalogCheck {
+    fn miss(self, selection_confirmed: bool) -> Option<&'static str> {
+        match self {
+            Self::MissingModel => Some(MODEL_PROBE_MISS),
+            Self::UnsupportedEffort => Some(EFFORT_PROBE_MISS),
+            Self::UndeclaredEffort if !selection_confirmed => Some(EFFORT_PROBE_MISS),
+            _ => None,
+        }
+    }
+}
+
+fn check_member_catalog(
     member: &Record,
-    route: &Route,
+    upstream: &str,
+    effort: Option<&str>,
     launch: &LaunchProbes,
-) -> Option<Result<(), &'static str>> {
-    let (_, upstream) = route.model.strip_prefix(STACK_PREFIX)?.split_once("--")?;
+) -> Option<MemberCatalogCheck> {
     let slot = member.probe_slot.as_ref()?;
     let observed = launch.0.lock().unwrap();
     let observation = observed.get(slot)?;
     let probe = &observation.probe;
-    if probe.complete && probe.model_count == Some(0) {
-        return Some(Err(MODEL_PROBE_MISS));
+    if probe.http_refused() || (probe.complete && probe.model_count == Some(0)) {
+        return Some(MemberCatalogCheck::MissingModel);
     }
     if member.catalog_error.is_some() {
         return None;
     }
     if observation.outcome == "unavailable" {
-        return Some(Err(MODEL_PROBE_MISS));
+        return Some(MemberCatalogCheck::MissingModel);
     }
     // Read the member's own rows before aggregation and inferred effort metadata.
     let matches_model = |id: &str| strip_context_suffix(id) == strip_context_suffix(upstream);
@@ -903,17 +951,24 @@ fn stack_member_check(
         .filter(|m| m["id"].as_str().is_some_and(matches_model))
         .peekable();
     if models.peek().is_none() {
-        return Some(Err(MODEL_PROBE_MISS));
+        return Some(MemberCatalogCheck::MissingModel);
     }
-    if let Some(effort) = &route.reasoning_effort
-        && models.any(|model| {
-            model.get("reasoningEfforts").is_some()
-                && !crate::catalog::efforts(model).contains(effort)
-        })
-    {
-        return Some(Err(EFFORT_PROBE_MISS));
+    if let Some(effort) = effort {
+        let mut declarations = models
+            .filter(|model| model.get("reasoningEfforts").is_some())
+            .peekable();
+        if declarations.peek().is_none() {
+            return Some(MemberCatalogCheck::UndeclaredEffort);
+        }
+        if declarations.any(|model| {
+            !crate::catalog::efforts(model)
+                .iter()
+                .any(|level| level == effort)
+        }) {
+            return Some(MemberCatalogCheck::UnsupportedEffort);
+        }
     }
-    Some(Ok(()))
+    Some(MemberCatalogCheck::Listed)
 }
 
 /// Adds every model the gateway can route: the default member's models as
@@ -967,8 +1022,12 @@ async fn discover(
 }
 
 async fn discover_with(
-    sys: &Sys, exe: Option<PathBuf>, cancel: &CancellationToken, online: bool,
-    reusable: Option<&Probes<'_>>, selected: Option<&Route>,
+    sys: &Sys,
+    exe: Option<PathBuf>,
+    cancel: &CancellationToken,
+    online: bool,
+    reusable: Option<&Probes<'_>>,
+    selected: Option<&Route>,
     launch: Option<&LaunchProbes>,
 ) -> anyhow::Result<Discovery> {
     let dir = sys.home.join(".cc-switch");
@@ -1026,7 +1085,8 @@ async fn discover_with(
     let gateway_source = gateway
         .as_ref()
         .filter(|gateway| {
-            native_record.base.is_empty() || api_base(&native_record.base) != api_base(&gateway.base)
+            native_record.base.is_empty()
+                || api_base(&native_record.base) != api_base(&gateway.base)
         })
         .map(|gateway| {
             let config = json!({"env": {
@@ -1036,19 +1096,26 @@ async fn discover_with(
             let record = configured_record("cc-switch", "claude-proxy", "CC Switch 路由", &config);
             (record, config)
         });
-    let routed_member = gateway.as_ref().and_then(|gateway| {
-        let provider = gateway_source
-            .as_ref()
-            .map_or(&native_record, |(record, _)| record)
-            .id();
-        let route = selected.filter(|route| route.provider == provider)?;
-        if let Some(model) = route.model.strip_prefix(STACK_PREFIX) {
-            let (key, _) = model.split_once("--")?;
-            gateway.members.iter().find(|(k, _)| k == key).map(|(_, row)| row.as_str())
-        } else {
-            Some(gateway.route.as_str())
-        }
+    let selected_record = selected.and_then(|route| {
+        std::iter::once(&native_record)
+            .chain(gateway_source.as_ref().map(|(record, _)| record))
+            .chain(sources.iter().map(|(record, _, _)| record))
+            .find(|record| record.id() == route.provider)
     });
+    let selected_gateway = gateway.as_ref().filter(|gateway| {
+        selected_record.is_some_and(|record| api_base(&record.base) == api_base(&gateway.base))
+    });
+    // A saved proxy binding can outlive the active listener or point to its old port.
+    let gateway_required = selected_gateway.is_some()
+        || selected_record.is_some_and(|record| {
+            record.token.as_deref() == Some("PROXY_MANAGED")
+                && endpoint(&record.base)
+                    .is_ok_and(|url| local_host(url.host_str().unwrap_or_default()))
+        });
+    let member_route = selected_gateway
+        .zip(selected)
+        .and_then(|(gateway, route)| gateway.member_for_model(&route.model));
+    let routed_member = member_route.map(|(row, _)| row);
     let optional_official = selected.is_some_and(|route| {
         route.provider != official_record().id()
             && !sources.iter().any(|(alias, _, uses_official)| {
@@ -1058,10 +1125,21 @@ async fn discover_with(
             })
     });
     let official_probe = discover_official(
-        sys, exe.as_ref().filter(|_| online), cancel, reusable, optional_official, launch,
-    ).shared();
+        sys,
+        exe.as_ref().filter(|_| online),
+        cancel,
+        reusable,
+        optional_official,
+        launch,
+    )
+    .shared();
     let cache = DiscoveryProbes {
-        http: AsyncMutex::default(), online, reusable, selected, routed_member, launch,
+        http: AsyncMutex::default(),
+        online,
+        reusable,
+        selected,
+        routed_member,
+        launch,
     };
     let cache = (online || reusable.is_some()).then_some(&cache);
     let records = join_all(sources.into_iter().map(|(record, config, uses_official)| {
@@ -1088,13 +1166,19 @@ async fn discover_with(
         tokio::join!(official_probe.clone(), records, native,);
     drop(official_probe);
     let selected_member = routed_member.and_then(|row| {
-        records.iter().find(|record| record.app == "claude" && record.row == row)
+        records
+            .iter()
+            .find(|record| record.app == "claude" && record.row == row)
     });
-    let selected_stack_member_check = selected_member
+    let selected_member_check = selected_member
+        .zip(member_route)
         .zip(selected)
         .zip(launch)
-        .and_then(|((member, route), launch)| stack_member_check(member, route, launch));
+        .and_then(|(((member, (_, model)), route), launch)| {
+            check_member_catalog(member, model, route.reasoning_effort.as_deref(), launch)
+        });
     let selected_member_slot = selected_member.and_then(|record| record.probe_slot.clone());
+    let gateway_mapping_missing = gateway_required && selected_member_slot.is_none();
     if let Some(gateway) = &gateway {
         // Routing-only mode may publish no models; a reachable listener with an
         // empty catalog still routes every member model aggregated below.
@@ -1244,7 +1328,8 @@ async fn discover_with(
         records,
         catalog,
         selected_member_slot,
-        selected_stack_member_check,
+        selected_member_check,
+        gateway_mapping_missing,
     })
 }
 
@@ -1519,10 +1604,6 @@ async fn select_for_launch(
             slots.extend(d.route_slots(donor));
         }
         if let Some(member_slot) = &d.selected_member_slot
-            && (route.model.starts_with(STACK_PREFIX)
-                || !d.records.iter().any(|record| {
-                    record.id() == route.provider && record.models.contains(&route.model)
-                }))
             && !slots.contains(&member_slot.as_str())
         {
             slots.push(member_slot);
@@ -1531,16 +1612,22 @@ async fn select_for_launch(
         let outcomes = launch.relevant(&slots);
         // Keep this member's definitive answer if a later probe fails to list it.
         if let Some(slot) = &d.selected_member_slot
-            && let Some(check) = d.selected_stack_member_check
+            && let Some(check) = d.selected_member_check
         {
             last_member_check = Some((slot.clone(), check));
         }
+        let selection = select(&d.catalog, route);
         let member_miss = last_member_check
             .as_ref()
             .filter(|(slot, _)| d.selected_member_slot.as_ref() == Some(slot))
-            .and_then(|(_, check)| check.as_ref().err().copied());
-        let selection = select(&d.catalog, route);
-        let selection = match member_miss {
+            // Keep the existing effort enrichment when discovery can validate
+            // the full route. Missing effort data cannot justify a fallback.
+            .and_then(|(_, check)| check.miss(selection.is_ok()));
+        let definitive_miss = d
+            .gateway_mapping_missing
+            .then_some(MODEL_PROBE_MISS)
+            .or(member_miss);
+        let selection = match definitive_miss {
             Some(message)
                 if selection
                     .as_ref()
@@ -1567,10 +1654,16 @@ async fn select_for_launch(
             Ok(selected) => break (Ok((d, selected)), used, false),
             Err(error) => error,
         };
-        if error.code.as_deref() == Some(CODE_ROUTE_PROBE_FAILED) {
+        if error.code.as_deref() == Some(CODE_ROUTE_PROBE_FAILED) && !d.gateway_mapping_missing {
             let refused = outcomes
                 .values()
-                .any(|outcome| matches!(outcome.probe.http_status, Some(400..=428 | 430..=499)));
+                .any(|outcome| outcome.probe.http_refused());
+            let login_unverified = outcomes.get(OFFICIAL_SLOT).is_some_and(|outcome| {
+                outcome.login_verified == Some(false) || outcome.outcome == "unavailable"
+            });
+            let other_failure = outcomes
+                .values()
+                .any(|outcome| outcome.outcome == "failed" && !outcome.probe.transient());
             // When a gateway already lists a routed model, the member supplies
             // its effort metadata. A listener failure cannot hide a definitive
             // effort result from that member.
@@ -1589,7 +1682,13 @@ async fn select_for_launch(
                 .cloned()
                 .collect();
             if let Some(retried) = &transient_retry {
-                if !refused && member_miss.is_none() && !transient.is_disjoint(retried) {
+                if !refused
+                    && !login_unverified
+                    && !other_failure
+                    && member_miss.is_none()
+                    && (!route.model.starts_with(STACK_PREFIX) || d.selected_member_slot.is_some())
+                    && !transient.is_disjoint(retried)
+                {
                     break (Ok((d, route.clone())), used, true);
                 }
             } else if !refused && !transient.is_empty() {

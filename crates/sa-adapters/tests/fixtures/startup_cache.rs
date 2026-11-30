@@ -689,6 +689,37 @@ async fn stale_selected_catalog_is_refreshed_after_a_failed_donor_retry() {
     }
 }
 
+fn assert_custom_timeout_launch(
+    agent: &str,
+    result: Result<RunOutcome, AdapterError>,
+    events: &[AdapterEvent],
+) -> usize {
+    if agent == "claude" {
+        assert_eq!(result.unwrap().text, "fixture-ok");
+        let mut misses = events.iter().filter_map(|event| match event {
+            AdapterEvent::Journal { kind, data } if kind == "catalog.probe_miss" => Some(data),
+            _ => None,
+        });
+        let miss = misses.next().unwrap();
+        assert!(misses.next().is_none());
+        assert_eq!(miss["continued"], true);
+        let slot = custom_probe_slot(miss["provider"].as_str().unwrap());
+        let attempts = miss["attempts"].as_array().unwrap();
+        assert_eq!(attempts.len(), 2);
+        for attempt in attempts {
+            assert_eq!(attempt["slots"][&slot]["http_status"], 408);
+        }
+        2
+    } else {
+        assert_eq!(
+            result.unwrap_err().code.as_deref(),
+            Some(sa_engine::resilience::CODE_ROUTE_PROBE_FAILED),
+            "{agent}",
+        );
+        1
+    }
+}
+
 #[tokio::test]
 async fn selected_custom_timeout_with_local_models_does_not_retry_borrowed_efforts() {
     for agent in ["codex", "claude"] {
@@ -706,13 +737,9 @@ async fn selected_custom_timeout_with_local_models_does_not_retry_borrowed_effor
         adapter.catalog().await.unwrap();
         assert_eq!((endpoint.count(), skipped.count()), (1, 1), "{agent}");
 
-        let (result, _) = fixture.run(adapter.as_ref()).await;
-        assert_eq!(
-            result.unwrap_err().code.as_deref(),
-            Some(sa_engine::resilience::CODE_ROUTE_PROBE_FAILED),
-            "{agent}",
-        );
-        assert_eq!((endpoint.count(), skipped.count()), (2, 1), "{agent}");
+        let (result, events) = fixture.run(adapter.as_ref()).await;
+        let launch_requests = assert_custom_timeout_launch(agent, result, &events);
+        assert_eq!((endpoint.count(), skipped.count()), (1 + launch_requests, 1), "{agent}");
     }
 }
 
@@ -795,14 +822,9 @@ async fn selected_custom_timeout_does_not_retry_an_unrelated_cached_native_probe
         fixture.assert_discoveries(1);
         assert_eq!(endpoint.count(), 1);
 
-        let (result, _) = fixture.run(adapter.as_ref()).await;
-        let error = result.unwrap_err();
-        assert_eq!(
-            error.code.as_deref(),
-            Some(sa_engine::resilience::CODE_ROUTE_PROBE_FAILED),
-            "{agent}"
-        );
-        assert_eq!(endpoint.count(), 2, "{agent}");
+        let (result, events) = fixture.run(adapter.as_ref()).await;
+        let launch_requests = assert_custom_timeout_launch(agent, result, &events);
+        assert_eq!(endpoint.count(), 1 + launch_requests, "{agent}");
         fixture.assert_discoveries(1);
     }
 }
