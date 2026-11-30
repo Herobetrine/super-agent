@@ -1,6 +1,8 @@
 //! Claude Code adapter (port of `runtime/adapters/claude.cjs`, spec §7.3).
 
+use crate::catalog::ModelListProbe;
 use crate::common::{
+    EFFORT_PROBE_MISS, MODEL_PROBE_MISS,
     Emit, cc_rows, endpoint, fingerprint, local_host, modes, probe_failed, read_json, read_json_or,
     route_gone, scope, select, session_mismatch,
 };
@@ -18,6 +20,7 @@ use regex::Regex;
 use sa_engine::adapter::{
     Adapter, AdapterCapabilities, AdapterError, OptionDescriptor, OptionKind, Catalog, ErrorClass, EventSink, Route, RunOutcome, RunRequest, TurnHost,
 };
+use sa_engine::resilience::CODE_ROUTE_PROBE_FAILED;
 use sa_engine::resilience::classify::{
     MAX_QUOTA_RESET, classified, classify_text, claude_api_retry, from_http_status, quota,
 };
@@ -25,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
@@ -71,7 +74,7 @@ impl Claude {
         // Offline discovery only reads local configuration and completed probes.
         let cached = async {
             let mut d = discover_with(
-                &self.sys, exe, &CancellationToken::new(), false, Some(&probes), Some(route),
+                &self.sys, exe, &CancellationToken::new(), false, Some(&probes), Some(route), None,
             ).await.ok()?;
             if customs.iter().any(|provider| provider.route_id() == route.provider) {
                 let _ = custom::refresh_with(&mut d.catalog, &customs, &self.sys, Some(route), |provider| {
@@ -194,6 +197,8 @@ struct Record {
     models: Vec<String>,
     model_info: Vec<Value>,
     catalog_error: Option<String>,
+    catalog_timeout: bool,
+    official_login_verified: bool,
     catalog_fallback: bool,
     preferred: String,
     reason: String,
@@ -254,7 +259,7 @@ async fn first_party(sys: &Sys, exe: Option<&PathBuf>, cancel: &CancellationToke
     let mut status_args = flags.to_vec();
     status_args.extend(["auth", "status"].map(String::from));
     rec.catalog_error = Some("官方登录状态探测失败".into());
-    let Ok((out, status_code)) = crate::proc::capture_status::<true>(
+    let (out, status_code) = match crate::proc::capture_status::<true>(
         exe,
         &status_args,
         &sys.temp,
@@ -264,8 +269,12 @@ async fn first_party(sys: &Sys, exe: Option<&PathBuf>, cancel: &CancellationToke
         cancel,
     )
     .await
-    else {
-        return rec;
+    {
+        Ok(status) => status,
+        Err(error) => {
+            rec.catalog_timeout = error.code.as_deref() == Some("probe:timeout");
+            return rec;
+        }
     };
     let Ok(status) = serde_json::from_str::<Value>(&out) else {
         return rec;
@@ -275,7 +284,10 @@ async fn first_party(sys: &Sys, exe: Option<&PathBuf>, cancel: &CancellationToke
         rec.catalog_error = None;
         return rec;
     }
-    if status_code != 0 { return rec; }
+    if status_code != 0 {
+        return rec;
+    }
+    rec.official_login_verified = logged_in;
     rec.catalog_error = Some("官方模型目录初始化失败".into());
     let msg = format!(
         "{}\n",
@@ -297,7 +309,7 @@ async fn first_party(sys: &Sys, exe: Option<&PathBuf>, cancel: &CancellationToke
         ]
         .map(String::from),
     );
-    if let Ok(buf) = capture(
+    let buf = match capture(
         exe,
         &args,
         &sys.temp,
@@ -308,32 +320,39 @@ async fn first_party(sys: &Sys, exe: Option<&PathBuf>, cancel: &CancellationToke
     )
     .await
     {
-        for line in buf.trim().lines() {
-            let Ok(v) = serde_json::from_str::<Value>(line) else {
-                continue;
-            };
-            let r = &v["response"];
-            if r["request_id"] == json!("catalog") && r["subtype"] == json!("success")
-                && r["response"]["models"].is_array() {
-                rec.catalog_error = None;
-                rec.models = r["response"]["models"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|m| {
-                        m["value"]
-                            .as_str()
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string)
-                    })
-                    .collect();
-                rec.model_info = r["response"]["models"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(crate::catalog::model)
-                    .collect();
-            }
+        Ok(buf) => buf,
+        Err(error) => {
+            rec.catalog_timeout = error.code.as_deref() == Some("probe:timeout");
+            return rec;
+        }
+    };
+    for line in buf.trim().lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let r = &v["response"];
+        if r["request_id"] == json!("catalog")
+            && r["subtype"] == json!("success")
+            && r["response"]["models"].is_array()
+        {
+            rec.catalog_error = None;
+            rec.models = r["response"]["models"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|m| {
+                    m["value"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+                .collect();
+            rec.model_info = r["response"]["models"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(crate::catalog::model)
+                .collect();
         }
     }
     if logged_in && !rec.models.is_empty() {
@@ -350,13 +369,25 @@ struct OfficialModels {
 }
 
 async fn discover_official(
-    sys: &Sys, exe: Option<&PathBuf>, cancel: &CancellationToken, probes: Option<&Probes<'_>>,
+    sys: &Sys,
+    exe: Option<&PathBuf>,
+    cancel: &CancellationToken,
+    probes: Option<&Probes<'_>>,
     optional: bool,
+    launch: Option<&LaunchProbes>,
 ) -> Record {
     let Some(probes) = probes else {
         return first_party(sys, exe, cancel).await;
     };
     if let Some(models) = probes.read::<OfficialModels>(OFFICIAL_SLOT) {
+        if let Some(launch) = launch {
+            let outcome = if models.available {
+                "ok"
+            } else {
+                "unavailable"
+            };
+            launch.record_cached(OFFICIAL_SLOT, outcome, Some(models.models.len()));
+        }
         let mut record = official_record();
         if models.available {
             record.reason.clear();
@@ -369,12 +400,42 @@ async fn discover_official(
         return official_record();
     }
     if probes.failure_is_fresh(OFFICIAL_SLOT, optional) {
+        if let Some(launch) = launch {
+            launch.record_cached(OFFICIAL_SLOT, "skipped_failure", None);
+        }
         let mut record = official_record();
         record.catalog_error = Some(CACHED_FAILURE.into());
         return record;
     }
     let started = probes.start();
+    let clock = Instant::now();
     let record = first_party(sys, exe, cancel).await;
+    if let Some(launch) = launch {
+        let outcome = if record.catalog_error.is_some() {
+            "failed"
+        } else if record.reason.is_empty() {
+            "ok"
+        } else {
+            "unavailable"
+        };
+        launch.observe(
+            OFFICIAL_SLOT,
+            SlotObservation {
+                source: "fresh",
+                outcome,
+                login_verified: Some(record.official_login_verified),
+                probe: ModelListProbe {
+                    timeout: record.catalog_timeout,
+                    elapsed_ms: clock.elapsed().as_millis(),
+                    model_count: record
+                        .catalog_error
+                        .is_none()
+                        .then_some(record.models.len()),
+                    ..Default::default()
+                },
+            },
+        );
+    }
     if !cancel.is_cancelled() {
         let models = record.catalog_error.is_none().then(|| OfficialModels {
             available: record.reason.is_empty(),
@@ -386,8 +447,82 @@ async fn discover_official(
     record
 }
 
-type ModelProbe = Shared<BoxFuture<'static, (Stamp, Result<ModelProbeResult, String>)>>;
+#[derive(Clone)]
+struct ModelProbeOutput {
+    started: Stamp,
+    result: Result<ModelProbeResult, String>,
+    observation: ModelListProbe,
+}
+
+type ModelProbe = Shared<BoxFuture<'static, ModelProbeOutput>>;
 type ModelCache = AsyncMutex<HashMap<(String, String, String), ModelProbe>>;
+
+#[derive(Clone, Serialize)]
+struct SlotObservation {
+    source: &'static str,
+    outcome: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    login_verified: Option<bool>,
+    #[serde(flatten)]
+    probe: ModelListProbe,
+}
+
+#[derive(Default)]
+struct LaunchProbes(Mutex<HashMap<String, SlotObservation>>);
+
+impl LaunchProbes {
+    fn observe(&self, slot: &str, observation: SlotObservation) {
+        self.0.lock().unwrap().insert(slot.into(), observation);
+    }
+
+    fn record(
+        &self,
+        slot: &str,
+        source: &'static str,
+        outcome: &'static str,
+        probe: ModelListProbe,
+    ) {
+        self.observe(
+            slot,
+            SlotObservation {
+                source,
+                outcome,
+                login_verified: None,
+                probe,
+            },
+        );
+    }
+
+    fn model_list<E>(
+        &self,
+        slot: &str,
+        result: &Result<ModelProbeResult, E>,
+        probe: ModelListProbe,
+    ) {
+        let ok = result.as_ref().is_ok_and(|(_, error)| error.is_none());
+        self.record(slot, "fresh", if ok { "ok" } else { "failed" }, probe);
+    }
+
+    fn record_cached(&self, slot: &str, outcome: &'static str, model_count: Option<usize>) {
+        self.record(
+            slot,
+            "reused",
+            outcome,
+            ModelListProbe {
+                model_count,
+                ..Default::default()
+            },
+        );
+    }
+
+    fn relevant(&self, slots: &[&str]) -> std::collections::BTreeMap<String, SlotObservation> {
+        let observed = self.0.lock().unwrap();
+        slots
+            .iter()
+            .filter_map(|&slot| Some((slot.into(), observed.get(slot)?.clone())))
+            .collect()
+    }
+}
 
 struct DiscoveryProbes<'a> {
     http: ModelCache,
@@ -395,42 +530,88 @@ struct DiscoveryProbes<'a> {
     reusable: Option<&'a Probes<'a>>,
     selected: Option<&'a Route>,
     routed_member: Option<&'a str>,
+    launch: Option<&'a LaunchProbes>,
 }
 
 impl DiscoveryProbes<'_> {
     async fn models(
-        &self, url: String, auth: &str, token: String, slot: &str, optional: bool,
+        &self,
+        url: String,
+        auth: &str,
+        token: String,
+        slot: &str,
+        optional: bool,
         cancel: &CancellationToken,
     ) -> Result<ModelProbeResult, String> {
-        if let Some(models) = self.reusable.and_then(|cache| cache.read(slot)) {
+        if let Some(models) = self
+            .reusable
+            .and_then(|cache| cache.read::<Vec<Value>>(slot))
+        {
+            if let Some(launch) = self.launch {
+                launch.record_cached(slot, "ok", Some(models.len()));
+            }
             return Ok((models, None));
         }
-        if !self.online || self.reusable.is_some_and(|cache| cache.failure_is_fresh(slot, optional)) {
+        if !self.online
+            || self
+                .reusable
+                .is_some_and(|cache| cache.failure_is_fresh(slot, optional))
+        {
+            if let Some(launch) = self.launch {
+                launch.record_cached(slot, "skipped_failure", None);
+            }
             return Err(CACHED_FAILURE.into());
         }
         let auth = auth.to_string();
         let key = (url.clone(), auth.clone(), token.clone());
         let probe = {
             let mut pending = self.http.lock().await;
-            pending.entry(key).or_insert_with(|| {
-                let cancel = cancel.clone();
-                let started = self.reusable.map_or_else(Stamp::now, Probes::start);
-                async move {
-                    let mut headers = if auth == "ANTHROPIC_API_KEY" {
-                        vec![("x-api-key".to_string(), token)]
-                    } else {
-                        vec![("Authorization".to_string(), format!("Bearer {token}"))]
-                    };
-                    headers.push(("anthropic-version".into(), "2023-06-01".into()));
-                    let result = crate::catalog::fetch_with_status(&url, &headers, &cancel).await
+            pending
+                .entry(key)
+                .or_insert_with(|| {
+                    let cancel = cancel.clone();
+                    let started = self.reusable.map_or_else(Stamp::now, Probes::start);
+                    async move {
+                        let mut headers = if auth == "ANTHROPIC_API_KEY" {
+                            vec![("x-api-key".to_string(), token)]
+                        } else {
+                            vec![("Authorization".to_string(), format!("Bearer {token}"))]
+                        };
+                        headers.push(("anthropic-version".into(), "2023-06-01".into()));
+                        let mut observation = ModelListProbe::default();
+                        let result = crate::catalog::fetch_observed(
+                            &url,
+                            &headers,
+                            &cancel,
+                            &mut observation,
+                        )
+                        .await
                         .map_err(|error| error.to_string());
-                    (started, result)
-                }.boxed().shared()
-            }).clone()
+                        ModelProbeOutput {
+                            started,
+                            result,
+                            observation,
+                        }
+                    }
+                    .boxed()
+                    .shared()
+                })
+                .clone()
         };
-        let (started, result) = probe.await;
-        if let Some(probes) = self.reusable && !cancel.is_cancelled() {
-            let models = result.as_ref().ok()
+        let ModelProbeOutput {
+            started,
+            result,
+            observation,
+        } = probe.await;
+        if let Some(launch) = self.launch {
+            launch.model_list(slot, &result, observation);
+        }
+        if let Some(probes) = self.reusable
+            && !cancel.is_cancelled()
+        {
+            let models = result
+                .as_ref()
+                .ok()
                 .filter(|(_, error)| error.is_none())
                 .map(|(models, _)| safe_models(&json!(models)));
             probes.record(slot, started, models.as_ref());
@@ -560,6 +741,9 @@ struct Discovery {
     exe: Option<PathBuf>,
     records: Vec<Record>,
     catalog: Value,
+    selected_member_slot: Option<String>,
+    selected_member_check: Option<MemberCatalogCheck>,
+    gateway_mapping_missing: bool,
 }
 
 impl Discovery {
@@ -587,6 +771,38 @@ impl Discovery {
     }
 }
 
+async fn refresh_launch_custom(
+    catalog: &mut Value,
+    customs: &[CustomProvider],
+    sys: &Sys,
+    cancel: &CancellationToken,
+    probes: &Probes<'_>,
+    route: &Route,
+    launch: &LaunchProbes,
+) -> Option<Route> {
+    custom::refresh_with(catalog, customs, sys, Some(route), |provider| async move {
+        let id = provider.route_id();
+        let slot = custom_probe_slot(&id);
+        let mut fresh = false;
+        let mut observation = ModelListProbe::default();
+        let result = probes
+            .fetch_models(&slot, route.provider != id, cancel, async {
+                fresh = true;
+                custom::probe_catalog_observed(provider, sys, cancel, &mut observation).await
+            })
+            .await;
+        if fresh {
+            launch.model_list(&slot, &result, observation);
+        } else if let Ok((models, _)) = &result {
+            launch.record_cached(&slot, "ok", Some(models.len()));
+        } else {
+            launch.record_cached(&slot, "skipped_failure", None);
+        }
+        result
+    })
+    .await
+}
+
 /// CC Switch model id that its aggregation ("Stack") mode routes to one member.
 const STACK_PREFIX: &str = "ccs-claude-";
 
@@ -600,6 +816,18 @@ struct Gateway {
     route: String,
     /// `(key, provider row)` in membership order; empty in routing-only mode.
     members: Vec<(String, String)>,
+}
+
+impl Gateway {
+    fn member_for_model<'a>(&'a self, model: &'a str) -> Option<(&'a str, &'a str)> {
+        if let Some(model) = model.strip_prefix(STACK_PREFIX) {
+            let (key, upstream) = model.split_once("--")?;
+            let (_, row) = self.members.iter().find(|(known, _)| known == key)?;
+            (!upstream.is_empty()).then_some((row.as_str(), upstream))
+        } else {
+            (!self.route.is_empty()).then_some((self.route.as_str(), model))
+        }
+    }
 }
 
 fn gateway(sys: &Sys, state: &Value) -> Option<Gateway> {
@@ -644,10 +872,21 @@ fn stack_id(key: &str, model: &str) -> String {
     }
 }
 
+// CC Switch sends both variants to the same member model.
+fn strip_context_suffix(model: &str) -> &str {
+    model
+        .strip_suffix("[1M]")
+        .or_else(|| model.strip_suffix("[1m]"))
+        .unwrap_or(model)
+}
+
 fn add_routed(rec: &mut Record, id: String, source: &Record, model: &str, tag: &str) {
-    // `x` and `x[1M]` reach the same upstream model through CC Switch.
-    let bare = |m: &str| m.strip_suffix("[1M]").or_else(|| m.strip_suffix("[1m]")).unwrap_or(m).to_string();
-    if rec.models.iter().any(|m| bare(m) == bare(&id)) || id.encode_utf16().count() >= 200 {
+    if rec
+        .models
+        .iter()
+        .any(|m| strip_context_suffix(m) == strip_context_suffix(&id))
+        || id.encode_utf16().count() >= 200
+    {
         return;
     }
     let mut info = source
@@ -664,6 +903,72 @@ fn add_routed(rec: &mut Record, id: String, source: &Record, model: &str, tag: &
     }
     rec.models.push(id);
     rec.model_info.push(info);
+}
+
+#[derive(Clone, Copy)]
+enum MemberCatalogCheck {
+    Listed,
+    MissingModel,
+    UnsupportedEffort,
+    UndeclaredEffort,
+}
+
+impl MemberCatalogCheck {
+    fn miss(self, selection_confirmed: bool) -> Option<&'static str> {
+        match self {
+            Self::MissingModel => Some(MODEL_PROBE_MISS),
+            Self::UnsupportedEffort => Some(EFFORT_PROBE_MISS),
+            Self::UndeclaredEffort if !selection_confirmed => Some(EFFORT_PROBE_MISS),
+            _ => None,
+        }
+    }
+}
+
+fn check_member_catalog(
+    member: &Record,
+    upstream: &str,
+    effort: Option<&str>,
+    launch: &LaunchProbes,
+) -> Option<MemberCatalogCheck> {
+    let slot = member.probe_slot.as_ref()?;
+    let observed = launch.0.lock().unwrap();
+    let observation = observed.get(slot)?;
+    let probe = &observation.probe;
+    if probe.http_refused() || (probe.complete && probe.model_count == Some(0)) {
+        return Some(MemberCatalogCheck::MissingModel);
+    }
+    if member.catalog_error.is_some() {
+        return None;
+    }
+    if observation.outcome == "unavailable" {
+        return Some(MemberCatalogCheck::MissingModel);
+    }
+    // Read the member's own rows before aggregation and inferred effort metadata.
+    let matches_model = |id: &str| strip_context_suffix(id) == strip_context_suffix(upstream);
+    let mut models = member
+        .model_info
+        .iter()
+        .filter(|m| m["id"].as_str().is_some_and(matches_model))
+        .peekable();
+    if models.peek().is_none() {
+        return Some(MemberCatalogCheck::MissingModel);
+    }
+    if let Some(effort) = effort {
+        let mut declarations = models
+            .filter(|model| model.get("reasoningEfforts").is_some())
+            .peekable();
+        if declarations.peek().is_none() {
+            return Some(MemberCatalogCheck::UndeclaredEffort);
+        }
+        if declarations.any(|model| {
+            !crate::catalog::efforts(model)
+                .iter()
+                .any(|level| level == effort)
+        }) {
+            return Some(MemberCatalogCheck::UnsupportedEffort);
+        }
+    }
+    Some(MemberCatalogCheck::Listed)
 }
 
 /// Adds every model the gateway can route: the default member's models as
@@ -684,13 +989,20 @@ fn aggregate(rec: &mut Record, gateway: &Gateway, records: &[Record]) {
         for model in route.models.iter().filter(|m| !m.starts_with(STACK_PREFIX)) {
             add_routed(rec, model.clone(), route, model, &tag);
         }
-        let default = route.route()["model"].as_str().unwrap_or_default().to_string();
+        let default = route.route()["model"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
         if !rec.models.contains(&rec.preferred) && rec.models.contains(&default) {
             rec.preferred = default;
         }
     }
     // The default member's models are already listed without a prefix.
-    for (key, row) in gateway.members.iter().filter(|(_, row)| *row != gateway.route) {
+    for (key, row) in gateway
+        .members
+        .iter()
+        .filter(|(_, row)| *row != gateway.route)
+    {
         if let Some(source) = member(row) {
             for model in &source.models {
                 add_routed(rec, stack_id(key, model), source, model, &source.name);
@@ -706,12 +1018,17 @@ async fn discover(
     exe: Option<PathBuf>,
     cancel: &CancellationToken,
 ) -> anyhow::Result<Discovery> {
-    discover_with(sys, exe, cancel, true, None, None).await
+    discover_with(sys, exe, cancel, true, None, None, None).await
 }
 
 async fn discover_with(
-    sys: &Sys, exe: Option<PathBuf>, cancel: &CancellationToken, online: bool,
-    reusable: Option<&Probes<'_>>, selected: Option<&Route>,
+    sys: &Sys,
+    exe: Option<PathBuf>,
+    cancel: &CancellationToken,
+    online: bool,
+    reusable: Option<&Probes<'_>>,
+    selected: Option<&Route>,
+    launch: Option<&LaunchProbes>,
 ) -> anyhow::Result<Discovery> {
     let dir = sys.home.join(".cc-switch");
     let device = read_json_or(&dir.join("settings.json"));
@@ -768,7 +1085,8 @@ async fn discover_with(
     let gateway_source = gateway
         .as_ref()
         .filter(|gateway| {
-            native_record.base.is_empty() || api_base(&native_record.base) != api_base(&gateway.base)
+            native_record.base.is_empty()
+                || api_base(&native_record.base) != api_base(&gateway.base)
         })
         .map(|gateway| {
             let config = json!({"env": {
@@ -778,19 +1096,26 @@ async fn discover_with(
             let record = configured_record("cc-switch", "claude-proxy", "CC Switch 路由", &config);
             (record, config)
         });
-    let routed_member = gateway.as_ref().and_then(|gateway| {
-        let provider = gateway_source
-            .as_ref()
-            .map_or(&native_record, |(record, _)| record)
-            .id();
-        let route = selected.filter(|route| route.provider == provider)?;
-        if let Some(model) = route.model.strip_prefix(STACK_PREFIX) {
-            let (key, _) = model.split_once("--")?;
-            gateway.members.iter().find(|(k, _)| k == key).map(|(_, row)| row.as_str())
-        } else {
-            Some(gateway.route.as_str())
-        }
+    let selected_record = selected.and_then(|route| {
+        std::iter::once(&native_record)
+            .chain(gateway_source.as_ref().map(|(record, _)| record))
+            .chain(sources.iter().map(|(record, _, _)| record))
+            .find(|record| record.id() == route.provider)
     });
+    let selected_gateway = gateway.as_ref().filter(|gateway| {
+        selected_record.is_some_and(|record| api_base(&record.base) == api_base(&gateway.base))
+    });
+    // A saved proxy binding can outlive the active listener or point to its old port.
+    let gateway_required = selected_gateway.is_some()
+        || selected_record.is_some_and(|record| {
+            record.token.as_deref() == Some("PROXY_MANAGED")
+                && endpoint(&record.base)
+                    .is_ok_and(|url| local_host(url.host_str().unwrap_or_default()))
+        });
+    let member_route = selected_gateway
+        .zip(selected)
+        .and_then(|(gateway, route)| gateway.member_for_model(&route.model));
+    let routed_member = member_route.map(|(row, _)| row);
     let optional_official = selected.is_some_and(|route| {
         route.provider != official_record().id()
             && !sources.iter().any(|(alias, _, uses_official)| {
@@ -800,10 +1125,21 @@ async fn discover_with(
             })
     });
     let official_probe = discover_official(
-        sys, exe.as_ref().filter(|_| online), cancel, reusable, optional_official,
-    ).shared();
+        sys,
+        exe.as_ref().filter(|_| online),
+        cancel,
+        reusable,
+        optional_official,
+        launch,
+    )
+    .shared();
     let cache = DiscoveryProbes {
-        http: AsyncMutex::default(), online, reusable, selected, routed_member,
+        http: AsyncMutex::default(),
+        online,
+        reusable,
+        selected,
+        routed_member,
+        launch,
     };
     let cache = (online || reusable.is_some()).then_some(&cache);
     let records = join_all(sources.into_iter().map(|(record, config, uses_official)| {
@@ -829,6 +1165,20 @@ async fn discover_with(
     let (official, mut records, mut native) =
         tokio::join!(official_probe.clone(), records, native,);
     drop(official_probe);
+    let selected_member = routed_member.and_then(|row| {
+        records
+            .iter()
+            .find(|record| record.app == "claude" && record.row == row)
+    });
+    let selected_member_check = selected_member
+        .zip(member_route)
+        .zip(selected)
+        .zip(launch)
+        .and_then(|(((member, (_, model)), route), launch)| {
+            check_member_catalog(member, model, route.reasoning_effort.as_deref(), launch)
+        });
+    let selected_member_slot = selected_member.and_then(|record| record.probe_slot.clone());
+    let gateway_mapping_missing = gateway_required && selected_member_slot.is_none();
     if let Some(gateway) = &gateway {
         // Routing-only mode may publish no models; a reachable listener with an
         // empty catalog still routes every member model aggregated below.
@@ -977,6 +1327,9 @@ async fn discover_with(
         exe,
         records,
         catalog,
+        selected_member_slot,
+        selected_member_check,
+        gateway_mapping_missing,
     })
 }
 
@@ -1012,7 +1365,7 @@ impl Adapter for Claude {
 
     fn local_catalog(&self) -> Value {
         // Local mode reads saved source identities and defaults only.
-        discover_with(&self.sys, executable(&self.sys), &CancellationToken::new(), false, None, None)
+        discover_with(&self.sys, executable(&self.sys), &CancellationToken::new(), false, None, None, None)
             .now_or_never().and_then(Result::ok).map(|d| d.catalog).unwrap_or_default()
     }
 
@@ -1025,7 +1378,7 @@ impl Adapter for Claude {
             let key = probe_key(&sys, exe.as_deref(), &customs);
             let probes = Probes::new(&cache, &key, false);
             let cancel = CancellationToken::new();
-            let mut value = discover_with(&sys, exe, &cancel, true, Some(&probes), None)
+            let mut value = discover_with(&sys, exe, &cancel, true, Some(&probes), None, None)
                 .await?
                 .catalog;
             let _ = refresh_custom(&mut value, &customs, &sys, &cancel, &probes, None).await;
@@ -1158,76 +1511,251 @@ async fn run(
     cache: ProbeCache,
 ) -> Result<RunOutcome, AdapterError> {
     let boundary = scope("claude", &req, &host, &cancel, false).await?;
-    let started = Instant::now();
     let exe = executable(&sys);
     let key = probe_key(&sys, exe.as_deref(), &customs);
-    let mut reuse = true;
-    let mut retry_slots = HashSet::new();
-    let mut positive_refresh = HashSet::new();
-    let (d, s, timing, used) = loop {
-        let forced_slots = if positive_refresh.is_empty() {
-            &retry_slots
-        } else {
-            &positive_refresh
-        };
-        let probes = Probes::new(&cache, &key, reuse).retrying(forced_slots);
-        let mut d = discover_with(&sys, exe.clone(), &cancel, true, Some(&probes), Some(&req.route))
-            .await
-            .map_err(|e| if cancel.is_cancelled() { cancelled() } else { probe_failed(&e.to_string()) })?;
-        let donor = refresh_custom(&mut d.catalog, &customs, &sys, &cancel, &probes, Some(&req.route)).await;
-        probes.flush().await;
-        if cancel.is_cancelled() {
-            return Err(cancelled());
-        }
-        let mut used = if custom::lookup(&d.catalog, &customs, &req.route.provider).is_some() {
-            probes.observed(&[&custom_probe_slot(&req.route.provider)])
-        } else {
-            probes.observed(&d.route_slots(&req.route))
-        };
-        if let Some(donor) = &donor {
-            used.extend(probes.observed(&d.route_slots(donor)));
-        }
-        match select(&d.catalog, &req.route) {
-            Ok(s) => {
-                let timing = DiscoveryTiming::new(
-                    started,
-                    ProbeUse::all_cached(&used),
-                    !reuse || !retry_slots.is_empty(),
-                );
-                break (d, s, timing, used);
-            }
-            Err(error) => {
-                if reuse && positive_refresh.is_empty() {
-                    if retry_slots.is_empty() {
-                        retry_slots = probes.deferred_effort_slots(
-                            &d.catalog,
-                            &req.route,
-                            donor.as_ref(),
-                            OFFICIAL_SLOT,
-                            |provider| d.primary_slot(provider),
-                        );
-                        if !retry_slots.is_empty() {
-                            continue;
-                        }
-                    }
-                    positive_refresh = ProbeUse::cached_slots_except(&used, &retry_slots);
-                    if !positive_refresh.is_empty() {
-                        // A second retry refreshes positive route inputs while
-                        // keeping already retried sources warm.
-                        reuse = !retry_slots.is_empty();
-                        continue;
-                    }
-                }
-                cache.evict_used(&key, &used).await;
-                return Err(error);
-            }
-        }
-    };
-    let result = run_selected(sys, customs, req, host, emit, cancel, fork, d, s, boundary, timing).await;
-    if result.as_ref().is_err_and(|error| error.class != ErrorClass::Cancelled) {
+    let (d, s, timing, used) = select_for_launch(
+        &sys, exe, &customs, &req.route, &emit, &cancel, &cache, &key,
+    )
+    .await?;
+    let result = run_selected(
+        sys, customs, req, host, emit, cancel, fork, d, s, boundary, timing,
+    )
+    .await;
+    if result
+        .as_ref()
+        .is_err_and(|error| error.class != ErrorClass::Cancelled)
+    {
         cache.evict_used(&key, &used).await;
     }
     result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn select_for_launch(
+    sys: &Sys,
+    exe: Option<PathBuf>,
+    customs: &[CustomProvider],
+    route: &Route,
+    emit: &Emit,
+    cancel: &CancellationToken,
+    cache: &ProbeCache,
+    key: &ProbeKey,
+) -> Result<(Discovery, Route, DiscoveryTiming, Vec<ProbeUse>), AdapterError> {
+    let started = Instant::now();
+    let mut reuse = true;
+    let mut retry_slots = HashSet::new();
+    let mut positive_refresh = HashSet::new();
+    let mut transient_retry = None;
+    let mut attempts = Vec::new();
+    let mut last_member_check = None;
+    let (selection, used, continued) = loop {
+        let forced_slots = transient_retry
+            .as_ref()
+            .unwrap_or(if positive_refresh.is_empty() {
+                &retry_slots
+            } else {
+                &positive_refresh
+            });
+        let launch = LaunchProbes::default();
+        let probes = Probes::new(cache, key, reuse).retrying(forced_slots);
+        let mut d = match discover_with(
+            sys,
+            exe.clone(),
+            cancel,
+            true,
+            Some(&probes),
+            Some(route),
+            Some(&launch),
+        )
+        .await
+        {
+            Ok(discovery) => discovery,
+            Err(error) => {
+                let error = if cancel.is_cancelled() {
+                    cancelled()
+                } else {
+                    probe_failed(&error.to_string())
+                };
+                break (Err(error), Vec::new(), false);
+            }
+        };
+        let donor = refresh_launch_custom(
+            &mut d.catalog,
+            customs,
+            sys,
+            cancel,
+            &probes,
+            route,
+            &launch,
+        )
+        .await;
+        probes.flush().await;
+        if cancel.is_cancelled() {
+            break (Err(cancelled()), Vec::new(), false);
+        }
+        let custom_slot = custom::lookup(&d.catalog, customs, &route.provider)
+            .map(|_| custom_probe_slot(&route.provider));
+        let mut slots = if let Some(slot) = &custom_slot {
+            vec![slot.as_str()]
+        } else {
+            d.route_slots(route)
+        };
+        if let Some(donor) = &donor {
+            slots.extend(d.route_slots(donor));
+        }
+        if let Some(member_slot) = &d.selected_member_slot
+            && !slots.contains(&member_slot.as_str())
+        {
+            slots.push(member_slot);
+        }
+        let used = probes.observed(&slots);
+        let outcomes = launch.relevant(&slots);
+        // Keep this member's definitive answer if a later probe fails to list it.
+        if let Some(slot) = &d.selected_member_slot
+            && let Some(check) = d.selected_member_check
+        {
+            last_member_check = Some((slot.clone(), check));
+        }
+        let selection = select(&d.catalog, route);
+        let member_miss = last_member_check
+            .as_ref()
+            .filter(|(slot, _)| d.selected_member_slot.as_ref() == Some(slot))
+            // Keep the existing effort enrichment when discovery can validate
+            // the full route. Missing effort data cannot justify a fallback.
+            .and_then(|(_, check)| check.miss(selection.is_ok()));
+        let definitive_miss = d
+            .gateway_mapping_missing
+            .then_some(MODEL_PROBE_MISS)
+            .or(member_miss);
+        let selection = match definitive_miss {
+            Some(message)
+                if selection
+                    .as_ref()
+                    .err()
+                    .is_none_or(|error| error.code.as_deref() == Some(CODE_ROUTE_PROBE_FAILED)) =>
+            {
+                Err(probe_failed(message))
+            }
+            _ => selection,
+        };
+        if !attempts.is_empty()
+            || selection
+                .as_ref()
+                .is_err_and(|error| error.code.as_deref() == Some(CODE_ROUTE_PROBE_FAILED))
+        {
+            slots.extend(forced_slots.iter().map(String::as_str));
+            let attempt = launch.relevant(&slots);
+            attempts.push(json!({
+                "reused": attempt.values().any(|outcome| outcome.source == "reused" || outcome.probe.last_good),
+                "slots": attempt,
+            }));
+        }
+        let error = match selection {
+            Ok(selected) => break (Ok((d, selected)), used, false),
+            Err(error) => error,
+        };
+        if error.code.as_deref() == Some(CODE_ROUTE_PROBE_FAILED) && !d.gateway_mapping_missing {
+            let refused = outcomes
+                .values()
+                .any(|outcome| outcome.probe.http_refused());
+            let login_unverified = outcomes.get(OFFICIAL_SLOT).is_some_and(|outcome| {
+                outcome.login_verified == Some(false) || outcome.outcome == "unavailable"
+            });
+            let other_failure = outcomes
+                .values()
+                .any(|outcome| outcome.outcome == "failed" && !outcome.probe.transient());
+            // When a gateway already lists a routed model, the member supplies
+            // its effort metadata. A listener failure cannot hide a definitive
+            // effort result from that member.
+            let effort_member = route.reasoning_effort.as_ref().and_then(|_| {
+                d.records
+                    .iter()
+                    .find(|record| record.id() == route.provider)?
+                    .routed_slots
+                    .get(&route.model)
+            });
+            let mut transient: HashSet<_> = outcomes
+                .iter()
+                .filter(|(_, outcome)| outcome.probe.transient())
+                .map(|(slot, _)| slot)
+                .filter(|slot| effort_member.is_none_or(|member| member == *slot))
+                .cloned()
+                .collect();
+            if let Some(retried) = &transient_retry {
+                if !refused
+                    && !login_unverified
+                    && !other_failure
+                    && member_miss.is_none()
+                    && (!route.model.starts_with(STACK_PREFIX) || d.selected_member_slot.is_some())
+                    && !transient.is_disjoint(retried)
+                {
+                    break (Ok((d, route.clone())), used, true);
+                }
+            } else if !refused && !transient.is_empty() {
+                // A cached member response may predate the engine's route.
+                // Refresh it alongside a transient listener before deciding.
+                if member_miss.is_some()
+                    && let Some(slot) = &d.selected_member_slot
+                    && outcomes
+                        .get(slot)
+                        .is_some_and(|outcome| outcome.source == "reused")
+                {
+                    transient.insert(slot.clone());
+                }
+                transient_retry = Some(transient);
+                reuse = true;
+                tokio::select! {
+                    () = tokio::time::sleep(Duration::from_secs(1)) => continue,
+                    () = cancel.cancelled() => break (Err(cancelled()), used, false),
+                }
+            } else if !refused && reuse && positive_refresh.is_empty() {
+                if retry_slots.is_empty() {
+                    retry_slots = probes.deferred_effort_slots(
+                        &d.catalog,
+                        route,
+                        donor.as_ref(),
+                        OFFICIAL_SLOT,
+                        |provider| d.primary_slot(provider),
+                    );
+                    if !retry_slots.is_empty() {
+                        continue;
+                    }
+                }
+                positive_refresh = ProbeUse::cached_slots_except(&used, &retry_slots);
+                if !positive_refresh.is_empty() {
+                    // A second retry refreshes positive route inputs while
+                    // keeping already retried sources warm.
+                    reuse = !retry_slots.is_empty();
+                    continue;
+                }
+            }
+        }
+        break (Err(error), used, false);
+    };
+    if !attempts.is_empty() {
+        emit.journal(
+            "catalog.probe_miss",
+            json!({
+                "provider": route.provider,
+                "model": route.model,
+                "attempts": attempts,
+                "continued": continued,
+            }),
+        );
+    }
+    if selection
+        .as_ref()
+        .is_err_and(|error| error.class != ErrorClass::Cancelled)
+    {
+        cache.evict_used(key, &used).await;
+    }
+    let timing = DiscoveryTiming::new(
+        started,
+        ProbeUse::all_cached(&used),
+        !reuse || !retry_slots.is_empty() || transient_retry.is_some(),
+    );
+    let (d, selected) = selection?;
+    Ok((d, selected, timing, used))
 }
 
 #[allow(clippy::too_many_arguments)]
