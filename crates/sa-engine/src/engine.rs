@@ -141,6 +141,8 @@ pub struct EngineOptions {
     pub tick: Duration,
     pub receipt_window: Duration,
     pub question_hold_limit: Duration,
+    /// May be shortened for tests. Production capture is always capped at five seconds.
+    pub checkpoint_timeout: Duration,
     /// Test-only fault injection around operation receipts; `None` in production.
     pub failpoints: Option<Arc<crate::operations::Failpoints>>,
 }
@@ -157,6 +159,7 @@ impl Default for EngineOptions {
             tick: Duration::from_millis(80),
             receipt_window: Duration::from_secs(3),
             question_hold_limit: Duration::from_secs(600),
+            checkpoint_timeout: Duration::from_secs(5),
             failpoints: None,
         }
     }
@@ -273,6 +276,8 @@ pub(crate) struct Inner {
     cache_clocks: Mutex<HashMap<i64, CacheClock>>,
     /// Operations this process executes, and failpoints.
     pub(crate) operations: crate::operations::Hub,
+    checkpoint_previews: crate::git_checkpoints::Previews,
+    checkpoint_cleanup: Mutex<Vec<JoinHandle<()>>>,
 }
 
 struct IntegrationLease {
@@ -623,13 +628,15 @@ impl Engine {
         let adapters = adapters.into_iter().map(|a| (a.agent().to_string(), a)).collect();
         let limits = opts.runner.stall_limits();
         let operations = crate::operations::Hub::new(opts.failpoints.clone());
-        Ok(Self {
+        let engine = Self {
             inner: Arc::new(Inner {
                 db,
                 data_dir,
                 adapters,
                 limits,
                 operations,
+                checkpoint_previews: Default::default(),
+                checkpoint_cleanup: Default::default(),
                 pending_aborts: Mutex::new(vec![]),
                 cache_clocks: Mutex::default(),
                 opts,
@@ -648,7 +655,9 @@ impl Engine {
                 scheduler_sqlite_code: AtomicU64::new(0),
                 scheduler_origin: Instant::now(),
             }),
-        })
+        };
+        crate::git_checkpoints::recover(&engine)?;
+        Ok(engine)
     }
 
     /// Normal desktop requests show the snapshot and update it in the background.
@@ -673,6 +682,27 @@ impl Engine {
 
     pub fn data_dir(&self) -> &Path {
         &self.inner.data_dir
+    }
+
+    pub(crate) fn checkpoint_previews(&self) -> &crate::git_checkpoints::Previews {
+        &self.inner.checkpoint_previews
+    }
+
+    pub(crate) fn checkpoint_lease(&self, cwd: &str) -> Result<impl Drop + use<>> {
+        let key = crate::workspaces::scope(cwd);
+        let inner = &self.inner;
+        let mut sched = lock(&inner.sched);
+        let overlaps = |path: &str| crate::workspaces::overlaps(&key, &crate::workspaces::scope(path));
+        if sched.active.values().any(|s| {
+            let j = &s.turn.job;
+            ((p::is_full(&j.profile) || j.writing) && overlaps(&j.cwd))
+                || s.turn.prerequisite_lease().any(|w| overlaps(&w.path))
+        }) || sched.maintenance.iter().any(|k| crate::workspaces::overlaps(k, &key)) {
+            return Err(crate::git_checkpoints::RestoreError::WriterRunning.into());
+        }
+        ensure!(!self.is_stopping(), "引擎正在关闭");
+        sched.maintenance.push(key.clone());
+        Ok(IntegrationLease::new(inner.clone(), vec![key]))
     }
 
     pub(crate) fn track_work(&self) -> BusyGuard {
@@ -840,6 +870,8 @@ impl Engine {
         for t in tasks {
             let _ = t.await;
         }
+        let cleanup = std::mem::take(&mut *lock(&inner.checkpoint_cleanup));
+        for task in cleanup { let _ = task.await; }
     }
 
     /// `cancel({ticket})` (E:63-73).
@@ -2821,7 +2853,10 @@ impl Inner {
     /// the outcome.
     async fn execute(self: &Arc<Self>, turn: &Arc<Turn>) -> Result<()> {
         let job = &turn.job;
-        let outcome = self.run(turn).await;
+        let mut checkpoint_open = false;
+        let outcome = self.run(turn, &mut checkpoint_open).await;
+        // Provisioned turns can also stop during route or prompt preparation.
+        if checkpoint_open { self.capture_turn_checkpoint(job, "end").await; }
         let saved = match outcome {
             Ok(()) => Ok(()),
             Err(err) => self.db.tx(|q| self.fail(q, turn, &err)),
@@ -2845,7 +2880,7 @@ impl Inner {
 
     /// Route selection, prompt assembly, the supervised native turn and the
     /// commit. Every error goes to `fail`.
-    async fn run(self: &Arc<Self>, turn: &Arc<Turn>) -> Result<(), TurnError> {
+    async fn run(self: &Arc<Self>, turn: &Arc<Turn>, checkpoint_open: &mut bool) -> Result<(), TurnError> {
         let job = &turn.job;
         if !self.admission_open() {
             self.interrupt_unstarted(turn)?;
@@ -2916,6 +2951,11 @@ impl Inner {
             saved?;
             turn.preparing.store(false, Ordering::SeqCst);
             turn.packet().insert("workspace".into(),json!(ready));
+        }
+        *checkpoint_open = turn.packet().get("this_turn_can_write").and_then(Value::as_bool) == Some(true);
+        if *checkpoint_open {
+            self.capture_turn_checkpoint(job, "start").await;
+            turn.ensure_current()?;
         }
         let project = project_key(turn.packet().get("project").and_then(Value::as_str).unwrap_or(&job.cwd));
         let (commands, criteria) = self.db.with(|q| Ok((checks::configured(q, &project)?,
@@ -3187,6 +3227,9 @@ impl Inner {
             }
         };
         lock(&turn.activity).set_phase(ActivityPhase::Closing, now());
+        if std::mem::take(checkpoint_open) {
+            self.capture_turn_checkpoint(job, "end").await;
+        }
         let mut rest = vec![];
         while let Ok(ev) = rx.try_recv() {
             rest.push(ev);
@@ -3245,6 +3288,26 @@ impl Inner {
             }))
         })?;
         Ok(())
+    }
+
+    async fn capture_turn_checkpoint(self: &Arc<Self>, job: &JobCtx, phase: &'static str) {
+        let engine = Engine { inner: self.clone() };
+        let who = job.who();
+        let cwd = job.cwd.clone();
+        let started = Instant::now();
+        let deadline = started + self.opts.checkpoint_timeout.min(Duration::from_secs(5));
+        let mut worker = self.power.spawn_blocking(move || {
+            if let Err(error) = crate::git_checkpoints::capture(&engine, who, &cwd, phase, started, deadline) {
+                eprintln!("无法记录或清理工单 {} 的文件检查点：{error}", who.ticket);
+            }
+        });
+        // Process-tree termination, receipt I/O and pruning remain tracked at shutdown.
+        // Contended storage never makes the native turn wait past its deadline.
+        if tokio::time::timeout_at(deadline.into(), &mut worker).await.is_err() {
+            let mut pending = lock(&self.checkpoint_cleanup);
+            pending.retain(|t| !t.is_finished());
+            pending.push(worker);
+        }
     }
 
     async fn check_fingerprint(self: &Arc<Self>, turn: &Arc<Turn>) -> Result<Option<String>, TurnError> {

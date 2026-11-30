@@ -502,3 +502,30 @@ pub fn payloads(fx: &Fx, sql: &str) -> Vec<Value> {
 pub fn project_file(project: &Path, name: &str, bytes: &[u8]) {
     std::fs::write(project.join(name), bytes).unwrap();
 }
+
+pub fn git(path: &Path, arguments: &[&str]) -> Vec<u8> {
+    let output = std::process::Command::new("git")
+        .args([
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@localhost",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=",
+        ])
+        .args(arguments)
+        .current_dir(path)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output.stdout
+}

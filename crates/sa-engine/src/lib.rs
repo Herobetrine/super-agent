@@ -12,6 +12,9 @@
 pub mod activity;
 pub mod advice;
 pub mod checkpoints;
+pub mod git_checkpoints;
+pub mod safe_restore;
+pub use git_checkpoints::{CheckpointPreview, RestoreError, RestoreReceipt, RestoreScope, TurnCheckpoint};
 pub mod check_suggestions;
 mod checks;
 pub mod adapter;

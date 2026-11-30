@@ -251,6 +251,38 @@ fn check_command(cwd: &Path, argv: &[String]) -> Result<Command> {
     Ok(cmd)
 }
 
+/// Checkpoint Git is the only caller that can install its own private index.
+/// stdout is binary (NUL-delimited paths and blobs); never mix stderr into it.
+pub(crate) fn checkpoint_git(
+    cwd: &Path, args: &[&str], index: Option<&Path>, deadline: Instant, limit: usize,
+) -> Result<CommandOutput> {
+    use std::io::Read;
+    let mut flags = vec!["--no-replace-objects", "--literal-pathspecs", "-c", "core.autocrlf=false",
+        "-c", "core.splitIndex=false", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false",
+        "-c", "core.sparseCheckout=false", "-c", "core.attributesFile=", "-c", "core.safecrlf=false"];
+    flags.extend_from_slice(args);
+    let mut cmd = check_command(cwd, &git_argv(&flags))?;
+    if let Some(index) = index { cmd.env("GIT_INDEX_FILE", index); }
+    cmd.env("GIT_ATTR_NOSYSTEM", "1").env("GIT_OPTIONAL_LOCKS", "0");
+    let (reader, writer) = std::io::pipe()?;
+    cmd.stdout(writer).stderr(Stdio::null());
+    let remaining = deadline.checked_duration_since(Instant::now())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "检查点超时"))?;
+    let output = std::thread::Builder::new().name("checkpoint-git-output".into()).spawn(move || {
+        let mut bytes = Vec::new();
+        reader.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+        Ok::<_, io::Error>(bytes)
+    })?;
+    let mut result = wait_command(&mut cmd, remaining, Some(&|| Instant::now() >= deadline))?;
+    drop(cmd);
+    if result.timed_out || result.cancelled {
+        return Err(io::Error::new(io::ErrorKind::TimedOut, "检查点超时").into());
+    }
+    result.output = output.join().map_err(|_| anyhow::anyhow!("无法读取 Git 检查点输出"))??;
+    ensure!(result.output.len() <= limit, "检查点 Git 输出超过上限");
+    Ok(result)
+}
+
 fn retry_temp_file<T>(mut open: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     for delay_ms in [25, 50, 100, 200] {
         match open() {

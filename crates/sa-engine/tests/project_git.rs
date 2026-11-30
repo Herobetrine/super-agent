@@ -4,34 +4,7 @@ mod common;
 
 use common::*;
 use serde_json::json;
-use std::{path::Path, process::Command, time::Duration};
-
-fn git(path: &Path, arguments: &[&str]) -> Vec<u8> {
-    let output = Command::new("git")
-        .args([
-            "-c",
-            "user.name=Fixture",
-            "-c",
-            "user.email=fixture@localhost",
-            "-c",
-            "commit.gpgsign=false",
-            "-c",
-            "core.hooksPath=",
-        ])
-        .args(arguments)
-        .current_dir(path)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    output.stdout
-}
+use std::{path::Path, time::Duration};
 
 async fn wait(fixture: &Fx, condition: impl Fn() -> bool) {
     common::until(
