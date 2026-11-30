@@ -152,6 +152,16 @@ pub enum Action {
         ticket: i64,
         id: i64,
     },
+    TicketVisited { ticket: i64, seq: i64 },
+    // Controls for these actions are part of M2.5.
+    #[allow(dead_code)]
+    Snooze { ticket: i64, until: f64 },
+    #[allow(dead_code)]
+    Unsnooze { ticket: i64 },
+    #[allow(dead_code)]
+    SetAutoSettle { ticket: i64, on: bool },
+    #[allow(dead_code)]
+    SetAutomaticTitles { on: bool },
     /// `saveDefaults` (ST:234-238): routes for new conversations.
     SaveDefaults {
         selections: Value,
@@ -304,6 +314,11 @@ impl Action {
             Action::PauseAfterHandoff { .. }
             | Action::ResumePaused { .. }
             | Action::TicketMeta { .. }
+            | Action::TicketVisited { .. }
+            | Action::Snooze { .. }
+            | Action::Unsnooze { .. }
+            | Action::SetAutoSettle { .. }
+            | Action::SetAutomaticTitles { .. }
             | Action::SetFailover { .. }
             | Action::SetIsolatedWriters { .. }
             | Action::SetWorkspaceHydration { .. }
@@ -372,6 +387,12 @@ pub struct Outcome {
     pub result: Result<Option<i64>, String>,
 }
 
+pub(crate) struct VisitOutcome {
+    pub ticket: i64,
+    pub seq: i64,
+    pub persisted: bool,
+}
+
 /// A harness catalog probe answered off the action queue.
 #[derive(Debug)]
 pub struct CatalogReply {
@@ -417,6 +438,7 @@ async fn action_loop(
     shared: &Shared,
     mut rx: tokio::sync::mpsc::UnboundedReceiver<Action>,
     out: &mpsc::Sender<Outcome>,
+    visits: &mpsc::Sender<VisitOutcome>,
     wake: &Notify,
 ) {
     let mut maintenance = tokio::task::JoinSet::new();
@@ -425,6 +447,12 @@ async fn action_loop(
         tokio::select! {
             next = rx.recv() => {
                 let Some(action) = next else { break; };
+                if let Action::TicketVisited { ticket, seq } = action {
+                    let persisted = execute(engine, shared, action).await.is_ok();
+                    let _ = visits.send(VisitOutcome { ticket, seq, persisted });
+                    wake();
+                    continue;
+                }
                 let kind = action.kind();
                 if action.background() {
                     let (engine, shared) = (engine.clone(), shared.clone());
@@ -520,6 +548,7 @@ type TicketActivity = (i64, Vec<sa_engine::JobActivity>);
 pub struct Host {
     tx: Option<tokio::sync::mpsc::UnboundedSender<Action>>,
     pub rx: mpsc::Receiver<Outcome>,
+    pub(crate) visit_outcomes: mpsc::Receiver<VisitOutcome>,
     engine: Engine,
     thread: Option<JoinHandle<()>>,
     runtime: tokio::runtime::Handle,
@@ -569,6 +598,7 @@ impl Host {
         let wake = notify.clone();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<Ready>>();
         let (out_tx, out_rx) = mpsc::channel();
+        let (visit_tx, visit_outcomes) = mpsc::channel();
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Action>();
         let thread = std::thread::Builder::new()
             .name("sa-desktop-scheduler".into())
@@ -635,7 +665,7 @@ impl Host {
                     });
                     let handle = tokio::runtime::Handle::current();
                     let _ = ready_tx.send(Ok((engine.clone(), handle, ext.clone())));
-                    action_loop(&engine, &for_thread, rx, &out_tx, &wake).await;
+                    action_loop(&engine, &for_thread, rx, &out_tx, &visit_tx, &wake).await;
                     control_task.abort();
                     let _ = control_task.await;
                     engine.close().await;
@@ -661,6 +691,7 @@ impl Host {
                     ext,
                     tx: Some(tx),
                     rx: out_rx,
+                    visit_outcomes,
                     engine,
                     thread: Some(thread),
                     runtime,
@@ -974,7 +1005,7 @@ fn open_engine(
             sa_store::projects::init(q.conn())?;
             sa_store::notify::init(q.conn())?;
             q.conn().execute_batch("CREATE TABLE IF NOT EXISTS studio_model_policy(singleton INTEGER PRIMARY KEY CHECK(singleton=1),allow_lead_routing INTEGER NOT NULL CHECK(allow_lead_routing IN (0,1)))")?;
-            Ok(q.conn().execute_batch(sa_store::TICKET_META)?)
+            Ok(())
         })?;
     // Providers and rotation must be loaded before the first admission.
     shared.reload(&engine)?;
@@ -1190,6 +1221,26 @@ async fn execute(engine: &Engine, shared: &Shared, action: Action) -> Result<Opt
             })?;
             Ok(None)
         }
+        Action::TicketVisited { ticket, seq } => {
+            engine.ticket_visited(ticket, seq)?;
+            Ok(None)
+        }
+        Action::Snooze { ticket, until } => {
+            engine.snooze(ticket, Some(until))?;
+            Ok(None)
+        }
+        Action::Unsnooze { ticket } => {
+            engine.snooze(ticket, None)?;
+            Ok(None)
+        }
+        Action::SetAutoSettle { ticket, on } => {
+            engine.set_auto_settle(ticket, on)?;
+            Ok(None)
+        }
+        Action::SetAutomaticTitles { on } => {
+            engine.set_automatic_titles(on)?;
+            Ok(None)
+        }
         Action::SaveDefaults {
             selections,
             allow_lead_routing,
@@ -1354,10 +1405,7 @@ async fn execute(engine: &Engine, shared: &Shared, action: Action) -> Result<Opt
                 )?;
                 if let Some(t) = &title {
                     let t: Option<&str> = (!t.is_empty()).then_some(t.as_str());
-                    q.run(
-                        "UPDATE studio_ticket_meta SET title=? WHERE ticket=?",
-                        &[&t, &ticket],
-                    )?;
+                    sa_store::title::rename(q.conn(), ticket, t)?;
                 }
                 if let Some(p) = pinned {
                     q.run(

@@ -223,20 +223,7 @@ fn read_completion_rows(
     let Some(after) = cursor.filter(|&after| after < head) else {
         return Ok(Vec::new());
     };
-    // A reply or pause failure carries its resulting state in the payload.
-    // Dedicated failure/interruption events encode the state in their kind.
-    // CROSS JOIN keeps SQLite on the new event rowid range before root lookup.
-    let mut stmt = conn.prepare(
-        "SELECT seq, ticket, job, turn, state FROM (
-           SELECT e.seq, e.ticket, e.job, coalesce(e.turn, j.turn) AS turn, CASE
-             WHEN e.kind IN ('reply', 'turn.pause_failure') THEN
-               CASE WHEN json_valid(e.payload) THEN json_extract(e.payload, '$.state') END
-             ELSE e.kind END AS state
-           FROM events e CROSS JOIN jobs j ON j.id=e.job AND j.ticket=e.ticket
-           WHERE e.seq>?1 AND e.seq<=?2 AND j.parent IS NULL
-             AND e.kind IN ('reply', 'turn.pause_failure', 'done', 'failed', 'partial', 'interrupted')
-         ) WHERE state IN ('done', 'failed', 'partial', 'interrupted') ORDER BY seq",
-    )?;
+    let mut stmt = conn.prepare_cached(&sa_store::triage::completion_rows_sql())?;
     let rows = stmt.query_map([after, head], |r| Ok(CompletionRow {
         seq: r.get(0)?,
         ticket: r.get(1)?,

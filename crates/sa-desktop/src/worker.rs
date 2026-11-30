@@ -430,6 +430,7 @@ mod tests {
                 pinned: false,
                 archived: false,
                 attention: None,
+                ..Default::default()
             }])
         }
         fn snapshot(&mut self, _: i64, _: i64) -> anyhow::Result<Snapshot> {
@@ -483,6 +484,7 @@ mod tests {
                 state: "queued".into(),
                 pause_status: None,
                 attention: None,
+                ..Default::default()
             },
             jobs: Vec::new(),
             total_jobs: 1,

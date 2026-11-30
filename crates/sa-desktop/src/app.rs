@@ -699,11 +699,16 @@ impl eframe::App for App {
                     if !ui.is_sizing_pass()
                         && !ctx.will_discard()
                         && let Some(view) = &self.view
-                        && view.snap.is_some()
-                        && let Some(event) = view.events.last()
+                        && let Some(snap) = &view.snap
+                        && let Some(host) = &self.host
                     {
                         let window = self.notification_window(Some(view.id));
-                        self.notification_gate.displayed(window, event.seq);
+                        self.notification_gate.record_visit(
+                            window,
+                            snap.cursor,
+                            snap.ticket.unread,
+                            |action| host.submit(action),
+                        );
                     }
                     if let Some(ticket) = self.notification_cards.show(ctx, conversation, &pal) {
                         self.select(Some(ticket));
@@ -832,6 +837,13 @@ impl App {
             return;
         }
         self.view_notification_ticket(ticket);
+        if let Some(host) = &self.host {
+            let now = Instant::now();
+            for outcome in host.visit_outcomes.try_iter() {
+                self.notification_gate.visit_finished(outcome.ticket, outcome.seq, outcome.persisted, now);
+            }
+            self.notification_gate.retry_visits(&self.ctx, now, |action| host.submit(action));
+        }
         let data = self.opts.data.clone().unwrap_or_else(sa_store::default_data_dir);
         let output = self.notification_watch.poll(
             &self.ctx, &data, &mut self.notification_gate, window,

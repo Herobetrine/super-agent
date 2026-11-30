@@ -86,3 +86,10 @@ pub const STUDIO_PLAN: &str = "CREATE TABLE IF NOT EXISTS studio_plan(id INTEGER
 pub const TICKET_META: &str = "CREATE TABLE IF NOT EXISTS studio_ticket_meta(
   ticket INTEGER PRIMARY KEY REFERENCES tickets, title TEXT,
   pinned INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0)";
+
+/// Additive engine schema. Initial indexing and maintenance run in the scheduler.
+pub fn init_triage(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(crate::triage::SCHEMA)?;
+    crate::triage::init_badge_changes(conn)?;
+    crate::search::init(conn)
+}

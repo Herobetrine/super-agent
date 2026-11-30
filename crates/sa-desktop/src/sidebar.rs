@@ -30,7 +30,7 @@ fn project_key(cwd: &str) -> String {
 }
 
 fn attention_reason(row: &TicketSummary) -> Option<&'static str> {
-    if row.archived {
+    if row.archived || row.snoozed_until.is_some() {
         return None;
     }
     match row.attention.as_deref() {
@@ -222,8 +222,9 @@ impl App {
                             .filter(|r| self.show_archived || !r.archived)
                             .cloned()
                             .collect();
-                        let (attention, remaining): (Vec<TicketSummary>, Vec<TicketSummary>) =
+                        let (mut attention, remaining): (Vec<TicketSummary>, Vec<TicketSummary>) =
                             shown.into_iter().partition(|r| attention_reason(r).is_some());
+                        attention.sort_by_key(|row| std::cmp::Reverse(row.status));
                         let (pinned, rest): (Vec<TicketSummary>, Vec<TicketSummary>) =
                             remaining.into_iter().partition(|r| r.pinned && !r.archived);
                         let all = groups(&rest);
@@ -503,7 +504,11 @@ impl App {
             Some(reason) => format!("{name} · {reason}"),
             None => name.to_string(),
         };
-        let unread = self.notification_gate.unread(r.id);
+        let unread = if self.writable() {
+            self.notification_gate.unread(r.id)
+        } else {
+            r.unread
+        };
         if unread {
             row_label.push_str(" · 未读");
         }
