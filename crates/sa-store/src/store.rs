@@ -4,6 +4,7 @@ use crate::feed::{self, PAGE};
 use crate::model::*;
 use crate::progress::{Entry, ScanRow};
 use crate::schema::{ADDITIONS, SCHEMA, STUDIO_PLAN};
+use crate::{SearchHit, SearchStatus, search, title, triage};
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior, params};
@@ -193,6 +194,7 @@ impl Store {
         conn.execute_batch("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(SCHEMA)?;
+        crate::schema::init_triage(&tx)?;
         for (table, columns) in ADDITIONS {
             let existing: HashSet<String> = tx
                 .prepare(&format!("PRAGMA table_info({table})"))?
@@ -216,9 +218,19 @@ impl Store {
         })
     }
 
-    /// Sidebar history, newest first, at most 150 rows. `q` filters goal or cwd.
+    /// Sidebar history (at most 150 tickets). Search uses the completed FTS
+    /// projection; legacy and catching-up journals use the original filter.
     pub fn history(&self, q: &str) -> Result<Vec<TicketSummary>> {
         expect(crate::activity::js_len(q) <= 512, "文本长度或格式无效")?;
+        let tx = self.conn.unchecked_transaction()?;
+        let titles = title::ReadSql::new(&tx)?;
+        let triage = triage::ReadSql::new(&tx)?;
+        let mut message = format!(
+            "SELECT t.id,substr(t.goal,1,500),t.cwd,t.lead,t.created,j.state,{},{}
+             FROM tickets t JOIN jobs j ON j.ticket=t.id AND j.parent IS NULL {} {}",
+            titles.columns, triage.columns, titles.joins, triage.joins
+        );
+        let fts = if q.trim().is_empty() { None } else { search::matching_tickets(&tx, q)? };
         let mut pattern = String::from("%");
         for c in q.chars() {
             if matches!(c, '\\' | '%' | '_') {
@@ -227,41 +239,54 @@ impl Store {
             pattern.push(c);
         }
         pattern.push('%');
-        // `studio_ticket_meta` is created by the scheduler; older journals lack it.
-        let meta = self
-            .conn
-            .prepare_cached("SELECT 1 FROM sqlite_master WHERE type='table' AND name='studio_ticket_meta'")?
-            .exists([])?;
-        let attention = self.attention_sql()?;
-        let sql = if meta {
-            format!(
-            "SELECT t.id,substr(t.goal,1,500) goal,t.cwd,t.lead,t.created,j.state,m.title,
-        coalesce(m.pinned,0),coalesce(m.archived,0),{attention}
-      FROM tickets t JOIN jobs j ON j.ticket=t.id AND j.parent IS NULL
-      LEFT JOIN studio_ticket_meta m ON m.ticket=t.id
-      WHERE t.goal LIKE ?1 ESCAPE '\\' OR t.cwd LIKE ?1 ESCAPE '\\' OR m.title LIKE ?1 ESCAPE '\\'
-      ORDER BY t.id DESC LIMIT 150")
+        let parameters = if let Some(ids) = fts {
+            message.push_str(" JOIN json_each(?1) hit ON t.id=hit.value ORDER BY hit.key");
+            serde_json::to_string(&ids)?
         } else {
-            format!("SELECT t.id,substr(t.goal,1,500) goal,t.cwd,t.lead,t.created,j.state,NULL,0,0,{attention}
-      FROM tickets t JOIN jobs j ON j.ticket=t.id AND j.parent IS NULL
-      WHERE t.goal LIKE ?1 ESCAPE '\\' OR t.cwd LIKE ?1 ESCAPE '\\' ORDER BY t.id DESC LIMIT 150")
+            message.push_str(" WHERE t.goal LIKE ?1 ESCAPE '\\' OR t.cwd LIKE ?1 ESCAPE '\\'");
+            if !titles.joins.is_empty() {
+                message.push_str(" OR m.title LIKE ?1 ESCAPE '\\'");
+            }
+            message.push_str(" ORDER BY t.id DESC LIMIT 150");
+            pattern
         };
-        let mut stmt = self.conn.prepare_cached(&sql)?;
-        let rows = stmt.query_map([&pattern], |r| {
-            Ok(TicketSummary {
-                id: r.get(0)?,
-                goal: r.get(1)?,
-                cwd: r.get(2)?,
-                lead: r.get(3)?,
-                created: r.get(4)?,
-                state: r.get(5)?,
-                title: r.get(6)?,
-                pinned: r.get::<_, i64>(7)? != 0,
-                archived: r.get::<_, i64>(8)? != 0,
-                attention: r.get(9)?,
-            })
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        let rows = tx.prepare_cached(&message)?
+            .query_map([parameters], |r| {
+                let state: String = r.get(5)?;
+                let title: Option<String> = r.get(6)?;
+                let flag: Option<String> = r.get(9)?;
+                let triage = triage::ReadSql::project(r, 11, &state)?;
+                Ok(TicketSummary {
+                    id: r.get(0)?,
+                    goal: r.get(1)?,
+                    cwd: r.get(2)?,
+                    lead: r.get(3)?,
+                    created: r.get(4)?,
+                    attention: triage.attention(&state),
+                    state,
+                    title_source: title::source(flag.as_deref(), title.as_deref()),
+                    title,
+                    pinned: r.get(7)?,
+                    archived: r.get(8)?,
+                    needs_refinement: r.get(10)?,
+                    status: triage.status,
+                    unread: triage.unread,
+                    snoozed_until: triage.snoozed_until,
+                    settled_at: triage.settled_at,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        tx.commit()?;
+        Ok(rows)
+    }
+
+    pub fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
+        expect(crate::activity::js_len(query) <= 512, "invalid_search_query")?;
+        search::hits(&self.conn, query, limit)
+    }
+
+    pub fn search_status(&self) -> Result<SearchStatus> {
+        Ok(search::status(&self.conn)?.0)
     }
 
     /// `ProgressJournal.ensure(ticket, end)`: project every row up to `end`,
@@ -346,19 +371,6 @@ impl Store {
         Ok(questions)
     }
 
-    /// Keep history and snapshot priority identical without per-ticket queries.
-    fn attention_sql(&self) -> Result<String> {
-        let question = if self.routed_questions()? {
-            "WHEN EXISTS(SELECT 1 FROM questions q WHERE q.ticket=t.id AND q.state='pending' AND q.holder IS NULL) THEN 'question'"
-        } else if self.has_table("questions")? {
-            "WHEN EXISTS(SELECT 1 FROM questions q WHERE q.ticket=t.id AND q.state='pending') THEN 'question'"
-        } else {
-            ""
-        };
-        Ok(format!("CASE WHEN EXISTS(SELECT 1 FROM approvals a WHERE a.ticket=t.id AND a.decision='pending') THEN 'approval'
-            {question} WHEN j.state='failed' THEN 'failed' WHEN j.state='partial' THEN 'partial' END"))
-    }
-
     /// The writer owns new tables; old read-only journals need no migration.
     fn job_details(&self) -> Result<String> {
         // A continued/admitted job may advance its turn before its next report.
@@ -423,13 +435,20 @@ impl Store {
         let loading = !loaded;
         let conn: &Connection = &tx;
 
-        let attention = self.attention_sql()?;
+        let titles = title::ReadSql::new(conn)?;
+        let triage = triage::ReadSql::new(conn)?;
         let ticket_row = conn
             .query_row(
                 &format!("SELECT t.id,t.goal,t.objective,t.cwd,t.lead,t.created,t.permission_profile,
-      t.agent_routes,t.allow_lead_routing,j.state,{attention} FROM tickets t JOIN jobs j ON j.ticket=t.id AND j.parent IS NULL WHERE t.id=?"),
+      t.agent_routes,t.allow_lead_routing,j.state,{},{} FROM tickets t
+      JOIN jobs j ON j.ticket=t.id AND j.parent IS NULL {} {} WHERE t.id=?",
+      titles.columns, triage.columns, titles.joins, triage.joins),
                 [ticket],
                 |r| {
+                    let state: String = r.get(9)?;
+                    let title: Option<String> = r.get(10)?;
+                    let flag: Option<String> = r.get(13)?;
+                    let triage = triage::ReadSql::project(r, 15, &state)?;
                     Ok((
                         TicketDetail {
                             id: r.get(0)?,
@@ -441,9 +460,16 @@ impl Store {
                             permission_profile: r.get(6)?,
                             agent_routes: Value::Null,
                             allow_lead_routing: truthy_int(r, 8)?,
-                            state: r.get(9)?,
+                            attention: triage.attention(&state),
+                            state,
                             pause_status: None,
-                            attention: r.get(10)?,
+                            status: triage.status,
+                            unread: triage.unread,
+                            snoozed_until: triage.snoozed_until,
+                            settled_at: triage.settled_at,
+                            title_source: title::source(flag.as_deref(), title.as_deref()),
+                            title,
+                            needs_refinement: r.get(14)?,
                         },
                         r.get::<_, String>(7)?,
                     ))

@@ -755,6 +755,7 @@ impl Engine {
             let result = AssertUnwindSafe(async move {
                 let mut interval = tokio::time::interval(tick);
                 interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                let mut triage = crate::triage::Maintenance::new(Instant::now());
                 loop {
                     interval.tick().await;
                     let Some(inner) = weak.upgrade() else { break };
@@ -766,17 +767,26 @@ impl Engine {
                     // control service and native streams remain responsive.
                     loop {
                         let pass = inner.clone();
-                        let admitted = tokio::task::spawn_blocking(move || {
+                        let (admitted, maintenance) = tokio::task::spawn_blocking(move || {
                             pass.power.refresh();
                             let admitted = pass.step();
                             pass.keepalive_pass();
-                            admitted
+                            if admitted == 0
+                                && !pass.scheduler_database_busy.load(Ordering::SeqCst)
+                                && pass.scheduler_state.load(Ordering::SeqCst) == SCHEDULER_RUNNING
+                                && !pass.stopping.load(Ordering::SeqCst)
+                                && let Err(error) = triage.pass(&pass.db, Instant::now())
+                            {
+                                eprintln!("triage maintenance: {error:#}");
+                            }
+                            (admitted, triage)
                         }).await.unwrap_or_else(|error| {
                             if error.is_panic() {
                                 std::panic::resume_unwind(error.into_panic());
                             }
                             panic!("调度准入任务异常取消");
                         });
+                        triage = maintenance;
                         if admitted < READS_PER_SLICE {
                             break;
                         }

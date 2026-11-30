@@ -152,6 +152,16 @@ pub enum Action {
         ticket: i64,
         id: i64,
     },
+    TicketVisited { ticket: i64, seq: i64 },
+    // Controls for these actions are part of M2.5.
+    #[allow(dead_code)]
+    Snooze { ticket: i64, until: f64 },
+    #[allow(dead_code)]
+    Unsnooze { ticket: i64 },
+    #[allow(dead_code)]
+    SetAutoSettle { ticket: i64, on: bool },
+    #[allow(dead_code)]
+    SetAutomaticTitles { on: bool },
     /// `saveDefaults` (ST:234-238): routes for new conversations.
     SaveDefaults {
         selections: Value,
@@ -304,6 +314,11 @@ impl Action {
             Action::PauseAfterHandoff { .. }
             | Action::ResumePaused { .. }
             | Action::TicketMeta { .. }
+            | Action::TicketVisited { .. }
+            | Action::Snooze { .. }
+            | Action::Unsnooze { .. }
+            | Action::SetAutoSettle { .. }
+            | Action::SetAutomaticTitles { .. }
             | Action::SetFailover { .. }
             | Action::SetIsolatedWriters { .. }
             | Action::SetWorkspaceHydration { .. }
@@ -434,7 +449,12 @@ async fn action_loop(
                     });
                     kinds.insert(task.id(), kind);
                 } else {
+                    let visit = matches!(action, Action::TicketVisited { .. });
                     let result = execute(engine, shared, action).await;
+                    if visit && result.is_ok() {
+                        // data_version wakes the read model after the commit.
+                        continue;
+                    }
                     let kind = match (&result, kind) {
                         (Err(e), ActionKind::Queue(QueueAction::Resume { ticket }))
                             if e.is::<sa_engine::ResumeConfirmationRequired>() =>
@@ -974,7 +994,7 @@ fn open_engine(
             sa_store::projects::init(q.conn())?;
             sa_store::notify::init(q.conn())?;
             q.conn().execute_batch("CREATE TABLE IF NOT EXISTS studio_model_policy(singleton INTEGER PRIMARY KEY CHECK(singleton=1),allow_lead_routing INTEGER NOT NULL CHECK(allow_lead_routing IN (0,1)))")?;
-            Ok(q.conn().execute_batch(sa_store::TICKET_META)?)
+            Ok(())
         })?;
     // Providers and rotation must be loaded before the first admission.
     shared.reload(&engine)?;
@@ -1190,6 +1210,26 @@ async fn execute(engine: &Engine, shared: &Shared, action: Action) -> Result<Opt
             })?;
             Ok(None)
         }
+        Action::TicketVisited { ticket, seq } => {
+            engine.ticket_visited(ticket, seq)?;
+            Ok(None)
+        }
+        Action::Snooze { ticket, until } => {
+            engine.snooze(ticket, Some(until))?;
+            Ok(None)
+        }
+        Action::Unsnooze { ticket } => {
+            engine.snooze(ticket, None)?;
+            Ok(None)
+        }
+        Action::SetAutoSettle { ticket, on } => {
+            engine.set_auto_settle(ticket, on)?;
+            Ok(None)
+        }
+        Action::SetAutomaticTitles { on } => {
+            engine.set_automatic_titles(on)?;
+            Ok(None)
+        }
         Action::SaveDefaults {
             selections,
             allow_lead_routing,
@@ -1354,10 +1394,7 @@ async fn execute(engine: &Engine, shared: &Shared, action: Action) -> Result<Opt
                 )?;
                 if let Some(t) = &title {
                     let t: Option<&str> = (!t.is_empty()).then_some(t.as_str());
-                    q.run(
-                        "UPDATE studio_ticket_meta SET title=? WHERE ticket=?",
-                        &[&t, &ticket],
-                    )?;
+                    sa_store::title::rename(q.conn(), ticket, t)?;
                 }
                 if let Some(p) = pinned {
                     q.run(

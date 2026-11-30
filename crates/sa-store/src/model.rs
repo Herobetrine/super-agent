@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// One row of the sidebar history (`Studio.history`).
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct TicketSummary {
     pub id: i64,
     /// First 500 characters of the goal.
@@ -19,7 +19,7 @@ pub struct TicketSummary {
     pub created: f64,
     /// State of the root (lead) job.
     pub state: String,
-    /// Operator-given title (`studio_ticket_meta`), shown instead of the goal.
+    /// Saved title shown instead of the goal.
     #[serde(default)]
     pub title: Option<String>,
     #[serde(default)]
@@ -29,10 +29,22 @@ pub struct TicketSummary {
     /// Operator attention reason: approval | question | failed | partial.
     #[serde(default)]
     pub attention: Option<String>,
+    #[serde(default)]
+    pub status: crate::StatusCode,
+    #[serde(default)]
+    pub unread: bool,
+    #[serde(default)]
+    pub snoozed_until: Option<f64>,
+    #[serde(default)]
+    pub settled_at: Option<f64>,
+    #[serde(default)]
+    pub title_source: crate::TitleSource,
+    #[serde(default)]
+    pub needs_refinement: bool,
 }
 
 /// Ticket header of a snapshot.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct TicketDetail {
     pub id: i64,
     pub goal: String,
@@ -51,6 +63,20 @@ pub struct TicketDetail {
     pub pause_status: Option<String>,
     #[serde(default)]
     pub attention: Option<String>,
+    #[serde(default)]
+    pub status: crate::StatusCode,
+    #[serde(default)]
+    pub unread: bool,
+    #[serde(default)]
+    pub snoozed_until: Option<f64>,
+    #[serde(default)]
+    pub settled_at: Option<f64>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub title_source: crate::TitleSource,
+    #[serde(default)]
+    pub needs_refinement: bool,
 }
 
 /// A job row with bounded body/result previews (`JOB_DETAILS`).

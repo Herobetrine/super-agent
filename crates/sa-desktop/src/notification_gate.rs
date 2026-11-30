@@ -5,6 +5,7 @@ use super::{
     read_completion_rows,
 };
 use crate::ops::Pending;
+use sa_store::{StatusCode, triage::TicketBadge};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -176,6 +177,7 @@ struct Snapshot {
     results: Vec<Ending>,
     /// Grace periods checked against a journal transaction started after the deadline.
     checked: Vec<(ResultKey, bool)>,
+    badges: Option<Vec<TicketBadge>>,
 }
 
 #[derive(Default)]
@@ -184,7 +186,9 @@ pub(crate) struct Gate {
     pending: PendingWatch,
     needs_you: HashSet<i64>,
     unread: HashSet<i64>,
+    snoozed: HashSet<i64>,
     displayed: HashMap<i64, i64>,
+    submitted_visit: Option<(i64, i64)>,
     last_result: HashMap<i64, ResultKey>,
     waiting: BTreeMap<i64, DueResult>,
 }
@@ -206,7 +210,11 @@ impl Gate {
     }
 
     pub(crate) fn view(&mut self, window: Window) {
-        if let Some(ticket) = window.viewed() {
+        let viewed = window.viewed();
+        if self.submitted_visit.map(|(ticket, _)| ticket) != viewed {
+            self.submitted_visit = None;
+        }
+        if let Some(ticket) = viewed {
             self.unread.remove(&ticket);
             self.waiting.remove(&ticket);
         }
@@ -219,12 +227,33 @@ impl Gate {
         }
     }
 
+    /// Call after the focused conversation has rendered the snapshot at `seq`.
+    #[allow(dead_code)]
+    pub(crate) fn record_visit(
+        &mut self,
+        window: Window,
+        seq: i64,
+        unread: bool,
+        submit: impl FnOnce(crate::host::Action) -> bool,
+    ) {
+        let Some(ticket) = window.viewed() else { return };
+        self.displayed(window, seq);
+        if self.submitted_visit.is_some_and(|(previous, seen)| {
+            previous == ticket && (!unread || seq <= seen)
+        }) {
+            return;
+        }
+        if submit(crate::host::Action::TicketVisited { ticket, seq }) {
+            self.submitted_visit = Some((ticket, seq));
+        }
+    }
+
     pub(crate) fn unread(&self, ticket: i64) -> bool {
         self.unread.contains(&ticket)
     }
 
     pub(crate) fn count(&self) -> usize {
-        self.needs_you.union(&self.unread).count()
+        self.needs_you.union(&self.unread).filter(|id| !self.snoozed.contains(id)).count()
     }
 
     fn due(&self, now: Instant) -> Vec<ResultKey> {
@@ -250,7 +279,22 @@ impl Gate {
         self.view(window);
         let mut deliveries = Vec::new();
         let baseline = self.cursor.is_none_or(|cursor| snapshot.head < cursor);
-        self.needs_you = snapshot.pending.iter().map(|row| row.ticket).collect();
+        let durable = snapshot.badges.is_some();
+        if let Some(badges) = snapshot.badges {
+            self.unread = badges.iter()
+                .filter(|row| row.unread_seq.is_some_and(|seq| self.displayed.get(&row.ticket).is_none_or(|&seen| seq > seen)))
+                .map(|row| row.ticket)
+                .collect();
+            self.snoozed = badges.iter().filter(|row| row.snoozed).map(|row| row.ticket).collect();
+            self.needs_you = badges.iter()
+                .filter(|row| matches!(row.status, StatusCode::Approval | StatusCode::Question))
+                .map(|row| row.ticket)
+                .collect();
+            self.view(window);
+        } else {
+            self.needs_you = snapshot.pending.iter().map(|row| row.ticket).collect();
+            self.snoozed.clear();
+        }
         if baseline {
             self.pending = PendingWatch::default();
         }
@@ -258,6 +302,7 @@ impl Gate {
             self.pending
                 .observe(&snapshot.pending)
                 .into_iter()
+                .filter(|notice| !self.snoozed.contains(&notice.ticket))
                 .filter_map(|notice| route(notice, window)),
         );
         if baseline {
@@ -268,7 +313,7 @@ impl Gate {
             self.waiting.clear();
         } else {
             for ending in snapshot.results {
-                self.record_result(ending, now, window);
+                self.record_result(ending, now, window, durable);
             }
             for (key, valid) in snapshot.checked {
                 if self
@@ -277,7 +322,7 @@ impl Gate {
                     .is_some_and(|result| result.key == key && now >= result.deadline)
                 {
                     self.waiting.remove(&key.ticket);
-                    if valid {
+                    if valid && !self.snoozed.contains(&key.ticket) {
                         deliveries.extend(route(
                             Notice {
                                 ticket: key.ticket,
@@ -294,7 +339,7 @@ impl Gate {
         deliveries
     }
 
-    fn record_result(&mut self, Ending { row, attempt }: Ending, now: Instant, window: Window) {
+    fn record_result(&mut self, Ending { row, attempt }: Ending, now: Instant, window: Window, durable: bool) {
         if self.cursor.is_some_and(|cursor| row.seq <= cursor) {
             return;
         }
@@ -314,7 +359,12 @@ impl Gate {
             .get(&key.ticket)
             .is_some_and(|&seq| row.seq <= seq);
         if !displayed && window.viewed() != Some(key.ticket) {
-            self.unread.insert(key.ticket);
+            if !durable {
+                self.unread.insert(key.ticket);
+            }
+            if self.snoozed.contains(&key.ticket) {
+                return;
+            }
             self.waiting.insert(
                 key.ticket,
                 DueResult {
@@ -455,6 +505,7 @@ fn read_snapshot(
     let tx = conn.transaction()?;
     let head = completion_head(&tx)?;
     let pending = super::read_pending(&tx)?;
+    let badges = sa_store::triage::read_badges(&tx)?;
     let rows = read_completion_rows(&tx, cursor, head)?;
     let mut results = Vec::with_capacity(rows.len());
     let mut checked = Vec::with_capacity(due.len());
@@ -487,6 +538,7 @@ fn read_snapshot(
         pending,
         results,
         checked,
+        badges,
     })
 }
 
@@ -579,6 +631,53 @@ mod tests {
         assert!(!gate.unread(3));
         assert!(gate.due(now + GRACE).is_empty());
         assert_eq!(gate.count(), 2);
+    }
+
+    #[test]
+    fn durable_baseline_uses_the_journal_and_ignores_already_displayed_sequences() {
+        let mut gate = Gate::default();
+        let now = Instant::now();
+        let other = window(false, None, Mode::Both);
+        let badge = TicketBadge {
+            ticket: 8,
+            status: StatusCode::FailedUnread,
+            unread_seq: Some(15),
+            snoozed: false,
+        };
+        assert!(gate.ingest(
+            Snapshot { head: 15, badges: Some(vec![badge]), ..Snapshot::default() },
+            now, other,
+        ).is_empty());
+        assert!(gate.unread(8));
+        let foreground = window(true, Some(8), Mode::Both);
+        gate.displayed(foreground, 15);
+        gate.ingest(
+            Snapshot { head: 15, badges: Some(vec![badge]), ..Snapshot::default() },
+            now, other,
+        );
+        assert!(!gate.unread(8));
+    }
+
+    #[test]
+    fn focused_render_submits_a_visit_once_then_at_new_unread_activity() {
+        let mut gate = Gate::default();
+        let focused = window(true, Some(8), Mode::Off);
+        let unfocused = window(false, Some(8), Mode::Off);
+        let mut visits = Vec::new();
+        let mut submit = |action| {
+            if let crate::host::Action::TicketVisited { ticket, seq } = action {
+                visits.push((ticket, seq));
+            }
+            true
+        };
+        gate.record_visit(unfocused, 3, true, &mut submit);
+        gate.record_visit(focused, 3, false, &mut submit);
+        gate.record_visit(focused, 4, false, &mut submit);
+        gate.record_visit(focused, 6, true, &mut submit);
+        gate.record_visit(focused, 6, true, &mut submit);
+        gate.view(unfocused);
+        gate.record_visit(focused, 6, false, &mut submit);
+        assert_eq!(visits, [(8, 3), (8, 6), (8, 6)]);
     }
 
     #[test]
