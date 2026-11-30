@@ -186,7 +186,6 @@ struct Git<'a> {
     cwd: &'a Path,
     deadline: Option<Instant>,
     index: Option<PathBuf>,
-    layout: Option<(&'a str, &'a str)>,
 }
 
 impl<'a> Git<'a> {
@@ -195,7 +194,6 @@ impl<'a> Git<'a> {
             cwd,
             deadline: Some(deadline),
             index: None,
-            layout: None,
         }
     }
 
@@ -204,7 +202,6 @@ impl<'a> Git<'a> {
             cwd,
             deadline: None,
             index: None,
-            layout: None,
         }
     }
 
@@ -218,17 +215,12 @@ impl<'a> Git<'a> {
         cap: usize,
         input: Option<fs::File>,
     ) -> Result<workspaces::CommandOutput> {
-        let mut flags = Vec::new();
-        if let Some((dir, tree)) = self.layout {
-            flags.extend([dir, tree]);
-        }
-        flags.extend_from_slice(args);
         let deadline = self
             .deadline
             .unwrap_or_else(|| Instant::now() + Duration::from_secs(60));
         workspaces::checkpoint_git(
             self.cwd,
-            &flags,
+            args,
             self.index.as_deref(),
             deadline,
             cap,
@@ -270,7 +262,6 @@ impl<'a> Git<'a> {
                 "--path-format=absolute",
                 "--show-toplevel",
                 "--git-common-dir",
-                "--absolute-git-dir",
                 "--show-object-format",
                 "--verify",
                 "-q",
@@ -287,7 +278,6 @@ impl<'a> Git<'a> {
         let mut lines = output.lines();
         let root = fs::canonicalize(lines.next().context("缺少 Git 根目录")?)?;
         let common = Path::new(lines.next().context("缺少 Git 目录")?);
-        let git_dir = lines.next().context("缺少工作树 Git 目录")?;
         // Git provides the empty tree even in a newly initialized object store.
         // Its object ID is the repository hash of the bytes "tree 0\0".
         let empty = match lines.next() {
@@ -321,68 +311,145 @@ impl<'a> Git<'a> {
         ensure!(!outside.starts_with(&root), "临时索引必须位于仓库外");
         let temp = tempfile::tempdir_in(outside)?;
         let cwd = fs::canonicalize(self.cwd)?;
-        let view = CaptureView::build(&root, &cwd, data, temp.path(), self.deadline)?;
-        let dir_arg = format!("--git-dir={git_dir}");
-        let tree_arg = format!(
-            "--work-tree={}",
-            crate::services::strip_verbatim(view.root.clone()).display()
-        );
-        let shadow = Git {
-            cwd: &view.scope,
-            index: None,
-            layout: Some((&dir_arg, &tree_arg)),
-            deadline: self.deadline,
-        };
         let git = Git {
             index: Some(temp.path().join("index")),
-            ..shadow
+            ..*self
         };
 
         git.bytes(&["read-tree", head.as_deref().unwrap_or("--empty")], 1024)?;
         // Seed ignored entries tracked only by the real index, including forced
         // adds and merge stages. add -A below takes their bytes from disk.
-        let tracked = shadow.seed_tracked(&git, &view, temp.path())?;
-        // A gitlink in HEAD hides its children from Git even after its .git
-        // marker disappears. Re-scan it as ordinary files in that case.
-        let cached = git.bytes(&["ls-files", "--stage", "-z", "--", "."], LIST_LIMIT)?;
-        let mut remove = Vec::new();
-        let mut indexed = BTreeSet::new();
+        let tracked = self.seed_ignored_tracked(&git, &root, &cwd, temp.path())?;
+        // Inspect the private index once: record tracked directories (and
+        // gitlinks) so the directory walk never prunes a directory that owns a
+        // tracked path, and reuse the same listing to strip excluded entries.
+        let cached = git.bytes(
+            &["ls-files", "--stage", "--full-name", "-z", "--", "."],
+            LIST_LIMIT,
+        )?;
+        let mut indexed_dirs = BTreeSet::new();
         for row in std::str::from_utf8(&cached)?.split_terminator('\0') {
-            let (header, path) = row.split_once('\t').context("无效 Git 索引路径")?;
-            indexed.insert(path_key(path));
-            if header.starts_with("160000 ") && !view.nested.contains(&path_key(path)) {
-                remove.extend_from_slice(path.as_bytes());
+            let (header, full_path) = row.split_once('\t').context("无效 Git 索引路径")?;
+            let rel = relative_to(&root, &cwd, full_path)?;
+            if header.starts_with("160000 ") {
+                indexed_dirs.insert(path_key(&rel));
+            }
+            if let Some(parent) = Path::new(&rel).parent() {
+                for ancestor in parent.ancestors() {
+                    if let Some(text) = ancestor.to_str().filter(|s| !s.is_empty()) {
+                        let key = path_key(&text.replace(std::path::MAIN_SEPARATOR, "/"));
+                        if !indexed_dirs.insert(key) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let view = CaptureView::scan(
+            &root,
+            &cwd,
+            data,
+            &git,
+            temp.path(),
+            &indexed_dirs,
+            self.deadline,
+        )?;
+        if !view.nested.is_empty() {
+            self.seed_nested_gitlinks(&git, &root, &cwd, &view.nested, &tracked, temp.path())?;
+        }
+        let excluded_non_nested: BTreeSet<String> = view
+            .excluded
+            .iter()
+            .map(|p| path_key(p))
+            .filter(|k| !view.nested.contains(k))
+            .collect();
+        // Remove any entry under an excluded path (reparse point or --data) and
+        // any former 160000 gitlink whose .git marker disappeared so Git sees
+        // its files without ever staging excluded trees.
+        let mut remove = Vec::new();
+        for row in std::str::from_utf8(&cached)?.split_terminator('\0') {
+            let (header, full_path) = row.split_once('\t').context("无效 Git 索引路径")?;
+            let rel = relative_to(&root, &cwd, full_path)?;
+            let norm = path_key(&rel);
+            let is_excluded = !excluded_non_nested.is_empty()
+                && Path::new(&norm)
+                    .ancestors()
+                    .filter_map(Path::to_str)
+                    .any(|p| excluded_non_nested.contains(p));
+            let flattened_gitlink =
+                header.starts_with("160000 ") && !view.nested.contains(&norm);
+            if is_excluded || flattened_gitlink {
+                remove.extend_from_slice(full_path.as_bytes());
                 remove.push(0);
             }
         }
         if !remove.is_empty() {
-            let list = temp.path().join("former-gitlinks");
+            let list = temp.path().join("remove-index");
             fs::write(&list, remove)?;
+            let from_root = Git {
+                cwd: &root,
+                index: git.index.clone(),
+                ..git
+            };
             ensure!(
-                git.input(
-                    &["update-index", "--force-remove", "-z", "--stdin"],
-                    1024,
-                    Some(fs::File::open(list)?)
-                )?
-                .ok,
-                "无法展开原子模块目录"
+                from_root
+                    .input(
+                        &["update-index", "--force-remove", "-z", "--stdin"],
+                        1024,
+                        Some(fs::File::open(list)?)
+                    )?
+                    .ok,
+                "无法清理检查点排除索引"
             );
         }
-        let mut hidden = view.materialize(&git, temp.path(), &indexed)?;
 
         // An empty attribute source prevents .gitattributes text/eol/encoding
         // and clean filters from converting the working bytes. .gitignore still applies.
-        git.bytes(
-            &[&format!("--attr-source={empty}"), "add", "-A", "--", "."],
-            1024,
-        )?;
+        let attr_arg = format!("--attr-source={empty}");
+        if view.excluded.is_empty() {
+            git.bytes(&[&attr_arg, "add", "-A", "--", "."], 1024)?;
+        } else {
+            let pathspecs = temp.path().join("pathspecs");
+            view.write_pathspecs(&pathspecs)?;
+            let pathspec_arg = format!(
+                "--pathspec-from-file={}",
+                crate::services::strip_verbatim(pathspecs).display()
+            );
+            git.bytes(
+                &[
+                    "--no-literal-pathspecs",
+                    &attr_arg,
+                    "add",
+                    "-A",
+                    &pathspec_arg,
+                    "--pathspec-file-nul",
+                ],
+                1024,
+            )?;
+        }
         // Everything still outside the staged snapshot is evidence of presence.
         // Omitting excludes here includes ignored files and empty directories;
         // --directory keeps whole untracked trees as a single prefix.
-        let ignored = git.bytes(
-            &["ls-files", "--others", "--directory", "-z", "--", "."],
-            LIST_LIMIT,
-        )?;
+        let ignored = if view.excluded.is_empty() {
+            git.bytes(
+                &["ls-files", "--others", "--directory", "-z", "--", "."],
+                LIST_LIMIT,
+            )?
+        } else {
+            let exclude_args = view.exclude_args()?;
+            let mut ls_args: Vec<&str> = vec![
+                "--no-literal-pathspecs",
+                "ls-files",
+                "--others",
+                "--directory",
+                "-z",
+                "--",
+                ".",
+            ];
+            ls_args.extend(exclude_args.iter().map(String::as_str));
+            git.bytes(&ls_args, LIST_LIMIT)?
+        };
+        let mut hidden = view.hidden;
         hidden.extend(
             std::str::from_utf8(&ignored)?
                 .split_terminator('\0')
@@ -393,21 +460,24 @@ impl<'a> Git<'a> {
             tracked,
             excluded: Some(view.excluded),
         };
+        let tree = git.id(&["write-tree"])?;
+        drop(view.guards);
         Ok(Snapshot {
-            tree: git.id(&["write-tree"])?,
+            tree,
             head,
             ignored,
             common: common.to_owned(),
         })
     }
 
-    fn seed_tracked(
+    fn seed_ignored_tracked(
         &self,
         private: &Git<'_>,
-        view: &CaptureView,
+        root: &Path,
+        cwd: &Path,
         temp: &Path,
     ) -> Result<BTreeSet<String>> {
-        let mut staged = self.bytes(
+        let staged = self.bytes(
             &[
                 "ls-files",
                 "--cached",
@@ -422,54 +492,79 @@ impl<'a> Git<'a> {
             LIST_LIMIT,
         )?;
         let mut tracked = BTreeSet::new();
-        let key = |path: &str| -> Result<String> {
-            let full = view.root.join(path);
-            let rel = full
-                .strip_prefix(&view.scope)?
-                .to_str()
-                .context("无效工作区路径")?;
-            Ok(path_key(&rel.replace(std::path::MAIN_SEPARATOR, "/")))
-        };
         for entry in std::str::from_utf8(&staged)?.split_terminator('\0') {
             let (_, path) = entry.split_once('\t').context("无效 Git 索引路径")?;
-            tracked.insert(key(path)?);
+            tracked.insert(path_key(&relative_to(root, cwd, path)?));
         }
-        if !view.nested.is_empty() {
-            // A newly staged embedded repository can have a trusted gitlink in
-            // the user's index before it reaches HEAD. Never resolve its own .git.
-            let index = self.bytes(
-                &["ls-files", "--stage", "--full-name", "-z", "--", "."],
-                LIST_LIMIT,
-            )?;
-            for row in std::str::from_utf8(&index)?.split_terminator('\0') {
-                let (header, path) = row.split_once('\t').context("无效 Git 索引路径")?;
-                if header.starts_with("160000 ") && header.ends_with(" 0") {
-                    let path = key(path)?;
-                    if view.nested.contains(&path) && !tracked.contains(&path) {
-                        staged.extend_from_slice(row.as_bytes());
-                        staged.push(0);
-                    }
+        if !staged.is_empty() {
+            import_index_info(private, root, temp, "tracked", &staged)?;
+        }
+        Ok(tracked)
+    }
+
+    fn seed_nested_gitlinks(
+        &self,
+        private: &Git<'_>,
+        root: &Path,
+        cwd: &Path,
+        nested: &BTreeSet<String>,
+        tracked: &BTreeSet<String>,
+        temp: &Path,
+    ) -> Result<()> {
+        // A newly staged embedded repository can have a trusted gitlink in
+        // the user's index before it reaches HEAD. Never resolve its own .git.
+        let index = self.bytes(
+            &["ls-files", "--stage", "--full-name", "-z", "--", "."],
+            LIST_LIMIT,
+        )?;
+        let mut staged = Vec::new();
+        for row in std::str::from_utf8(&index)?.split_terminator('\0') {
+            let (header, path) = row.split_once('\t').context("无效 Git 索引路径")?;
+            if header.starts_with("160000 ") && header.ends_with(" 0") {
+                let norm = path_key(&relative_to(root, cwd, path)?);
+                if nested.contains(&norm) && !tracked.contains(&norm) {
+                    staged.extend_from_slice(row.as_bytes());
+                    staged.push(0);
                 }
             }
         }
-        if staged.is_empty() {
-            return Ok(tracked);
+        if !staged.is_empty() {
+            import_index_info(private, root, temp, "nested-gitlinks", &staged)?;
         }
-        let entries = temp.join("tracked");
-        fs::write(&entries, staged)?;
-        let from_root = Git {
-            cwd: &view.root,
-            index: private.index.clone(),
-            ..*private
-        };
-        let import = from_root.input(
-            &["update-index", "-z", "--index-info"],
-            1024,
-            Some(fs::File::open(entries)?),
-        )?;
-        ensure!(import.ok, "无法读取已跟踪的忽略文件");
-        Ok(tracked)
+        Ok(())
     }
+}
+
+fn relative_to(root: &Path, cwd: &Path, full_path: &str) -> Result<String> {
+    let full = root.join(full_path);
+    let rel = full
+        .strip_prefix(cwd)?
+        .to_str()
+        .context("无效工作区路径")?;
+    Ok(rel.replace(std::path::MAIN_SEPARATOR, "/"))
+}
+
+fn import_index_info(
+    private: &Git<'_>,
+    root: &Path,
+    temp: &Path,
+    name: &str,
+    staged: &[u8],
+) -> Result<()> {
+    let entries = temp.join(name);
+    fs::write(&entries, staged)?;
+    let from_root = Git {
+        cwd: root,
+        index: private.index.clone(),
+        ..*private
+    };
+    let import = from_root.input(
+        &["update-index", "-z", "--index-info"],
+        1024,
+        Some(fs::File::open(entries)?),
+    )?;
+    ensure!(import.ok, "无法读取已跟踪的忽略文件");
+    Ok(())
 }
 
 fn object_id(bytes: &[u8]) -> Result<String> {

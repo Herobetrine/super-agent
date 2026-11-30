@@ -780,6 +780,7 @@ async fn engine_restore_refuses_a_hardlink_and_a_junction_after_preview() {
 async fn capture_budget_on_ten_thousand_files() {
     let f = Fx::new(script(|_| async { Ok("done".into()) }), t1_catalog());
     f.reserve_git_fixture().await;
+    git(&f.project, &["init", "-q"]);
     project_file(&f.project, ".gitignore", b"target/\n");
     fs::create_dir(f.project.join("target")).unwrap();
     let block = vec![0; 1024 * 1024];
@@ -793,6 +794,8 @@ async fn capture_budget_on_ten_thousand_files() {
             format!("line {i}\r\n").as_bytes(),
         );
     }
+    git(&f.project, &["-c", "core.autocrlf=false", "add", "."]);
+    git(&f.project, &["commit", "-qm", "base"]);
     let ticket = f.begin(f.params().profile("partial")).await;
     completed(&f, ticket).await;
     f.until(|| points(&f, ticket).len() == 2).await;
