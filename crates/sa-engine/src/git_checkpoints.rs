@@ -144,16 +144,34 @@ impl<'a> Git<'a> {
                 "--path-format=absolute",
                 "--show-toplevel",
                 "--git-common-dir",
+                "--show-object-format",
+                "--verify",
+                "-q",
+                "HEAD^{commit}",
             ],
             64 * 1024,
         )?;
-        if !repo.ok {
+        if !repo.ok && repo.output.is_empty() {
             return Err(Skip("当前目录不是 Git 工作树").into());
         }
+        // --verify -q returns 1 for an unborn HEAD, after printing the layout.
+        ensure!(repo.ok || repo.exit == Some(1), "Git HEAD 无法读取");
         let output = std::str::from_utf8(&repo.output)?;
         let mut lines = output.lines();
         let root = fs::canonicalize(lines.next().context("缺少 Git 根目录")?)?;
         let common = Path::new(lines.next().context("缺少 Git 目录")?);
+        // Git provides the empty tree even in a newly initialized object store.
+        // Its object ID is the repository hash of the bytes "tree 0\0".
+        let empty = match lines.next() {
+            Some("sha1") => "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+            Some("sha256") => "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321",
+            _ => bail!("无法确定 Git 对象格式"),
+        };
+        let head = if repo.ok {
+            Some(object_id(lines.next().context("缺少 Git HEAD")?.as_bytes())?)
+        } else {
+            None
+        };
         ensure!(lines.next().is_none(), "无法确定 Git 工作树路径");
         // info/attributes overrides even --attr-source. Fail closed instead of
         // storing converted bytes or running a repository-defined clean filter.
@@ -176,17 +194,9 @@ impl<'a> Git<'a> {
             index: Some(temp.path().join("index")),
             ..*self
         };
-        let head = git.run(&["rev-parse", "--verify", "-q", "HEAD^{commit}"], 128)?;
-        let head = if head.ok {
-            Some(object_id(&head.output)?)
-        } else {
-            ensure!(head.exit == Some(1), "Git HEAD 无法读取");
-            None
-        };
         git.bytes(&["read-tree", head.as_deref().unwrap_or("--empty")], 1024)?;
         // An empty attribute source prevents .gitattributes text/eol/encoding
         // and clean filters from converting the working bytes. .gitignore still applies.
-        let empty = git.id(&["mktree"])?;
         git.bytes(
             &[&format!("--attr-source={empty}"), "add", "-A", "--", "."],
             1024,
@@ -907,4 +917,28 @@ fn expected(git: &Git<'_>, path: &str, pair: &FilePair) -> Result<Entry> {
         return Err(RestoreError::Changed.into());
     }
     Ok(actual)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_preserves_raw_bytes_in_an_unborn_sha256_repository() -> Result<()> {
+        let project = tempfile::tempdir()?;
+        let git = Git::query(project.path());
+        git.bytes(&["init", "-q", "--object-format=sha256"], 1024)?;
+        fs::write(project.path().join(".gitattributes"), "*.txt text\n")?;
+        fs::write(project.path().join("a.txt"), b"line\r\n")?;
+
+        let (tree, head) = git.snapshot(project.path())?;
+        assert!(head.is_none());
+        assert_eq!(tree.len(), 64);
+        assert_eq!(
+            git.bytes(&["cat-file", "blob", &format!("{tree}:a.txt")], 1024)?,
+            b"line\r\n"
+        );
+        assert!(!project.path().join(".git/index").try_exists()?);
+        Ok(())
+    }
 }

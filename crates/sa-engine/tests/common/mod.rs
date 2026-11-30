@@ -333,11 +333,13 @@ pub fn quiet() -> EngineOptions {
 
 pub struct Fx {
     local: Value,
+    bus_enabled: bool,
     pub engine: Engine,
     pub dir: TempDir,
     pub project: PathBuf,
     pub data: PathBuf,
     pub shared: Arc<Shared>,
+    git_slot: tokio::sync::OnceCell<tokio::sync::SemaphorePermit<'static>>,
 }
 
 impl Fx {
@@ -359,24 +361,44 @@ impl Fx {
             calls: Mutex::new(vec![]),
             panics: Mutex::new(vec![]),
         });
+        let bus_enabled = opts.bus.is_some();
         let engine = Engine::open(&data, adapters_with_local(&shared, &catalog), opts).unwrap();
         Self {
             local: catalog,
+            bus_enabled,
             engine,
             dir,
             project,
             data,
             shared,
+            git_slot: Default::default(),
         }
+    }
+
+    /// Bound competing repositories before their timed admissions. All turns,
+    /// clients and restarts of this journal share the same permit.
+    pub async fn reserve_git_fixture(&self) {
+        static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+        self.git_slot
+            .get_or_init(|| async { SLOTS.acquire().await.unwrap() })
+            .await;
     }
 
     /// Close and reopen the same journal (a restart).
     pub async fn restart(&mut self, opts: EngineOptions) {
         self.engine.close().await;
+        // A real bus needs the fixture's data directory before it can bind.
+        self.bus_enabled = opts.bus.is_some();
+        if self.bus_enabled {
+            self.reserve_git_fixture().await;
+        }
         self.engine = Engine::open(&self.data, adapters_with_local(&self.shared, &self.local), opts).unwrap();
     }
 
     pub async fn create(&self, params: CreateParams) -> i64 {
+        if self.bus_enabled {
+            self.reserve_git_fixture().await;
+        }
         self.engine.create(params).await.unwrap()
     }
 

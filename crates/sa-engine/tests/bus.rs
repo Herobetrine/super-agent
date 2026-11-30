@@ -340,6 +340,7 @@ async fn advisor_turns_run_read_only_on_the_lead_route_or_the_chosen_one() {
         }),
         t1_catalog(),
     );
+    fx.reserve_git_fixture().await;
     let ticket = fx.begin(fx.params().profile("full")).await;
     fx.finish(ticket, "done").await;
     let root = fx.engine.root(ticket).unwrap()["id"].as_i64().unwrap();

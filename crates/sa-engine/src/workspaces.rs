@@ -262,7 +262,11 @@ pub(crate) fn checkpoint_git(
         "-c", "core.sparseCheckout=false", "-c", "core.attributesFile=", "-c", "core.safecrlf=false"];
     flags.extend_from_slice(args);
     let mut cmd = check_command(cwd, &git_argv(&flags))?;
-    if let Some(index) = index { cmd.env("GIT_INDEX_FILE", index); }
+    if let Some(index) = index {
+        // Keep the canonical path for containment checks. Git for Windows
+        // cannot create index.lock from a verbatim path in GIT_INDEX_FILE.
+        cmd.env("GIT_INDEX_FILE", crate::services::strip_verbatim(index.to_owned()));
+    }
     cmd.env("GIT_ATTR_NOSYSTEM", "1").env("GIT_OPTIONAL_LOCKS", "0");
     let (reader, writer) = std::io::pipe()?;
     cmd.stdout(writer).stderr(Stdio::null());
@@ -329,16 +333,18 @@ fn wait_command(cmd: &mut Command, timeout: Duration, cancel: Option<&dyn Fn() -
     let mut cancelled = false;
     let mut timed_out = false;
     let status = loop {
+        let remaining = timeout.saturating_sub(start.elapsed());
+        let interval = remaining.min(Duration::from_millis(20));
+        let status = child.wait_for_exit(interval).context(crate::operations::ProcessUnconfirmed)?;
         if cancel.is_some_and(|check| check()) {
             cancelled = true;
             break None;
         }
-        if let Some(status) = child.try_wait().context(crate::operations::ProcessUnconfirmed)? { break Some(status); }
+        if status.is_some() { break status; }
         if start.elapsed() >= timeout {
             timed_out = true;
             break None;
         }
-        std::thread::sleep(Duration::from_millis(20));
     };
     child.shutdown().context(crate::operations::ProcessUnconfirmed)?;
     Ok(CommandOutput {

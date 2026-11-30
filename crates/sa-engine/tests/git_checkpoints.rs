@@ -37,6 +37,7 @@ async fn writing_turn_captures_disk_bytes_and_preserves_staged_index_branch_and_
         }),
         t1_catalog(),
     );
+    f.reserve_git_fixture().await;
     project_file(&f.project, ".gitattributes", b"*.txt text\n");
     project_file(&f.project, ".gitignore", b"*.tmp\n");
     project_file(&f.project, "a.txt", b"original\r\n");
@@ -117,6 +118,7 @@ async fn readonly_turn_has_no_checkpoint_and_expired_capture_does_not_fail_a_wri
                 ..quiet()
             },
         );
+        f.reserve_git_fixture().await;
         let ticket = f.begin(f.params().profile(profile)).await;
         completed(&f, ticket).await;
         f.until(|| points(&f, ticket).len() == expected_rows).await;
@@ -148,6 +150,7 @@ async fn preview_follows_turn_boundaries_and_safe_restore_binds_to_preview() {
         }),
         t1_catalog(),
     );
+    f.reserve_git_fixture().await;
     project_file(&f.project, "edited", b"before");
     project_file(&f.project, "removed", b"bring back");
     let ticket = f.begin(f.params().profile("partial")).await;
@@ -262,6 +265,7 @@ async fn isolated_worktree_restores_only_authored_paths() {
         }),
         t1_catalog(),
     );
+    f.reserve_git_fixture().await;
     project_file(&f.project, "tracked", b"initial");
     let ticket = f.create(f.params().profile("full")).await;
     f.engine.set_isolated_writers(ticket, true).unwrap();
@@ -313,6 +317,7 @@ async fn failure_cancel_and_wall_deadline_capture_final_bytes_and_hold_writer_ex
                 ..quiet()
             },
         );
+        f.reserve_git_fixture().await;
         let ticket = f.begin(f.params().profile("partial")).await;
         f.until(|| entered.is_open()).await;
         if mode == "cancel" {
@@ -351,6 +356,7 @@ async fn reaching_the_retention_limit_deletes_only_the_oldest_refs() {
     use std::io::Write;
     use std::process::{Command, Stdio};
     let f = Fx::new(script(|_| async { Ok("done".into()) }), t1_catalog());
+    f.reserve_git_fixture().await;
     let ticket = f.create(f.params().profile("partial")).await;
     let job = f.engine.root(ticket).unwrap()["id"].as_i64().unwrap();
     let head = text(git(&f.project, &["rev-parse", "HEAD"]));
@@ -407,6 +413,7 @@ async fn engine_restore_refuses_a_hardlink_and_a_junction_after_preview() {
         }),
         t1_catalog(),
     );
+    f.reserve_git_fixture().await;
     fs::create_dir(f.project.join("nested")).unwrap();
     project_file(&f.project, "nested/file", b"checkpoint");
     let ticket = f.begin(f.params().profile("partial")).await;
@@ -445,6 +452,7 @@ async fn engine_restore_refuses_a_hardlink_and_a_junction_after_preview() {
 #[ignore = "performance fixture writes 10,000 tracked files and 128 MiB of ignored data"]
 async fn capture_budget_on_ten_thousand_files() {
     let f = Fx::new(script(|_| async { Ok("done".into()) }), t1_catalog());
+    f.reserve_git_fixture().await;
     project_file(&f.project, ".gitignore", b"target/\n");
     fs::create_dir(f.project.join("target")).unwrap();
     let block = vec![0; 1024 * 1024];
@@ -476,6 +484,7 @@ async fn capture_budget_on_ten_thousand_files() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn restart_settles_interrupted_publications_against_the_actual_refs() {
     let mut f = Fx::new(script(|_| async { Ok("done".into()) }), t1_catalog());
+    f.reserve_git_fixture().await;
     let ticket = f.begin(f.params().profile("partial")).await;
     completed(&f, ticket).await;
     let rows = points(&f, ticket);
@@ -513,6 +522,7 @@ async fn nested_project_paths_are_relative_to_the_turn_directory() {
         }),
         t1_catalog(),
     );
+    f.reserve_git_fixture().await;
     git(&f.project, &["init", "-q"]);
     fs::create_dir(f.project.join("sub")).unwrap();
     project_file(&f.project, "sub/a", b"before");
@@ -524,7 +534,16 @@ async fn nested_project_paths_are_relative_to_the_turn_directory() {
     params.cwd = f.project.join("sub");
     let ticket = f.begin(params).await;
     completed(&f, ticket).await;
-    let start = points(&f, ticket).remove(0);
+    let rows = points(&f, ticket);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    for (row, phase) in rows.iter().zip(["start", "end"]) {
+        assert_eq!(
+            (row.phase.as_str(), row.state.as_str()),
+            (phase, "captured"),
+            "{row:?}"
+        );
+    }
+    let start = &rows[0];
     let preview = f.engine.checkpoint_preview(start.id).unwrap();
     assert_eq!(
         preview
@@ -552,6 +571,7 @@ async fn five_second_deadline_kills_git_waiting_for_a_real_ref_lock() {
         script(|_| async { Ok("done despite capture timeout".into()) }),
         t1_catalog(),
     );
+    f.reserve_git_fixture().await;
     git(&f.project, &["init", "--ref-format=files", "-q"]);
     let ticket = f.create(f.params().profile("partial")).await;
     let job = f.engine.root(ticket).unwrap()["id"].as_i64().unwrap();
