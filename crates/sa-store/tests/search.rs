@@ -48,6 +48,57 @@ fn search_history_merges_path_and_title_matches_with_fts_without_duplicates() {
     assert_eq!(ids("udioCache"), [title_only.ticket]);
 }
 
+#[test]
+fn search_history_keeps_old_reply_hits_while_a_new_ticket_waits_for_indexing() {
+    let dir = tempfile::tempdir().unwrap();
+    drop(Store::open(dir.path()).unwrap());
+    let mut db = writer(dir.path());
+    let older = create_ticket(&db, ".", "Inspect the backend", "codex");
+    log(
+        &db,
+        older,
+        "reply",
+        &json!({"text":"Use the skylark sentinel"}),
+    );
+    index(&mut db, 500);
+    let read = Store::open_read_only(dir.path()).unwrap();
+    let found = || read.history("skylark").unwrap()[0].id;
+    assert_eq!(found(), older.ticket);
+    assert!(!search::needs_backfill(&db).unwrap());
+
+    // A ticket can get its metadata before its first event, while the
+    // watermark still covers all event history.
+    db.execute_batch(
+        "INSERT INTO tickets(goal,cwd,writes,lead,created) VALUES('Inspect new project','.',0,'codex',0);
+         INSERT INTO jobs(ticket,agent,body,writing,depth,state)
+            VALUES(last_insert_rowid(),'codex','new project',0,0,'queued');",
+    ).unwrap();
+    let progress = read.search_status().unwrap();
+    assert_eq!(progress.indexed_seq, progress.max_seq);
+    assert!(search::needs_backfill(&db).unwrap());
+    assert_eq!(found(), older.ticket);
+    assert!(read.search("project", 10).unwrap().is_empty());
+    assert_eq!(index(&mut db, 500).tickets, 1);
+    assert_eq!(read.search("project", 10).unwrap()[0].kind, "ticket");
+    assert_eq!(found(), older.ticket);
+}
+
+#[test]
+fn search_history_retains_goal_infix_when_fts_is_ready() {
+    let dir = tempfile::tempdir().unwrap();
+    drop(Store::open(dir.path()).unwrap());
+    let mut db = writer(dir.path());
+    let root = create_ticket(&db, ".", "Inspect MiddlewareCache behavior", "codex");
+    title::rename(&db, root.ticket, Some("Cache investigation")).unwrap();
+    index(&mut db, 500);
+    let read = Store::open_read_only(dir.path()).unwrap();
+    assert!(!search::needs_backfill(&db).unwrap());
+    assert!(read.search("wareCache", 10).unwrap().is_empty());
+    let rows = read.history("wareCache").unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, root.ticket);
+}
+
 fn index(db: &mut Connection, size: u32) -> search::Slice {
     let tx = db.transaction().unwrap();
     let slice = search::backfill_slice(&tx, size).unwrap();

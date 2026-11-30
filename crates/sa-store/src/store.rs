@@ -245,13 +245,14 @@ impl Store {
             " OR m.title LIKE ?1 ESCAPE '\\'"
         };
         let parameters = if let Some(ids) = fts {
-            // Preserve FTS rank, then fill remaining slots with path and
-            // title matches. Group before loading the full ticket projection.
+            // Preserve FTS rank, then fill remaining slots with substring
+            // matches. Group before loading the full ticket projection.
             let matches = format!(
                 "WITH matched AS (
                     SELECT value AS ticket,key AS rank FROM json_each(?2)
                     UNION ALL
-                    SELECT t.id,NULL FROM tickets t {} WHERE t.cwd LIKE ?1 ESCAPE '\\'{title_match}
+                    SELECT t.id,NULL FROM tickets t {}
+                    WHERE t.goal LIKE ?1 ESCAPE '\\' OR t.cwd LIKE ?1 ESCAPE '\\'{title_match}
                  ), ranked AS (
                     SELECT ticket,min(rank) AS rank FROM matched GROUP BY ticket
                     ORDER BY rank IS NULL,rank,ticket DESC LIMIT 150
@@ -303,7 +304,7 @@ impl Store {
     }
 
     pub fn search_status(&self) -> Result<SearchStatus> {
-        Ok(search::status(&self.conn)?.0)
+        Ok(search::status(&self.conn)?.progress)
     }
 
     /// `ProgressJournal.ensure(ticket, end)`: project every row up to `end`,

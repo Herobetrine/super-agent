@@ -280,4 +280,89 @@ mod tests {
         assert_eq!(settle()?, 1, "terminal root and no pending work");
         Ok(())
     }
+
+    #[test]
+    fn triage_waits_for_integration_confirmation_and_publication_on_both_paths()
+    -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let engine = Engine::open(dir.path(), vec![], EngineOptions::default())?;
+        let db = engine.db();
+        db.tx(|q| {
+            root(q, 1, "done", NOW - 604_800.0)?;
+            root(q, 2, "done", NOW)?;
+            q.conn().execute_batch(
+                "INSERT INTO integration_queue(job,ticket,turn,state,version,commands)
+                    VALUES(1,1,1,'awaiting_confirmation','fixture','[]'),
+                          (2,2,1,'awaiting_confirmation','fixture','[]');
+                 INSERT INTO scm_bindings(job,url) VALUES(2,'https://github.com/a/b/pull/1');
+                 INSERT INTO scm_observations(job,url,head,digest,summary,created)
+                    VALUES(2,'https://github.com/a/b/pull/1','head','digest','{\"state\":\"MERGED\"}',999999);",
+            )?;
+            Ok(())
+        })?;
+        let settle = || {
+            db.tx(|q| {
+                triage::maintain_slice(q.conn(), 0, 64, NOW)?;
+                q.int(
+                    "SELECT count(*) FROM ticket_triage WHERE settled_at IS NOT NULL",
+                    &[],
+                )
+            })
+        };
+        assert_eq!(settle()?, 0, "waiting for the operator");
+        for state in [
+            "queued",
+            "validating",
+            "repairing",
+            "confirmed",
+            "publishing",
+            "blocked",
+            "stale",
+        ] {
+            db.tx(|q| q.run("UPDATE integration_queue SET state=?", &[&state]))?;
+            assert_eq!(settle()?, 0, "{state} still needs work");
+        }
+        db.tx(|q| q.run("UPDATE integration_queue SET state='merged'", &[]))?;
+        assert_eq!(settle()?, 2);
+        let reasons = db.with(|q| {
+            q.all(
+                "SELECT settle_reason FROM ticket_triage ORDER BY ticket",
+                &[],
+            )
+        })?;
+        assert_eq!(reasons[0]["settle_reason"], "quiet_7d");
+        assert_eq!(reasons[1]["settle_reason"], "pr_merged");
+        Ok(())
+    }
+
+    #[test]
+    fn triage_draining_root_waits_for_children_then_shows_failure() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let engine = Engine::open(dir.path(), vec![], EngineOptions::default())?;
+        let db = engine.db();
+        db.tx(|q| {
+            root(q, 1, "draining", NOW)?;
+            q.conn().execute_batch(
+                "INSERT INTO jobs(id,ticket,parent,agent,body,writing,depth,state)
+                    VALUES(2,1,1,'codex','child',0,1,'running');",
+            )?;
+            q.wake()?;
+            Ok(())
+        })?;
+        let mut store = Store::open_read_only(dir.path())?;
+        assert_eq!(store.history("")?[0].status, StatusCode::WaitingBackground);
+        assert_eq!(
+            store.snapshot(1, 0)?.ticket.status,
+            StatusCode::WaitingBackground
+        );
+        db.tx(|q| {
+            q.run("UPDATE jobs SET state='done' WHERE id=2", &[])?;
+            q.wake()?;
+            Ok(())
+        })?;
+        let ticket = store.snapshot(1, 0)?.ticket;
+        assert!(ticket.unread);
+        assert_eq!(ticket.status, StatusCode::FailedUnread);
+        Ok(())
+    }
 }

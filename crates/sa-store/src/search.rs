@@ -54,42 +54,54 @@ pub(crate) fn init(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(SCHEMA)
 }
 
-pub(crate) fn status(conn: &Connection) -> rusqlite::Result<(SearchStatus, bool)> {
+pub(crate) struct BackfillStatus {
+    pub progress: SearchStatus,
+    history_ready: bool,
+    metadata_pending: bool,
+}
+
+pub(crate) fn status(conn: &Connection) -> rusqlite::Result<BackfillStatus> {
     let max_seq = "coalesce((SELECT max(seq) FROM events),0)";
     if !crate::triage::has_table(conn, "search_backfill")? {
         let max_seq = conn.query_row(&format!("SELECT {max_seq}"), [], |r| r.get(0))?;
-        return Ok((
-            SearchStatus {
+        return Ok(BackfillStatus {
+            progress: SearchStatus {
                 indexed_seq: 0,
                 max_seq,
             },
-            false,
-        ));
+            history_ready: false,
+            metadata_pending: false,
+        });
     }
     conn.query_row(
         &format!(
             "SELECT coalesce((SELECT next_seq-1 FROM search_backfill WHERE singleton=1),0),
             {max_seq},
             coalesce((SELECT next_ticket FROM search_backfill WHERE singleton=1),1)
-                >coalesce((SELECT max(id) FROM tickets),0),
+                <=coalesce((SELECT max(id) FROM tickets),0),
             coalesce((SELECT historical_end FROM search_backfill WHERE singleton=1),{max_seq})"
         ),
         [],
         |row| {
-            let status = SearchStatus {
+            let progress = SearchStatus {
                 indexed_seq: row.get(0)?,
                 max_seq: row.get(1)?,
             };
-            Ok((
-                status,
-                status.indexed_seq >= row.get::<_, i64>(3)? && row.get(2)?,
-            ))
+            Ok(BackfillStatus {
+                history_ready: progress.indexed_seq >= row.get::<_, i64>(3)?,
+                metadata_pending: row.get(2)?,
+                progress,
+            })
         },
     )
 }
 
 pub fn needs_backfill(conn: &Connection) -> rusqlite::Result<bool> {
-    status(conn).map(|(status, ready)| !ready || status.indexed_seq < status.max_seq)
+    status(conn).map(|status| {
+        !status.history_ready
+            || status.metadata_pending
+            || status.progress.indexed_seq < status.progress.max_seq
+    })
 }
 
 /// Index one ordered slice inside the caller's immediate transaction. Each
@@ -448,7 +460,7 @@ pub(crate) fn matching_tickets(
     query: &str,
 ) -> rusqlite::Result<Option<Vec<i64>>> {
     let terms = query_terms(query);
-    if terms.is_empty() || !status(conn)?.1 {
+    if terms.is_empty() || !status(conn)?.history_ready {
         return Ok(None);
     }
     let mut stmt = conn.prepare_cached(

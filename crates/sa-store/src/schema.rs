@@ -90,5 +90,6 @@ pub const TICKET_META: &str = "CREATE TABLE IF NOT EXISTS studio_ticket_meta(
 /// Additive engine schema. Initial indexing and maintenance run in the scheduler.
 pub fn init_triage(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
     conn.execute_batch(crate::triage::SCHEMA)?;
+    crate::triage::init_badge_changes(conn)?;
     crate::search::init(conn)
 }

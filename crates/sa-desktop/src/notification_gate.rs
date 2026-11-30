@@ -189,6 +189,10 @@ enum BadgeUpdate {
     Legacy,
     Unchanged,
     Projected(Vec<TicketBadge>),
+    Updated {
+        tickets: BTreeSet<i64>,
+        rows: Vec<TicketBadge>,
+    },
 }
 
 struct VisitWrite {
@@ -348,6 +352,21 @@ impl Gate {
             - self.snoozed.iter().filter(|id| self.needs_you.contains(id) || self.unread.contains(id)).count()
     }
 
+    fn apply_badge(&mut self, row: TicketBadge) {
+        if let Some(seq) = row.unread_seq {
+            self.durable_unread
+                .get_or_insert_with(HashMap::new)
+                .insert(row.ticket, seq);
+        }
+        if row.snoozed_until.is_some() {
+            self.snoozed.insert(row.ticket);
+        }
+        if matches!(row.status, StatusCode::Approval | StatusCode::Question) {
+            self.needs_you.insert(row.ticket);
+        }
+        self.sync_unread(row.ticket);
+    }
+
     fn due(&self, now: Instant) -> Vec<ResultKey> {
         self.waiting
             .values()
@@ -379,16 +398,25 @@ impl Gate {
         }
         match snapshot.badges {
             BadgeUpdate::Projected(badges) => {
-                self.unread = badges.iter().filter(|row| row.unread_seq.is_some_and(|seq| {
-                    self.is_durable_unread(row.ticket, seq)
-                })).map(|row| row.ticket).collect();
-                self.durable_unread = Some(badges.iter()
-                    .filter_map(|row| row.unread_seq.map(|seq| (row.ticket, seq))).collect());
-                self.snoozed = badges.iter().filter(|row| row.snoozed_until.is_some())
-                    .map(|row| row.ticket).collect();
-                self.needs_you = badges.iter()
-                    .filter(|row| matches!(row.status, StatusCode::Approval | StatusCode::Question))
-                    .map(|row| row.ticket).collect();
+                self.durable_unread = Some(HashMap::new());
+                self.unread.clear();
+                self.snoozed.clear();
+                self.needs_you.clear();
+                for row in badges {
+                    self.apply_badge(row);
+                }
+            }
+            BadgeUpdate::Updated { tickets, rows } => {
+                let stored = self.durable_unread.get_or_insert_with(HashMap::new);
+                for ticket in &tickets {
+                    stored.remove(ticket);
+                    self.unread.remove(ticket);
+                    self.snoozed.remove(ticket);
+                    self.needs_you.remove(ticket);
+                }
+                for row in rows {
+                    self.apply_badge(row);
+                }
             }
             BadgeUpdate::Legacy => {
                 if self.durable_unread.take().is_some() {
@@ -603,8 +631,98 @@ impl Watch {
 #[derive(Default)]
 struct JournalReader {
     connection: Option<(PathBuf, rusqlite::Connection)>,
-    badge_version: Option<i64>,
-    next_snooze: Option<f64>,
+    badges: BadgeCursor,
+}
+
+#[derive(Default)]
+struct BadgeCursor {
+    version: Option<i64>,
+    head: Option<i64>,
+    revision: Option<i64>,
+    connecting: BTreeSet<i64>,
+    snoozes: HashMap<i64, f64>,
+    pending: HashSet<(i64, NoticeKind)>,
+}
+
+impl BadgeCursor {
+    fn project(
+        &self,
+        conn: &rusqlite::Connection,
+        head: i64,
+        version: i64,
+        pending: &HashSet<(i64, NoticeKind)>,
+        at: f64,
+    ) -> anyhow::Result<(BadgeUpdate, Option<i64>)> {
+        let changed = self.version != Some(version) || self.head != Some(head);
+        let revision = if changed {
+            sa_store::triage::badge_revision(conn)?
+        } else {
+            self.revision
+        };
+        if self.head.is_none_or(|previous| head < previous)
+            || (changed && (self.revision.is_none() || revision < self.revision))
+        {
+            let rows = sa_store::triage::read_badges(conn, at, None)?;
+            return Ok((rows.map_or(BadgeUpdate::Legacy, BadgeUpdate::Projected), revision));
+        }
+        let mut tickets: BTreeSet<i64> = self.snoozes
+            .iter()
+            .filter_map(|(&ticket, &until)| (until <= at).then_some(ticket))
+            .collect();
+        tickets.extend(
+            self.pending.symmetric_difference(pending).map(|&(ticket, _)| ticket),
+        );
+        if changed
+            && let (Some(previous_head), Some(previous_revision)) = (self.head, self.revision)
+        {
+            tickets.extend(sa_store::triage::changed_badge_tickets(
+                conn, previous_head, head, previous_revision, &self.connecting,
+            )?);
+        }
+        if tickets.is_empty() {
+            return Ok((BadgeUpdate::Unchanged, revision));
+        }
+        let rows = sa_store::triage::read_badges(conn, at, Some(&tickets))?;
+        let update = rows.map_or(BadgeUpdate::Legacy, |rows| BadgeUpdate::Updated { tickets, rows });
+        Ok((update, revision))
+    }
+
+    fn accept(
+        &mut self,
+        version: i64,
+        head: i64,
+        revision: Option<i64>,
+        pending: HashSet<(i64, NoticeKind)>,
+        update: &BadgeUpdate,
+    ) {
+        self.version = Some(version);
+        self.head = Some(head);
+        self.revision = revision;
+        self.pending = pending;
+        if matches!(update, BadgeUpdate::Legacy | BadgeUpdate::Projected(_)) {
+            self.connecting.clear();
+            self.snoozes.clear();
+        }
+        let rows = match update {
+            BadgeUpdate::Projected(rows) => rows,
+            BadgeUpdate::Updated { tickets, rows } => {
+                for ticket in tickets {
+                    self.connecting.remove(ticket);
+                    self.snoozes.remove(ticket);
+                }
+                rows
+            }
+            BadgeUpdate::Legacy | BadgeUpdate::Unchanged => return,
+        };
+        for row in rows {
+            if row.status == StatusCode::Connecting {
+                self.connecting.insert(row.ticket);
+            }
+            if let Some(until) = row.snoozed_until {
+                self.snoozes.insert(row.ticket, until);
+            }
+        }
+    }
 }
 
 impl JournalReader {
@@ -617,25 +735,13 @@ impl JournalReader {
     ) -> anyhow::Result<Snapshot> {
         if self.connection.as_ref().is_none_or(|(opened, _)| opened != path) {
             self.connection = Some((path.to_owned(), open_journal(path)?));
-            self.badge_version = None;
-            self.next_snooze = None;
+            self.badges = BadgeCursor::default();
         }
         let (_, conn) = self.connection.as_ref().expect("journal is open");
         // Read the version before starting the snapshot. A commit racing with
         // this read can cause one extra projection, never an undetected change.
         let version: i64 = conn.query_row("PRAGMA data_version", [], |row| row.get(0))?;
-        let project = self.badge_version != Some(version)
-            || self.next_snooze.is_some_and(|until| until <= at);
-        let snapshot = read_snapshot_on(conn, cursor, due, project, at)?;
-        if project {
-            self.badge_version = Some(version);
-            self.next_snooze = match &snapshot.badges {
-                BadgeUpdate::Projected(badges) => badges.iter().filter_map(|row| row.snoozed_until)
-                    .min_by(f64::total_cmp),
-                _ => None,
-            };
-        }
-        Ok(snapshot)
+        read_snapshot_on(conn, cursor, due, version, &mut self.badges, at)
     }
 }
 
@@ -652,19 +758,15 @@ fn read_snapshot_on(
     conn: &rusqlite::Connection,
     cursor: Option<i64>,
     due: Vec<ResultKey>,
-    project: bool,
+    version: i64,
+    cache: &mut BadgeCursor,
     at: f64,
 ) -> anyhow::Result<Snapshot> {
     let tx = conn.unchecked_transaction()?;
     let head = completion_head(&tx)?;
     let pending = super::read_pending(&tx)?;
-    let badges = if project {
-        sa_store::triage::read_badges(&tx, at).map(|badges| {
-            badges.map_or(BadgeUpdate::Legacy, BadgeUpdate::Projected)
-        })?
-    } else {
-        BadgeUpdate::Unchanged
-    };
+    let pending_kinds = pending.iter().map(|row| (row.ticket, row.kind)).collect();
+    let (badges, revision) = cache.project(&tx, head, version, &pending_kinds, at)?;
     let rows = read_completion_rows(&tx, cursor, head)?;
     let mut results = Vec::with_capacity(rows.len());
     let mut checked = Vec::with_capacity(due.len());
@@ -693,6 +795,7 @@ fn read_snapshot_on(
         }
     }
     tx.commit()?;
+    cache.accept(version, head, revision, pending_kinds, &badges);
     Ok(Snapshot {
         head,
         pending,
@@ -932,11 +1035,77 @@ mod tests {
         assert!(matches!(reader.read(&path, Some(0), vec![], 101.0).unwrap().badges, BadgeUpdate::Unchanged));
         sa_store::triage::snooze(&writer, 1, Some(104.0), 101.0).unwrap();
         assert!(matches!(reader.read(&path, Some(0), vec![], 102.0).unwrap().badges,
-            BadgeUpdate::Projected(rows) if rows[0].snoozed_until == Some(104.0)));
+            BadgeUpdate::Updated { tickets, rows } if tickets == BTreeSet::from([1]) && rows[0].snoozed_until == Some(104.0)));
         assert!(matches!(reader.read(&path, Some(0), vec![], 103.0).unwrap().badges, BadgeUpdate::Unchanged));
         assert!(matches!(reader.read(&path, Some(0), vec![], 104.0).unwrap().badges,
-            BadgeUpdate::Projected(rows) if rows[0].snoozed_until.is_none()));
+            BadgeUpdate::Updated { tickets, rows } if tickets == BTreeSet::from([1]) && rows[0].snoozed_until.is_none()));
         assert!(matches!(reader.read(&path, Some(0), vec![], 105.0).unwrap().badges, BadgeUpdate::Unchanged));
+    }
+
+    #[test]
+    fn streaming_badges_project_only_first_native_or_other_changed_tickets() {
+        let data = tempfile::tempdir().unwrap();
+        drop(sa_store::Store::open(data.path()).unwrap());
+        let path = data.path().join(sa_store::DB_FILE);
+        let writer = Connection::open(&path).unwrap();
+        writer.execute_batch(
+            "INSERT INTO tickets(id,goal,cwd,writes,lead,created)
+               VALUES(1,'Historic unread','.',0,'codex',0),(2,'Historic read','.',0,'codex',0),
+                     (3,'Streaming root','.',0,'codex',0);
+             INSERT INTO jobs(id,ticket,parent,agent,body,writing,depth,state)
+               VALUES(1,1,NULL,'codex','root',0,0,'done'),(2,2,NULL,'codex','root',0,0,'done'),
+                     (3,3,NULL,'codex','root',0,0,'running'),(4,3,3,'codex','child',0,1,'running');
+             INSERT INTO events(ts,ticket,job,turn,kind,payload,sha256)
+               VALUES(1,1,1,1,'done','{}',''),(1,3,3,1,'turn.admitted','{}','');",
+        ).unwrap();
+        let mut reader = JournalReader::default();
+        let mut gate = Gate::default();
+        let window = window(false, None, Mode::Off);
+        let now = Instant::now();
+        let baseline = reader.read(&path, None, vec![], 100.0).unwrap();
+        assert!(matches!(&baseline.badges, BadgeUpdate::Projected(rows)
+            if rows.len() == 3 && rows.iter().any(|row| row.ticket == 3 && row.status == StatusCode::Connecting)));
+        gate.ingest(baseline, now, window);
+        assert!(gate.unread(1));
+
+        let mut poll = || reader.read(&path, None, vec![], 101.0).unwrap();
+        writer.execute_batch(
+            "INSERT INTO events(ts,ticket,job,turn,kind,payload,sha256)
+               VALUES(2,3,4,1,'native','{}',''),(2,3,3,1,'delta','{}','');",
+        ).unwrap();
+        assert!(matches!(poll().badges, BadgeUpdate::Unchanged));
+
+        writer.execute(
+            "INSERT INTO events(ts,ticket,job,turn,kind,payload,sha256) VALUES(2,3,3,1,'native','{}','')",
+            [],
+        ).unwrap();
+        let first = poll();
+        assert!(matches!(&first.badges, BadgeUpdate::Updated { tickets, rows }
+            if *tickets == BTreeSet::from([3]) && rows.len() == 1 && rows[0].status == StatusCode::Running));
+        gate.ingest(first, now, window);
+        assert!(gate.unread(1), "an unrelated cached badge is preserved");
+
+        for _ in 0..2 {
+            writer.execute_batch(
+                "INSERT INTO events(ts,ticket,job,turn,kind,payload,sha256)
+                   VALUES(2,3,3,1,'native','{}',''),(2,3,3,1,'delta','{}','');",
+            ).unwrap();
+            assert!(matches!(poll().badges, BadgeUpdate::Unchanged));
+        }
+
+        // State and visit writes can change badges without adding any event.
+        writer.execute("UPDATE jobs SET state='waiting' WHERE id=3", []).unwrap();
+        assert!(matches!(poll().badges, BadgeUpdate::Updated { tickets, rows }
+            if tickets == BTreeSet::from([3]) && rows[0].status == StatusCode::WaitingBackground));
+        sa_store::triage::visit(&writer, 1, 1, 102.0).unwrap();
+        let visited = poll();
+        assert!(matches!(&visited.badges, BadgeUpdate::Updated { tickets, rows }
+            if *tickets == BTreeSet::from([1]) && rows[0].unread_seq.is_none()));
+        gate.ingest(visited, now, window);
+        assert!(!gate.unread(1));
+        writer.execute("UPDATE ticket_triage SET settled_at=103 WHERE ticket=1", []).unwrap();
+        assert!(matches!(poll().badges, BadgeUpdate::Updated { tickets, rows }
+            if tickets == BTreeSet::from([1]) && rows.len() == 1));
     }
 
     #[test]

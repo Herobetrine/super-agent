@@ -3,6 +3,7 @@
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, Row, params};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 pub const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS ticket_triage(
@@ -14,6 +15,50 @@ CREATE TABLE IF NOT EXISTS ticket_triage_clock(
     ticket INTEGER PRIMARY KEY REFERENCES tickets,
     snoozed_seq INTEGER, settled_seq INTEGER, consumed_merge INTEGER
 );";
+
+pub(crate) fn init_badge_changes(conn: &Connection) -> rusqlite::Result<()> {
+    // Keep one revision per ticket. Streaming events use their existing
+    // journal sequence, so no trigger runs on the event write path.
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS ticket_badge_changes(ticket INTEGER PRIMARY KEY, revision INTEGER NOT NULL);
+         CREATE INDEX IF NOT EXISTS ticket_badge_revision ON ticket_badge_changes(revision);",
+    )?;
+    for (table, columns, changed) in [
+        (
+            "jobs",
+            "state,turn",
+            "OLD.state IS NOT NEW.state OR OLD.turn IS NOT NEW.turn",
+        ),
+        (
+            "ticket_triage",
+            "last_visited_seq,snoozed_until,settled_at,settle_reason",
+            "OLD.last_visited_seq IS NOT NEW.last_visited_seq OR OLD.snoozed_until IS NOT NEW.snoozed_until
+             OR OLD.settled_at IS NOT NEW.settled_at OR OLD.settle_reason IS NOT NEW.settle_reason",
+        ),
+        (
+            "ticket_triage_clock",
+            "snoozed_seq,settled_seq",
+            "OLD.snoozed_seq IS NOT NEW.snoozed_seq OR OLD.settled_seq IS NOT NEW.settled_seq",
+        ),
+    ] {
+        let update = format!("UPDATE OF {columns} ON {table} WHEN {changed}");
+        for (suffix, operation, row) in [
+            ("insert", format!("INSERT ON {table}"), "NEW"),
+            ("update", update, "NEW"),
+            ("delete", format!("DELETE ON {table}"), "OLD"),
+        ] {
+            conn.execute_batch(&format!(
+                "CREATE TRIGGER IF NOT EXISTS badge_{table}_{suffix} AFTER {operation}
+                 BEGIN
+                    INSERT INTO ticket_badge_changes(ticket,revision)
+                    VALUES({row}.ticket,(SELECT coalesce(max(revision),0)+1 FROM ticket_badge_changes))
+                    ON CONFLICT(ticket) DO UPDATE SET revision=excluded.revision;
+                 END;"
+            ))?;
+        }
+    }
+    Ok(())
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -208,7 +253,8 @@ impl ReadSql {
                 AND r.delivered_turn IS NULL AND r.disposed IS NULL)",
             );
         }
-        let waiting_children = format!("j.state='waiting' AND ({waiting_children})");
+        let waiting_children =
+            format!("j.state='draining' OR (j.state='waiting' AND ({waiting_children}))");
         let (snooze, settle, joins) = if durable {
             let wake = snooze_wake();
             (
@@ -269,16 +315,30 @@ pub struct TicketBadge {
 }
 
 /// `None` indicates a journal opened before durable triage was installed.
-pub fn read_badges(conn: &Connection, at: f64) -> rusqlite::Result<Option<Vec<TicketBadge>>> {
+/// A supplied ticket set is projected through ticket and root-job lookups.
+pub fn read_badges(
+    conn: &Connection,
+    at: f64,
+    tickets: Option<&BTreeSet<i64>>,
+) -> rusqlite::Result<Option<Vec<TicketBadge>>> {
     if !has_table(conn, "ticket_triage")? {
         return Ok(None);
     }
     let read = ReadSql::with_clock(conn, "?1")?;
+    let ids = tickets.map(|tickets| serde_json::json!(tickets).to_string());
+    let (from, parameters): (_, &[&dyn rusqlite::ToSql]) = if let Some(ids) = &ids {
+        (
+            "json_each(?2) ids CROSS JOIN tickets t ON t.id=ids.value",
+            &[&at, ids],
+        )
+    } else {
+        ("tickets t", &[&at])
+    };
     let mut stmt = conn.prepare_cached(&format!(
-        "SELECT t.id,j.state,{} FROM tickets t JOIN jobs j ON j.ticket=t.id AND j.parent IS NULL {}",
+        "SELECT t.id,j.state,{} FROM {from} JOIN jobs j ON j.ticket=t.id AND j.parent IS NULL {}",
         read.columns, read.joins
     ))?;
-    stmt.query_map([at], |row| {
+    stmt.query_map(parameters, |row| {
         let state: String = row.get(1)?;
         let triage = ReadSql::project(row, 2, &state)?;
         Ok(TicketBadge {
@@ -290,6 +350,54 @@ pub fn read_badges(conn: &Connection, at: f64) -> rusqlite::Result<Option<Vec<Ti
     })?
     .collect::<rusqlite::Result<Vec<_>>>()
     .map(Some)
+}
+
+pub fn badge_revision(conn: &Connection) -> rusqlite::Result<Option<i64>> {
+    if !has_table(conn, "ticket_badge_changes")? {
+        return Ok(None);
+    }
+    conn.query_row(
+        "SELECT coalesce(max(revision),0) FROM ticket_badge_changes",
+        [],
+        |row| row.get(0),
+    )
+    .map(Some)
+}
+
+pub fn changed_badge_tickets(
+    conn: &Connection,
+    previous_head: i64,
+    head: i64,
+    previous_revision: i64,
+    connecting: &BTreeSet<i64>,
+) -> rusqlite::Result<BTreeSet<i64>> {
+    let mut changed = conn
+        .prepare_cached("SELECT ticket FROM ticket_badge_changes WHERE revision>?1")?
+        .query_map([previous_revision], |row| row.get(0))?
+        .collect::<rusqlite::Result<BTreeSet<i64>>>()?;
+    if previous_head < head {
+        let mut events = conn.prepare_cached(
+            "SELECT DISTINCT ticket FROM events WHERE seq>?1 AND seq<=?2 AND kind NOT IN ('native','delta')",
+        )?;
+        for ticket in events.query_map([previous_head, head], |row| row.get(0))? {
+            changed.insert(ticket?);
+        }
+        if !connecting.is_empty() {
+            let mut first_frames = conn.prepare_cached(
+                "SELECT j.ticket FROM json_each(?1) ids
+                 CROSS JOIN jobs j ON j.ticket=ids.value AND j.parent IS NULL
+                 WHERE EXISTS(SELECT 1 FROM events e WHERE e.ticket=j.ticket AND e.kind='native'
+                     AND e.seq>?2 AND e.seq<=?3 AND e.job=j.id AND e.turn=j.turn)",
+            )?;
+            let ids = serde_json::json!(connecting).to_string();
+            for ticket in
+                first_frames.query_map(params![ids, previous_head, head], |row| row.get(0))?
+            {
+                changed.insert(ticket?);
+            }
+        }
+    }
+    Ok(changed)
 }
 
 fn ensure_ticket(conn: &Connection, ticket: i64) -> Result<()> {
@@ -375,7 +483,9 @@ pub fn maintain_slice(conn: &Connection, after: i64, limit: u32, now: f64) -> Re
                 AND NOT EXISTS(SELECT 1 FROM jobs owner JOIN bus_waits w ON w.owner=owner.id
                     WHERE owner.ticket=t.id AND w.delivered_turn IS NULL)
                 AND NOT EXISTS(SELECT 1 FROM jobs owner JOIN bus_observations o ON o.owner=owner.id
-                    WHERE owner.ticket=t.id AND o.committed IS NULL),
+                    WHERE owner.ticket=t.id AND o.committed IS NULL)
+                AND NOT EXISTS(SELECT 1 FROM jobs owner JOIN integration_queue i ON i.job=owner.id
+                    WHERE owner.ticket=t.id AND i.state NOT IN ('merged','cancelled')),
             j.state IN ('done','partial') AND coalesce((SELECT ts FROM events WHERE seq=?2),t.created)<=?3-604800,
             (SELECT max(o.id) FROM jobs k
              JOIN scm_bindings b ON b.job=k.id
