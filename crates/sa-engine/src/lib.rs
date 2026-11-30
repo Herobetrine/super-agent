@@ -48,6 +48,7 @@ pub mod workspaces;
 mod verification;
 pub mod stuck;
 pub mod trials;
+mod triage;
 
 pub use activity::{ActivityPhase, BadgeTone, JobActivity, RetryInfo};
 pub use engine::{CancelJobError, CreateParams, Engine, EngineOptions};

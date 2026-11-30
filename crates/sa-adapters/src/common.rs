@@ -331,6 +331,92 @@ pub async fn get_json_with(
     limit: u64,
     cancel: &CancellationToken,
 ) -> Result<Value> {
+    Ok(get_catalog_json(url, headers, timeout, limit, cancel)
+        .await?
+        .1)
+}
+
+/// A transport failure with a fixed, credential-free classification.
+#[derive(Debug)]
+pub(crate) struct CatalogTransportError {
+    pub status: Option<u16>,
+    pub timeout: bool,
+    pub network_error: Option<&'static str>,
+    message: String,
+}
+
+impl std::fmt::Display for CatalogTransportError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for CatalogTransportError {}
+
+impl CatalogTransportError {
+    fn from_ureq(error: ureq::Error, status: Option<u16>, limit: u64) -> anyhow::Error {
+        let (message, timeout, network_error) = match error {
+            ureq::Error::Timeout(_) => ("目录请求超时".into(), true, None),
+            ureq::Error::BodyStalled => ("目录响应无效".into(), true, None),
+            ureq::Error::Io(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+                ("目录请求超时".into(), true, None)
+            }
+            ureq::Error::HostNotFound => ("目录请求失败".into(), false, Some("dns")),
+            ureq::Error::ConnectionFailed => ("目录请求失败".into(), false, Some("connection")),
+            ureq::Error::Io(_) => (
+                if status.is_some() {
+                    "目录响应无效"
+                } else {
+                    "目录请求失败"
+                }
+                .into(),
+                false,
+                Some("io"),
+            ),
+            ureq::Error::Tls(_) | ureq::Error::Rustls(_) => {
+                ("目录 TLS 握手失败".into(), false, Some("tls"))
+            }
+            ureq::Error::BodyExceedsLimit(_) => {
+                (format!("目录超过 {} KiB", limit / 1024), false, None)
+            }
+            _ => (
+                if status.is_some() {
+                    "目录响应无效"
+                } else {
+                    "目录请求失败"
+                }
+                .into(),
+                false,
+                None,
+            ),
+        };
+        Self {
+            status,
+            timeout,
+            network_error,
+            message,
+        }
+        .into()
+    }
+
+    fn response(status: u16, message: String) -> anyhow::Error {
+        Self {
+            status: Some(status),
+            timeout: false,
+            network_error: None,
+            message,
+        }
+        .into()
+    }
+}
+
+pub(crate) async fn get_catalog_json(
+    url: &str,
+    headers: &[(String, String)],
+    timeout: Duration,
+    limit: u64,
+    cancel: &CancellationToken,
+) -> Result<(u16, Value)> {
     let u = Url::parse(url).map_err(|_| anyhow!("无效的目录地址"))?;
     let host = u.host_str().unwrap_or_default().to_string();
     let scheme_ok = u.scheme() == "https" || (u.scheme() == "http" && local_host(&host));
@@ -349,17 +435,12 @@ pub async fn get_json_with(
         for (k, v) in &headers {
             req = req.header(k.as_str(), v.as_str());
         }
-        // ureq errors may echo the URL but never request headers.
         let resp = req
             .config()
             .timeout_global(Some(timeout))
             .build()
             .call()
-            .map_err(|e| match e {
-                ureq::Error::Timeout(_) => anyhow!("目录请求超时"),
-                ureq::Error::Tls(_) | ureq::Error::Rustls(_) => anyhow!("目录 TLS 握手失败"),
-                _ => anyhow!("目录请求失败"),
-            })?;
+            .map_err(|error| CatalogTransportError::from_ureq(error, None, limit))?;
         let status = resp.status().as_u16();
         if !(200..300).contains(&status) {
             return Ok((status, vec![]));
@@ -369,11 +450,7 @@ pub async fn get_json_with(
             .with_config()
             .limit(limit)
             .read_to_vec()
-            .map_err(|e| match e {
-                ureq::Error::BodyExceedsLimit(_) => anyhow!("目录超过 {} KiB", limit / 1024),
-                ureq::Error::Timeout(_) => anyhow!("目录请求超时"),
-                _ => anyhow!("目录响应无效"),
-            })?;
+            .map_err(|error| CatalogTransportError::from_ureq(error, Some(status), limit))?;
         Ok((status, body))
     });
     let (status, body) = tokio::select! {
@@ -381,10 +458,16 @@ pub async fn get_json_with(
         () = cancel.cancelled() => bail!("已取消"),
     };
     if !(200..300).contains(&status) {
-        bail!("目录 HTTP {status}");
+        return Err(CatalogTransportError::response(
+            status,
+            format!("目录 HTTP {status}"),
+        ));
     }
-    let text = String::from_utf8(body).map_err(|_| anyhow!("目录不是 UTF-8"))?;
-    serde_json::from_str(&text).map_err(|_| anyhow!("目录不是有效 JSON"))
+    let text = String::from_utf8(body)
+        .map_err(|_| CatalogTransportError::response(status, "目录不是 UTF-8".into()))?;
+    let value = serde_json::from_str(&text)
+        .map_err(|_| CatalogTransportError::response(status, "目录不是有效 JSON".into()))?;
+    Ok((status, value))
 }
 
 pub fn high(profile: &str) -> bool {
@@ -439,6 +522,9 @@ pub async fn scope(
     Ok("workspace-write")
 }
 
+pub(crate) const MODEL_PROBE_MISS: &str = "已选供应商或模型在本次发现中缺失，请刷新配置";
+pub(crate) const EFFORT_PROBE_MISS: &str = "所选模型在本次发现中未声明该思考强度，请刷新模型目录";
+
 /// `select(catalog, request)` (AC:347-361). The engine already validated the
 /// route against the catalog before admission, so a provider, model or effort
 /// missing from this run's rediscovery is treated as a transient discovery
@@ -463,14 +549,14 @@ pub fn select(catalog: &Value, request: &Route) -> Result<Route, AdapterError> {
         })
     });
     if !listed {
-        return Err(probe_failed("已选供应商或模型在本次发现中缺失，请刷新配置"));
+        return Err(probe_failed(MODEL_PROBE_MISS));
     }
     if let Some(effort) = &request.reasoning_effort {
         let model = provider
             .and_then(|p| p["models"].as_array())
             .and_then(|ms| ms.iter().find(|m| m["id"] == request.model));
         if model.is_none_or(|m| !crate::catalog::efforts(m).contains(effort)) {
-            return Err(probe_failed("所选模型在本次发现中未声明该思考强度，请刷新模型目录"));
+            return Err(probe_failed(EFFORT_PROBE_MISS));
         }
     }
     Ok(request.clone())

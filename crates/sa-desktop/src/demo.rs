@@ -150,6 +150,7 @@ fn detail(
         pause_status: None,
         attention: None,
         state: state.into(),
+        ..Default::default()
     }
 }
 
@@ -956,6 +957,7 @@ impl DataSource for DemoSource {
                 pinned: false,
                 archived: false,
                 attention: t.detail.attention.clone(),
+                ..Default::default()
             })
             .collect())
     }

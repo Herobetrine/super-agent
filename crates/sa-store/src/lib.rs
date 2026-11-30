@@ -21,12 +21,18 @@ pub mod projects;
 pub mod providers;
 pub mod quota;
 pub mod schema;
+pub mod search;
 pub mod store;
 pub mod t3_import;
+pub mod title;
+pub mod triage;
 pub mod usage;
 pub mod evaluation;
 
 pub use model::*;
 pub use schema::{STUDIO_PLAN, TICKET_META};
+pub use search::{SearchHit, SearchStatus};
 pub use store::{DB_FILE, Store, default_data_dir};
+pub use title::TitleSource;
+pub use triage::{StatusCode, StatusInputs, resolve_status};
 pub use usage::{JobUsage, TicketUsage, TokenCounts, UsageScope};

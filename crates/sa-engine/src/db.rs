@@ -109,6 +109,7 @@ impl Db {
                 tx.execute_batch(crate::workspaces::SCHEMA)?;
                 tx.execute_batch(crate::workspaces::hydrate::SCHEMA)?;
                 tx.execute_batch(crate::scm::SCHEMA)?;
+                sa_store::schema::init_triage(&tx)?;
                 tx.execute_batch(crate::checkpoints::SCHEMA)?;
                 crate::git_checkpoints::install_schema(&tx)?;
                 tx.execute_batch(crate::execution_policy::SCHEMA)?;
@@ -150,6 +151,25 @@ impl Db {
     /// `transaction(db, fn)`: BEGIN IMMEDIATE, COMMIT, ROLLBACK on error.
     pub fn tx<T>(&self, f: impl FnOnce(&Q) -> Result<T>) -> Result<T> {
         self.transaction(f, false, false)
+    }
+
+    /// Yield to admission and native event writers if the connection or
+    /// SQLite's writer slot is already in use.
+    pub(crate) fn try_background_tx<T>(&self, f: impl FnOnce(&Q) -> Result<T>) -> Result<Option<T>> {
+        self.try_with(|q| {
+            let conn = q.conn();
+            conn.busy_timeout(std::time::Duration::ZERO)?;
+            let transaction = Transaction::new_unchecked(conn, TransactionBehavior::Immediate);
+            conn.busy_timeout(std::time::Duration::from_secs(5))?;
+            let transaction = match transaction {
+                Err(rusqlite::Error::SqliteFailure(error, _))
+                    if error.code == rusqlite::ErrorCode::DatabaseBusy => return Ok(None),
+                result => result?,
+            };
+            let result = f(&Q(&transaction))?;
+            transaction.commit()?;
+            Ok(Some(result))
+        }).map(Option::flatten)
     }
 
     /// Admission alone can retry a BUSY begin: its transaction body has not

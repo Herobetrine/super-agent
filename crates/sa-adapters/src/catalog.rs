@@ -1,5 +1,5 @@
 //! Complete, bounded model listings. Pagination preserves credential origin.
-use crate::common::get_json_with;
+use crate::common::{CatalogTransportError, get_catalog_json};
 use anyhow::{Result, anyhow, bail, ensure};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -235,17 +235,75 @@ pub(crate) async fn fetch_with_status(
     headers: &[(String, String)],
     cancel: &CancellationToken,
 ) -> Result<(Vec<Value>, Option<String>)> {
+    fetch_observed(url, headers, cancel, &mut ModelListProbe::default()).await
+}
+
+/// Only fixed classifications and counters may cross into the ticket journal.
+#[derive(Clone, Default, serde::Serialize)]
+pub(crate) struct ModelListProbe {
+    pub http_status: Option<u16>,
+    pub timeout: bool,
+    pub network_error: Option<&'static str>,
+    pub elapsed_ms: u128,
+    pub model_count: Option<usize>,
+    pub last_good: bool,
+    #[serde(skip)]
+    pub complete: bool,
+}
+
+impl ModelListProbe {
+    fn transient_status(status: u16) -> bool {
+        matches!(status, 408 | 429 | 500..=599)
+    }
+
+    pub(crate) fn transient(&self) -> bool {
+        self.timeout
+            || self.network_error.is_some()
+            || self.http_status.is_some_and(Self::transient_status)
+    }
+
+    pub(crate) fn http_refused(&self) -> bool {
+        self.http_status
+            .is_some_and(|status| (400..500).contains(&status) && !Self::transient_status(status))
+    }
+}
+
+pub(crate) async fn fetch_observed(
+    url: &str,
+    headers: &[(String, String)],
+    cancel: &CancellationToken,
+    observation: &mut ModelListProbe,
+) -> Result<(Vec<Value>, Option<String>)> {
     let key = cache_key(url, headers);
-    match fetch_online(url, headers, cancel).await {
+    let started = Instant::now();
+    let result = fetch_online(url, headers, cancel, observation).await;
+    observation.elapsed_ms = started.elapsed().as_millis();
+    if let Err(error) = &result
+        && let Some(transport) = error.downcast_ref::<CatalogTransportError>()
+    {
+        observation.http_status = transport.status;
+        observation.timeout = transport.timeout;
+        observation.network_error = transport.network_error;
+    }
+    match result {
         Ok(rows) => {
-            LAST_GOOD.lock().unwrap_or_else(|e| e.into_inner()).insert(key, (Instant::now(), rows.clone()));
+            LAST_GOOD
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key, (Instant::now(), rows.clone()));
             Ok((rows, None))
         }
         Err(error) if !cancel.is_cancelled() => {
-            let cached = LAST_GOOD.lock().unwrap_or_else(|e| e.into_inner()).get(&key)
+            let cached = LAST_GOOD
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&key)
                 .filter(|(at, _)| at.elapsed() <= LAST_GOOD_TTL)
                 .map(|(_, rows)| rows.clone());
-            cached.map(|rows| (rows, Some(error.to_string()))).ok_or(error)
+            observation.last_good = cached.is_some();
+            cached
+                .map(|rows| (rows, Some(error.to_string())))
+                .ok_or(error)
         }
         Err(error) => Err(error),
     }
@@ -255,6 +313,7 @@ async fn fetch_online(
     url: &str,
     headers: &[(String, String)],
     cancel: &CancellationToken,
+    observation: &mut ModelListProbe,
 ) -> Result<Vec<Value>> {
     let original = url::Url::parse(url).map_err(|_| anyhow!("模型目录地址无效"))?;
     let mut next = original.clone();
@@ -272,8 +331,11 @@ async fn fetch_online(
         );
         ensure!(visited.insert(next.to_string()), "模型目录返回重复分页游标");
         let remaining = deadline.saturating_duration_since(Instant::now());
-        ensure!(!remaining.is_zero(), "模型目录分页超时，未取得完整列表");
-        let body = get_json_with(
+        if remaining.is_zero() {
+            observation.timeout = true;
+            bail!("模型目录分页超时，未取得完整列表");
+        }
+        let (status, body) = get_catalog_json(
             next.as_str(),
             headers,
             remaining.min(Duration::from_secs(10)),
@@ -281,6 +343,7 @@ async fn fetch_online(
             cancel,
         )
         .await?;
+        observation.http_status = Some(status);
         let entries = body["data"]
             .as_array()
             .or_else(|| body["models"].as_array())
@@ -297,6 +360,7 @@ async fn fetch_online(
                 );
             }
         }
+        observation.model_count = Some(rows.len());
         if let Some(token) = body["nextPageToken"].as_str().filter(|v| !v.is_empty()) {
             next = original.clone();
             next.query_pairs_mut().append_pair("pageToken", token);
@@ -311,6 +375,7 @@ async fn fetch_online(
         } else if let Some(link) = body["next"].as_str().filter(|v| !v.is_empty()) {
             next = next.join(link).map_err(|_| anyhow!("模型分页地址无效"))?;
         } else {
+            observation.complete = true;
             ensure!(!rows.is_empty(), "端点未返回可用模型");
             return Ok(rows);
         }

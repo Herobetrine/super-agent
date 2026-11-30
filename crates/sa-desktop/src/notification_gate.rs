@@ -4,13 +4,17 @@ use super::{
     CompletionRow, Notice, NoticeKind, PendingRequest, PendingWatch, completion_head, open_journal,
     read_completion_rows,
 };
+use crate::host::Action;
 use crate::ops::Pending;
+use sa_store::{StatusCode, triage::TicketBadge};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const GRACE: Duration = Duration::from_secs(5);
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
+const VISIT_RETRY: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Mode {
@@ -176,6 +180,40 @@ struct Snapshot {
     results: Vec<Ending>,
     /// Grace periods checked against a journal transaction started after the deadline.
     checked: Vec<(ResultKey, bool)>,
+    badges: BadgeUpdate,
+}
+
+#[derive(Default)]
+enum BadgeUpdate {
+    #[default]
+    Legacy,
+    Unchanged,
+    Projected(Vec<TicketBadge>),
+    Updated {
+        tickets: BTreeSet<i64>,
+        rows: Vec<TicketBadge>,
+    },
+}
+
+struct VisitWrite {
+    desired: i64,
+    pending: Option<i64>,
+    retry_at: Instant,
+}
+
+impl VisitWrite {
+    fn submit(&mut self, ticket: i64, now: Instant, submit: impl FnOnce(Action) -> bool) -> bool {
+        if self.pending.is_some() || now < self.retry_at {
+            return false;
+        }
+        if submit(Action::TicketVisited { ticket, seq: self.desired }) {
+            self.pending = Some(self.desired);
+            true
+        } else {
+            self.retry_at = now + VISIT_RETRY;
+            false
+        }
+    }
 }
 
 #[derive(Default)]
@@ -184,7 +222,13 @@ pub(crate) struct Gate {
     pending: PendingWatch,
     needs_you: HashSet<i64>,
     unread: HashSet<i64>,
+    durable_unread: Option<HashMap<i64, i64>>,
+    snoozed: HashSet<i64>,
     displayed: HashMap<i64, i64>,
+    viewed: Option<i64>,
+    recorded_view: bool,
+    visit_writes: HashMap<i64, VisitWrite>,
+    persisted_visits: HashMap<i64, i64>,
     last_result: HashMap<i64, ResultKey>,
     waiting: BTreeMap<i64, DueResult>,
 }
@@ -206,7 +250,15 @@ impl Gate {
     }
 
     pub(crate) fn view(&mut self, window: Window) {
-        if let Some(ticket) = window.viewed() {
+        let viewed = window.viewed();
+        if self.viewed != viewed {
+            let previous = std::mem::replace(&mut self.viewed, viewed);
+            self.recorded_view = false;
+            if let Some(ticket) = previous {
+                self.sync_unread(ticket);
+            }
+        }
+        if let Some(ticket) = viewed {
             self.unread.remove(&ticket);
             self.waiting.remove(&ticket);
         }
@@ -219,12 +271,100 @@ impl Gate {
         }
     }
 
+    /// Call after the focused conversation has rendered the snapshot at `seq`.
+    pub(crate) fn record_visit(
+        &mut self,
+        window: Window,
+        seq: i64,
+        unread: bool,
+        submit: impl FnOnce(Action) -> bool,
+    ) {
+        let Some(ticket) = window.viewed() else { return };
+        self.view(window);
+        self.displayed(window, seq);
+        let seen = self.visit_writes.get(&ticket).map(|visit| visit.desired)
+            .or_else(|| self.persisted_visits.get(&ticket).copied());
+        if self.recorded_view && (!unread || seen.is_some_and(|seen| seq <= seen)) {
+            return;
+        }
+        self.recorded_view = true;
+        let now = Instant::now();
+        let visit = self.visit_writes.entry(ticket).or_insert(VisitWrite {
+            desired: seq, pending: None, retry_at: now,
+        });
+        visit.desired = visit.desired.max(seq);
+        visit.submit(ticket, now, submit);
+    }
+
+    pub(crate) fn visit_finished(&mut self, ticket: i64, seq: i64, ok: bool, now: Instant) {
+        let Some(visit) = self.visit_writes.get_mut(&ticket).filter(|v| v.pending == Some(seq)) else {
+            return;
+        };
+        visit.pending = None;
+        visit.retry_at = if ok { now } else { now + VISIT_RETRY };
+        if ok {
+            let persisted = self.persisted_visits.entry(ticket).or_insert(seq);
+            *persisted = (*persisted).max(seq);
+            if visit.desired <= seq {
+                self.visit_writes.remove(&ticket);
+            }
+        }
+        self.sync_unread(ticket);
+    }
+
+    pub(crate) fn retry_visits(&mut self, ctx: &egui::Context, now: Instant, mut submit: impl FnMut(Action) -> bool) {
+        let mut submitted = Vec::new();
+        for (&ticket, visit) in &mut self.visit_writes {
+            if visit.submit(ticket, now, &mut submit) {
+                submitted.push(ticket);
+            }
+            if visit.pending.is_none() {
+                ctx.request_repaint_after(visit.retry_at.saturating_duration_since(now));
+            }
+        }
+        for ticket in submitted {
+            self.sync_unread(ticket);
+        }
+    }
+
+    fn is_durable_unread(&self, ticket: i64, seq: i64) -> bool {
+        self.viewed != Some(ticket)
+            && self.persisted_visits.get(&ticket).is_none_or(|&seen| seq > seen)
+            && self.visit_writes.get(&ticket).and_then(|visit| visit.pending).is_none_or(|seen| seq > seen)
+    }
+
+    fn sync_unread(&mut self, ticket: i64) {
+        if let Some(badges) = &self.durable_unread {
+            if badges.get(&ticket).is_some_and(|&seq| self.is_durable_unread(ticket, seq)) {
+                self.unread.insert(ticket);
+            } else {
+                self.unread.remove(&ticket);
+            }
+        }
+    }
+
     pub(crate) fn unread(&self, ticket: i64) -> bool {
         self.unread.contains(&ticket)
     }
 
     pub(crate) fn count(&self) -> usize {
-        self.needs_you.union(&self.unread).count()
+        self.unread.len() + self.needs_you.difference(&self.unread).count()
+            - self.snoozed.iter().filter(|id| self.needs_you.contains(id) || self.unread.contains(id)).count()
+    }
+
+    fn apply_badge(&mut self, row: TicketBadge) {
+        if let Some(seq) = row.unread_seq {
+            self.durable_unread
+                .get_or_insert_with(HashMap::new)
+                .insert(row.ticket, seq);
+        }
+        if row.snoozed_until.is_some() {
+            self.snoozed.insert(row.ticket);
+        }
+        if matches!(row.status, StatusCode::Approval | StatusCode::Question) {
+            self.needs_you.insert(row.ticket);
+        }
+        self.sync_unread(row.ticket);
     }
 
     fn due(&self, now: Instant) -> Vec<ResultKey> {
@@ -250,7 +390,43 @@ impl Gate {
         self.view(window);
         let mut deliveries = Vec::new();
         let baseline = self.cursor.is_none_or(|cursor| snapshot.head < cursor);
-        self.needs_you = snapshot.pending.iter().map(|row| row.ticket).collect();
+        if baseline && self.cursor.is_some() {
+            self.displayed.clear();
+            self.persisted_visits.clear();
+            self.visit_writes.clear();
+            self.recorded_view = false;
+        }
+        match snapshot.badges {
+            BadgeUpdate::Projected(badges) => {
+                self.durable_unread = Some(HashMap::new());
+                self.unread.clear();
+                self.snoozed.clear();
+                self.needs_you.clear();
+                for row in badges {
+                    self.apply_badge(row);
+                }
+            }
+            BadgeUpdate::Updated { tickets, rows } => {
+                let stored = self.durable_unread.get_or_insert_with(HashMap::new);
+                for ticket in &tickets {
+                    stored.remove(ticket);
+                    self.unread.remove(ticket);
+                    self.snoozed.remove(ticket);
+                    self.needs_you.remove(ticket);
+                }
+                for row in rows {
+                    self.apply_badge(row);
+                }
+            }
+            BadgeUpdate::Legacy => {
+                if self.durable_unread.take().is_some() {
+                    self.unread.clear();
+                }
+                self.needs_you = snapshot.pending.iter().map(|row| row.ticket).collect();
+                self.snoozed.clear();
+            }
+            BadgeUpdate::Unchanged => {}
+        }
         if baseline {
             self.pending = PendingWatch::default();
         }
@@ -258,17 +434,15 @@ impl Gate {
             self.pending
                 .observe(&snapshot.pending)
                 .into_iter()
+                .filter(|notice| !self.snoozed.contains(&notice.ticket))
                 .filter_map(|notice| route(notice, window)),
         );
         if baseline {
-            if self.cursor.is_some() {
-                self.displayed.clear();
-            }
             self.last_result.clear();
             self.waiting.clear();
         } else {
             for ending in snapshot.results {
-                self.record_result(ending, now, window);
+                self.record_result(ending, now, window, self.durable_unread.is_some());
             }
             for (key, valid) in snapshot.checked {
                 if self
@@ -277,7 +451,7 @@ impl Gate {
                     .is_some_and(|result| result.key == key && now >= result.deadline)
                 {
                     self.waiting.remove(&key.ticket);
-                    if valid {
+                    if valid && !self.snoozed.contains(&key.ticket) {
                         deliveries.extend(route(
                             Notice {
                                 ticket: key.ticket,
@@ -294,7 +468,7 @@ impl Gate {
         deliveries
     }
 
-    fn record_result(&mut self, Ending { row, attempt }: Ending, now: Instant, window: Window) {
+    fn record_result(&mut self, Ending { row, attempt }: Ending, now: Instant, window: Window, durable: bool) {
         if self.cursor.is_some_and(|cursor| row.seq <= cursor) {
             return;
         }
@@ -314,7 +488,12 @@ impl Gate {
             .get(&key.ticket)
             .is_some_and(|&seq| row.seq <= seq);
         if !displayed && window.viewed() != Some(key.ticket) {
-            self.unread.insert(key.ticket);
+            if !durable {
+                self.unread.insert(key.ticket);
+            }
+            if self.snoozed.contains(&key.ticket) {
+                return;
+            }
             self.waiting.insert(
                 key.ticket,
                 DueResult {
@@ -332,6 +511,7 @@ pub(crate) struct Watch {
     pending: Option<Pending<Snapshot>>,
     card_titles: Option<CardTitles>,
     phone: PendingWatch,
+    reader: Arc<Mutex<JournalReader>>,
 }
 
 #[derive(Default)]
@@ -434,8 +614,10 @@ impl Watch {
                 let path = data.join(sa_store::DB_FILE);
                 let cursor = gate.cursor;
                 let due = gate.due(now);
+                let reader = self.reader.clone();
                 self.pending = Some(Pending::spawn(ctx, move || {
-                    read_snapshot(&path, cursor, due)
+                    reader.lock().unwrap_or_else(|error| error.into_inner())
+                        .read(&path, cursor, due, sa_engine::db::now())
                 }));
                 self.last = Some(now);
             } else {
@@ -446,15 +628,145 @@ impl Watch {
     }
 }
 
+#[derive(Default)]
+struct JournalReader {
+    connection: Option<(PathBuf, rusqlite::Connection)>,
+    badges: BadgeCursor,
+}
+
+#[derive(Default)]
+struct BadgeCursor {
+    version: Option<i64>,
+    head: Option<i64>,
+    revision: Option<i64>,
+    connecting: BTreeSet<i64>,
+    snoozes: HashMap<i64, f64>,
+    pending: HashSet<(i64, NoticeKind)>,
+}
+
+impl BadgeCursor {
+    fn project(
+        &self,
+        conn: &rusqlite::Connection,
+        head: i64,
+        version: i64,
+        pending: &HashSet<(i64, NoticeKind)>,
+        at: f64,
+    ) -> anyhow::Result<(BadgeUpdate, Option<i64>)> {
+        let changed = self.version != Some(version) || self.head != Some(head);
+        let revision = if changed {
+            sa_store::triage::badge_revision(conn)?
+        } else {
+            self.revision
+        };
+        if self.head.is_none_or(|previous| head < previous)
+            || (changed && (self.revision.is_none() || revision < self.revision))
+        {
+            let rows = sa_store::triage::read_badges(conn, at, None)?;
+            return Ok((rows.map_or(BadgeUpdate::Legacy, BadgeUpdate::Projected), revision));
+        }
+        let mut tickets: BTreeSet<i64> = self.snoozes
+            .iter()
+            .filter_map(|(&ticket, &until)| (until <= at).then_some(ticket))
+            .collect();
+        tickets.extend(
+            self.pending.symmetric_difference(pending).map(|&(ticket, _)| ticket),
+        );
+        if changed
+            && let (Some(previous_head), Some(previous_revision)) = (self.head, self.revision)
+        {
+            tickets.extend(sa_store::triage::changed_badge_tickets(
+                conn, previous_head, head, previous_revision, &self.connecting,
+            )?);
+        }
+        if tickets.is_empty() {
+            return Ok((BadgeUpdate::Unchanged, revision));
+        }
+        let rows = sa_store::triage::read_badges(conn, at, Some(&tickets))?;
+        let update = rows.map_or(BadgeUpdate::Legacy, |rows| BadgeUpdate::Updated { tickets, rows });
+        Ok((update, revision))
+    }
+
+    fn accept(
+        &mut self,
+        version: i64,
+        head: i64,
+        revision: Option<i64>,
+        pending: HashSet<(i64, NoticeKind)>,
+        update: &BadgeUpdate,
+    ) {
+        self.version = Some(version);
+        self.head = Some(head);
+        self.revision = revision;
+        self.pending = pending;
+        if matches!(update, BadgeUpdate::Legacy | BadgeUpdate::Projected(_)) {
+            self.connecting.clear();
+            self.snoozes.clear();
+        }
+        let rows = match update {
+            BadgeUpdate::Projected(rows) => rows,
+            BadgeUpdate::Updated { tickets, rows } => {
+                for ticket in tickets {
+                    self.connecting.remove(ticket);
+                    self.snoozes.remove(ticket);
+                }
+                rows
+            }
+            BadgeUpdate::Legacy | BadgeUpdate::Unchanged => return,
+        };
+        for row in rows {
+            if row.status == StatusCode::Connecting {
+                self.connecting.insert(row.ticket);
+            }
+            if let Some(until) = row.snoozed_until {
+                self.snoozes.insert(row.ticket, until);
+            }
+        }
+    }
+}
+
+impl JournalReader {
+    fn read(
+        &mut self,
+        path: &Path,
+        cursor: Option<i64>,
+        due: Vec<ResultKey>,
+        at: f64,
+    ) -> anyhow::Result<Snapshot> {
+        if self.connection.as_ref().is_none_or(|(opened, _)| opened != path) {
+            self.connection = Some((path.to_owned(), open_journal(path)?));
+            self.badges = BadgeCursor::default();
+        }
+        let (_, conn) = self.connection.as_ref().expect("journal is open");
+        // Read the version before starting the snapshot. A commit racing with
+        // this read can cause one extra projection, never an undetected change.
+        let version: i64 = conn.query_row("PRAGMA data_version", [], |row| row.get(0))?;
+        read_snapshot_on(conn, cursor, due, version, &mut self.badges, at)
+    }
+}
+
+#[cfg(test)]
 fn read_snapshot(
     path: &Path,
     cursor: Option<i64>,
     due: Vec<ResultKey>,
 ) -> anyhow::Result<Snapshot> {
-    let mut conn = open_journal(path)?;
-    let tx = conn.transaction()?;
+    JournalReader::default().read(path, cursor, due, sa_engine::db::now())
+}
+
+fn read_snapshot_on(
+    conn: &rusqlite::Connection,
+    cursor: Option<i64>,
+    due: Vec<ResultKey>,
+    version: i64,
+    cache: &mut BadgeCursor,
+    at: f64,
+) -> anyhow::Result<Snapshot> {
+    let tx = conn.unchecked_transaction()?;
     let head = completion_head(&tx)?;
     let pending = super::read_pending(&tx)?;
+    let pending_kinds = pending.iter().map(|row| (row.ticket, row.kind)).collect();
+    let (badges, revision) = cache.project(&tx, head, version, &pending_kinds, at)?;
     let rows = read_completion_rows(&tx, cursor, head)?;
     let mut results = Vec::with_capacity(rows.len());
     let mut checked = Vec::with_capacity(due.len());
@@ -482,11 +794,14 @@ fn read_snapshot(
             checked.push((key, valid));
         }
     }
+    tx.commit()?;
+    cache.accept(version, head, revision, pending_kinds, &badges);
     Ok(Snapshot {
         head,
         pending,
         results,
         checked,
+        badges,
     })
 }
 
@@ -500,8 +815,18 @@ fn read_titles(
         return Ok(titles);
     }
     let sql = if super::table_exists(connection, "studio_ticket_meta")? {
-        "SELECT m.title,t.goal FROM tickets t
-         LEFT JOIN studio_ticket_meta m ON m.ticket=t.id WHERE t.id=?1"
+        if connection
+            .prepare("SELECT 1 FROM pragma_table_info('studio_ticket_meta') WHERE name='title_source'")?
+            .exists([])?
+        {
+            // Automatic titles are part of the sidebar read model. Cards
+            // keep their operator title or goal while the sidebar is updated.
+            "SELECT m.title,t.goal FROM tickets t LEFT JOIN studio_ticket_meta m
+             ON m.ticket=t.id AND m.title_source IS NOT 'automatic' WHERE t.id=?1"
+        } else {
+            "SELECT m.title,t.goal FROM tickets t
+             LEFT JOIN studio_ticket_meta m ON m.ticket=t.id WHERE t.id=?1"
+        }
     } else {
         "SELECT NULL,goal FROM tickets WHERE id=?1"
     };
@@ -525,6 +850,24 @@ fn read_titles(
 mod tests {
     use super::*;
     use rusqlite::Connection;
+
+    #[test]
+    fn card_titles_keep_the_goal_after_sidebar_title_generation() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE tickets(id INTEGER PRIMARY KEY,goal TEXT);
+             CREATE TABLE studio_ticket_meta(ticket INTEGER PRIMARY KEY,title TEXT,title_source TEXT);
+             INSERT INTO tickets VALUES (1,'Full goal'),(2,'Renamed goal'),(3,'Legacy goal');
+             INSERT INTO studio_ticket_meta VALUES
+                (1,'Automatic sidebar title','automatic'),
+                (2,'Operator title','user'),
+                (3,'Legacy operator title',NULL);",
+        ).unwrap();
+        let titles = read_titles(&conn, BTreeSet::from([1, 2, 3])).unwrap();
+        assert_eq!(titles[&1], "Full goal");
+        assert_eq!(titles[&2], "Operator title");
+        assert_eq!(titles[&3], "Legacy operator title");
+    }
 
     fn window(focused: bool, ticket: Option<i64>, mode: Mode) -> Window {
         Window {
@@ -579,6 +922,190 @@ mod tests {
         assert!(!gate.unread(3));
         assert!(gate.due(now + GRACE).is_empty());
         assert_eq!(gate.count(), 2);
+    }
+
+    #[test]
+    fn durable_baseline_uses_the_journal_and_ignores_already_persisted_sequences() {
+        let mut gate = Gate::default();
+        let now = Instant::now();
+        let other = window(false, None, Mode::Both);
+        let badge = TicketBadge {
+            ticket: 8,
+            status: StatusCode::FailedUnread,
+            unread_seq: Some(15),
+            snoozed_until: None,
+        };
+        assert!(gate.ingest(
+            Snapshot { head: 15, badges: BadgeUpdate::Projected(vec![badge]), ..Snapshot::default() },
+            now, other,
+        ).is_empty());
+        assert!(gate.unread(8));
+        let foreground = window(true, Some(8), Mode::Both);
+        gate.record_visit(foreground, 15, true, |_| true);
+        gate.visit_finished(8, 15, true, now);
+        gate.ingest(
+            Snapshot { head: 15, badges: BadgeUpdate::Projected(vec![badge]), ..Snapshot::default() },
+            now, other,
+        );
+        assert!(!gate.unread(8));
+    }
+
+    #[test]
+    fn focused_render_submits_a_visit_once_then_at_new_unread_activity() {
+        let mut gate = Gate::default();
+        let focused = window(true, Some(8), Mode::Off);
+        let unfocused = window(false, Some(8), Mode::Off);
+        let mut visits = Vec::new();
+        let mut submit = |action| {
+            if let crate::host::Action::TicketVisited { ticket, seq } = action {
+                visits.push((ticket, seq));
+            }
+            true
+        };
+        gate.record_visit(unfocused, 3, true, &mut submit);
+        gate.record_visit(focused, 3, false, &mut submit);
+        gate.visit_finished(8, 3, true, Instant::now());
+        gate.record_visit(focused, 4, false, &mut submit);
+        gate.record_visit(focused, 6, true, &mut submit);
+        gate.record_visit(focused, 6, true, &mut submit);
+        gate.visit_finished(8, 6, true, Instant::now());
+        gate.view(unfocused);
+        gate.record_visit(focused, 6, false, &mut submit);
+        assert_eq!(visits, [(8, 3), (8, 6), (8, 6)]);
+    }
+
+    #[test]
+    fn failed_visit_is_retried_after_switching_and_is_then_durable() {
+        let data = tempfile::tempdir().unwrap();
+        let path = data.path().join(sa_store::DB_FILE);
+        let host = crate::host::Host::start_with(data.path().into(), |_| vec![], || {}).unwrap();
+        let db = host.engine().db();
+        db.tx(|q| {
+            q.conn().execute_batch(
+                "INSERT INTO tickets(id,goal,cwd,writes,lead,created)
+                    VALUES(1,'Inspect','.',0,'codex',unixepoch());
+                 INSERT INTO jobs(id,ticket,agent,body,writing,depth,state)
+                    VALUES(1,1,'codex','root',0,0,'done');
+                 INSERT INTO events(seq,ts,ticket,job,turn,kind,payload,sha256)
+                    VALUES(1,unixepoch(),1,1,1,'done','{}','');
+                 CREATE TEMP TRIGGER reject_visit BEFORE INSERT ON ticket_triage
+                   BEGIN SELECT raise(ABORT,'injected visit failure'); END;",
+            )?;
+            Ok(())
+        }).unwrap();
+        let mut gate = Gate::default();
+        let now = Instant::now();
+        let focused = window(true, Some(1), Mode::Both);
+        let other = window(true, Some(2), Mode::Both);
+        gate.ingest(read_snapshot(&path, None, Vec::new()).unwrap(), now, other);
+        assert!(gate.unread(1));
+        gate.record_visit(focused, 1, true, |action| host.submit(action));
+        gate.view(other);
+        assert!(!gate.unread(1));
+        let next_outcome = || host.visit_outcomes.recv_timeout(Duration::from_secs(10)).unwrap();
+        let failed = next_outcome();
+        assert_eq!((failed.ticket, failed.seq, failed.persisted), (1, 1, false));
+        gate.visit_finished(failed.ticket, failed.seq, failed.persisted, now);
+        assert!(gate.unread(1));
+        db.with(|q| Ok(q.conn().execute_batch("DROP TRIGGER reject_visit")?)).unwrap();
+        let ctx = egui::Context::default();
+        gate.retry_visits(&ctx, now, |_| panic!("retried before the delay"));
+        gate.retry_visits(&ctx, now + VISIT_RETRY, |action| host.submit(action));
+        let passed = next_outcome();
+        assert_eq!((passed.ticket, passed.seq, passed.persisted), (1, 1, true));
+        gate.visit_finished(passed.ticket, passed.seq, passed.persisted, now + VISIT_RETRY);
+        assert!(!gate.unread(1));
+        assert!(host.rx.try_recv().is_err());
+        let reopened = sa_store::Store::open_read_only(data.path()).unwrap();
+        assert!(!reopened.history("").unwrap()[0].unread);
+    }
+
+    #[test]
+    fn journal_reader_projects_badges_only_on_change_or_snooze_expiry() {
+        let data = tempfile::tempdir().unwrap();
+        drop(sa_store::Store::open(data.path()).unwrap());
+        let path = data.path().join(sa_store::DB_FILE);
+        let writer = Connection::open(&path).unwrap();
+        writer.execute_batch(
+            "INSERT INTO tickets(id,goal,cwd,writes,lead,created) VALUES(1,'Inspect','.',0,'codex',0);
+             INSERT INTO jobs(id,ticket,agent,body,writing,depth,state) VALUES(1,1,'codex','root',0,0,'done');",
+        ).unwrap();
+        let mut reader = JournalReader::default();
+        assert!(matches!(reader.read(&path, None, vec![], 100.0).unwrap().badges, BadgeUpdate::Projected(_)));
+        assert!(matches!(reader.read(&path, Some(0), vec![], 101.0).unwrap().badges, BadgeUpdate::Unchanged));
+        sa_store::triage::snooze(&writer, 1, Some(104.0), 101.0).unwrap();
+        assert!(matches!(reader.read(&path, Some(0), vec![], 102.0).unwrap().badges,
+            BadgeUpdate::Updated { tickets, rows } if tickets == BTreeSet::from([1]) && rows[0].snoozed_until == Some(104.0)));
+        assert!(matches!(reader.read(&path, Some(0), vec![], 103.0).unwrap().badges, BadgeUpdate::Unchanged));
+        assert!(matches!(reader.read(&path, Some(0), vec![], 104.0).unwrap().badges,
+            BadgeUpdate::Updated { tickets, rows } if tickets == BTreeSet::from([1]) && rows[0].snoozed_until.is_none()));
+        assert!(matches!(reader.read(&path, Some(0), vec![], 105.0).unwrap().badges, BadgeUpdate::Unchanged));
+    }
+
+    #[test]
+    fn streaming_badges_project_only_first_native_or_other_changed_tickets() {
+        let data = tempfile::tempdir().unwrap();
+        drop(sa_store::Store::open(data.path()).unwrap());
+        let path = data.path().join(sa_store::DB_FILE);
+        let writer = Connection::open(&path).unwrap();
+        writer.execute_batch(
+            "INSERT INTO tickets(id,goal,cwd,writes,lead,created)
+               VALUES(1,'Historic unread','.',0,'codex',0),(2,'Historic read','.',0,'codex',0),
+                     (3,'Streaming root','.',0,'codex',0);
+             INSERT INTO jobs(id,ticket,parent,agent,body,writing,depth,state)
+               VALUES(1,1,NULL,'codex','root',0,0,'done'),(2,2,NULL,'codex','root',0,0,'done'),
+                     (3,3,NULL,'codex','root',0,0,'running'),(4,3,3,'codex','child',0,1,'running');
+             INSERT INTO events(ts,ticket,job,turn,kind,payload,sha256)
+               VALUES(1,1,1,1,'done','{}',''),(1,3,3,1,'turn.admitted','{}','');",
+        ).unwrap();
+        let mut reader = JournalReader::default();
+        let mut gate = Gate::default();
+        let window = window(false, None, Mode::Off);
+        let now = Instant::now();
+        let baseline = reader.read(&path, None, vec![], 100.0).unwrap();
+        assert!(matches!(&baseline.badges, BadgeUpdate::Projected(rows)
+            if rows.len() == 3 && rows.iter().any(|row| row.ticket == 3 && row.status == StatusCode::Connecting)));
+        gate.ingest(baseline, now, window);
+        assert!(gate.unread(1));
+
+        let mut poll = || reader.read(&path, None, vec![], 101.0).unwrap();
+        writer.execute_batch(
+            "INSERT INTO events(ts,ticket,job,turn,kind,payload,sha256)
+               VALUES(2,3,4,1,'native','{}',''),(2,3,3,1,'delta','{}','');",
+        ).unwrap();
+        assert!(matches!(poll().badges, BadgeUpdate::Unchanged));
+
+        writer.execute(
+            "INSERT INTO events(ts,ticket,job,turn,kind,payload,sha256) VALUES(2,3,3,1,'native','{}','')",
+            [],
+        ).unwrap();
+        let first = poll();
+        assert!(matches!(&first.badges, BadgeUpdate::Updated { tickets, rows }
+            if *tickets == BTreeSet::from([3]) && rows.len() == 1 && rows[0].status == StatusCode::Running));
+        gate.ingest(first, now, window);
+        assert!(gate.unread(1), "an unrelated cached badge is preserved");
+
+        for _ in 0..2 {
+            writer.execute_batch(
+                "INSERT INTO events(ts,ticket,job,turn,kind,payload,sha256)
+                   VALUES(2,3,3,1,'native','{}',''),(2,3,3,1,'delta','{}','');",
+            ).unwrap();
+            assert!(matches!(poll().badges, BadgeUpdate::Unchanged));
+        }
+
+        // State and visit writes can change badges without adding any event.
+        writer.execute("UPDATE jobs SET state='waiting' WHERE id=3", []).unwrap();
+        assert!(matches!(poll().badges, BadgeUpdate::Updated { tickets, rows }
+            if tickets == BTreeSet::from([3]) && rows[0].status == StatusCode::WaitingBackground));
+        sa_store::triage::visit(&writer, 1, 1, 102.0).unwrap();
+        let visited = poll();
+        assert!(matches!(&visited.badges, BadgeUpdate::Updated { tickets, rows }
+            if *tickets == BTreeSet::from([1]) && rows[0].unread_seq.is_none()));
+        gate.ingest(visited, now, window);
+        assert!(!gate.unread(1));
+        writer.execute("UPDATE ticket_triage SET settled_at=103 WHERE ticket=1", []).unwrap();
+        assert!(matches!(poll().badges, BadgeUpdate::Updated { tickets, rows }
+            if tickets == BTreeSet::from([1]) && rows.len() == 1));
     }
 
     #[test]
@@ -682,6 +1209,7 @@ mod tests {
                 pending,
                 results: vec![result(2, 8, 1, "failed"), result(3, 8, 1, "failed")],
                 checked,
+                badges: BadgeUpdate::Legacy,
             },
             now + GRACE,
             view,

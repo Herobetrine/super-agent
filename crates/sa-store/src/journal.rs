@@ -24,6 +24,39 @@ pub use backup::{
     restore_backup_stamp, restore_from_snapshot, restore_from_snapshot_at, restore_plan,
 };
 
+/// Compare opened journal files, including aliases created as hardlinks.
+#[cfg(windows)]
+pub fn same_file(first: &fs::File, second: &fs::File) -> std::io::Result<bool> {
+    use std::{mem::MaybeUninit, os::windows::io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+
+    fn identity(file: &fs::File) -> std::io::Result<(u32, u32, u32)> {
+        let mut info = MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+        // SAFETY: the file owns an open handle and the output has the Windows layout.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: a successful call initialized the output.
+        let info = unsafe { info.assume_init() };
+        Ok((
+            info.dwVolumeSerialNumber,
+            info.nFileIndexHigh,
+            info.nFileIndexLow,
+        ))
+    }
+
+    Ok(identity(first)? == identity(second)?)
+}
+
+#[cfg(unix)]
+pub fn same_file(first: &fs::File, second: &fs::File) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let (first, second) = (first.metadata()?, second.metadata()?);
+    Ok((first.dev(), first.ino()) == (second.dev(), second.ino()))
+}
+
 #[cfg(test)]
 #[path = "../tests/journal_migrations/mod.rs"]
 mod migration_tests;

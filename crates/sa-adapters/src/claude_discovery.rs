@@ -139,8 +139,23 @@ struct HttpFixture {
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
+#[derive(Clone, Copy)]
+enum HttpReply {
+    ModelFromKey,
+    Model(&'static str),
+    ModelWithLowEffort(&'static str),
+    Empty,
+    Status(&'static str),
+    Timeout,
+}
+
 impl HttpFixture {
     fn new(marker: Option<PathBuf>, failed: bool) -> Self {
+        let reply = if failed { HttpReply::Status("503 Service Unavailable") } else { HttpReply::ModelFromKey };
+        Self::scripted(marker, vec![reply])
+    }
+
+    fn scripted(marker: Option<PathBuf>, replies: Vec<HttpReply>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -148,6 +163,7 @@ impl HttpFixture {
         let release = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
         let (seen, gate, stopped) = (requests.clone(), release.clone(), stop.clone());
+        let replies = Arc::new(replies);
         let worker = std::thread::spawn(move || {
             let mut handlers = Vec::new();
             while !stopped.load(Ordering::SeqCst) {
@@ -161,6 +177,7 @@ impl HttpFixture {
                 };
                 let (seen, gate, stopped, marker) =
                     (seen.clone(), gate.clone(), stopped.clone(), marker.clone());
+                let replies = replies.clone();
                 handlers.push(std::thread::spawn(move || {
                     stream.set_nonblocking(false).unwrap();
                     stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
@@ -181,16 +198,36 @@ impl HttpFixture {
                             _ => None,
                         }
                     }).unwrap();
-                    seen.lock().unwrap().push(head);
+                    let reply = {
+                        let mut seen = seen.lock().unwrap();
+                        let reply = replies[seen.len().min(replies.len() - 1)];
+                        seen.push(head);
+                        reply
+                    };
                     if let Some(marker) = marker {
                         std::fs::write(marker, b"HTTP reached").unwrap();
                     }
                     while !gate.load(Ordering::SeqCst) && !stopped.load(Ordering::SeqCst) {
                         std::thread::sleep(Duration::from_millis(2));
                     }
-                    let body = json!({"data":[{"id":model,"reasoningEfforts":[]}]}).to_string();
-                    let status = if failed { "503 Service Unavailable" } else { "200 OK" };
-                    let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    let status = match reply {
+                        HttpReply::Timeout => {
+                            while !stopped.load(Ordering::SeqCst) {
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                            return;
+                        }
+                        HttpReply::Status(status) => status,
+                        _ => "200 OK",
+                    };
+                    let body = match reply {
+                        HttpReply::ModelFromKey => json!({"data":[{"id":model,"reasoningEfforts":[]}]}),
+                        HttpReply::Model(id) => json!({"data":[{"id":id,"reasoningEfforts":[]}]}),
+                        HttpReply::ModelWithLowEffort(id) => json!({"data":[{"id":id,"reasoningEfforts":["low"]}]}),
+                        HttpReply::Empty => json!({"data":[]}),
+                        _ => json!({"error":"private-fixture-response"}),
+                    }.to_string();
+                    let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nX-Private: private-fixture-header\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
                 }));
             }
             for handler in handlers {
@@ -284,16 +321,21 @@ impl Fixture {
             self.sys.set("FIXTURE_WAIT", wait.to_string_lossy());
         }
         let models = json!({"response":{"request_id":"catalog","subtype":"success","response":{"models":[{"value":"official-model","reasoningEfforts":["high"]}]}}});
+        let result = json!({"type":"result","subtype":"success","result":"fixture launched","session_id":"fixture"});
         let status_code = i32::from(status["loggedIn"] == false);
         let script = if cfg!(windows) {
             format!(
-                "@echo off\r\nif \"%~4\"==\"auth\" goto status\r\n:init\r\nif defined FIXTURE_BLOCK_INIT goto init\r\necho initialized>>\"%FIXTURE_INITIALIZED%\"\r\necho {models}\r\nexit /b 0\r\n:status\r\nif \"%FIXTURE_WAIT%\"==\"\" goto ready\r\n:wait\r\nif not exist \"%FIXTURE_WAIT%\" goto wait\r\n:ready\r\necho {status}\r\nexit /b {status_code}\r\n"
+                "@echo off\r\nif \"%~1\"==\"-p\" goto turn\r\nif \"%~4\"==\"auth\" goto status\r\nif not defined FIXTURE_BLOCK_FIRST_INIT goto init\r\nif exist \"%FIXTURE_BLOCK_FIRST_INIT%\" goto init\r\necho blocked>\"%FIXTURE_BLOCK_FIRST_INIT%\"\r\n:block\r\ngoto block\r\n:init\r\nif defined FIXTURE_BLOCK_INIT goto init\r\necho initialized>>\"%FIXTURE_INITIALIZED%\"\r\necho {models}\r\nexit /b 0\r\n:status\r\nif not defined FIXTURE_BLOCK_FIRST_AUTH goto wait\r\nif exist \"%FIXTURE_BLOCK_FIRST_AUTH%\" goto wait\r\necho blocked>\"%FIXTURE_BLOCK_FIRST_AUTH%\"\r\ngoto block\r\n:wait\r\nif \"%FIXTURE_WAIT%\"==\"\" goto ready\r\nif not exist \"%FIXTURE_WAIT%\" goto wait\r\n:ready\r\necho {status}\r\nexit /b {status_code}\r\n:turn\r\nset /p fixture_input=\r\necho {result}\r\nexit /b 0\r\n"
             )
         } else {
             format!(
-                "#!/bin/sh\nif [ \"$4\" = auth ]; then\nwhile [ -n \"$FIXTURE_WAIT\" ] && [ ! -e \"$FIXTURE_WAIT\" ]; do sleep 0.01; done\nprintf '%s\\n' '{status}'\nexit {status_code}\nelse\nwhile [ -n \"$FIXTURE_BLOCK_INIT\" ]; do sleep 0.01; done\nprintf initialized >> \"$FIXTURE_INITIALIZED\"\nprintf '%s\\n' '{models}'\nfi\n"
+                "#!/bin/sh\nif [ \"$1\" = -p ]; then\nread -r fixture_input\nprintf '%s\\n' '{result}'\nexit 0\nfi\nif [ \"$4\" = auth ]; then\nif [ -n \"$FIXTURE_BLOCK_FIRST_AUTH\" ] && [ ! -e \"$FIXTURE_BLOCK_FIRST_AUTH\" ]; then\nprintf blocked > \"$FIXTURE_BLOCK_FIRST_AUTH\"\nwhile :; do sleep 0.01; done\nfi\nwhile [ -n \"$FIXTURE_WAIT\" ] && [ ! -e \"$FIXTURE_WAIT\" ]; do sleep 0.01; done\nprintf '%s\\n' '{status}'\nexit {status_code}\nelse\nif [ -n \"$FIXTURE_BLOCK_FIRST_INIT\" ] && [ ! -e \"$FIXTURE_BLOCK_FIRST_INIT\" ]; then\nprintf blocked > \"$FIXTURE_BLOCK_FIRST_INIT\"\nwhile :; do sleep 0.01; done\nfi\nwhile [ -n \"$FIXTURE_BLOCK_INIT\" ]; do sleep 0.01; done\nprintf initialized >> \"$FIXTURE_INITIALIZED\"\nprintf '%s\\n' '{models}'\nfi\n"
             )
         };
+        self.write_cli(&script)
+    }
+
+    fn write_cli(&self, script: &str) -> PathBuf {
         let path = self.data.path().join(if cfg!(windows) {
             "fake-claude.cmd"
         } else {
@@ -307,6 +349,384 @@ impl Fixture {
         }
         path
     }
+
+    fn turn_cli(&self) -> PathBuf {
+        let auth = json!({"loggedIn":false,"apiProvider":"firstParty"});
+        let result = json!({"type":"result","subtype":"success","result":"fixture launched","session_id":"fixture"});
+        let script = if cfg!(windows) {
+            format!(
+                "@echo off\r\nif \"%~4\"==\"auth\" goto auth\r\nset /p fixture_input=\r\necho {result}\r\nexit /b 0\r\n:auth\r\necho {auth}\r\nexit /b 1\r\n"
+            )
+        } else {
+            format!(
+                "#!/bin/sh\nif [ \"$4\" = auth ]; then printf '%s\\n' '{auth}'; exit 1; fi\nread -r fixture_input\nprintf '%s\\n' '{result}'\n"
+            )
+        };
+        self.write_cli(&script)
+    }
+}
+
+struct LaunchHost;
+
+impl TurnHost for LaunchHost {
+    fn approve(&self, _: Value) -> BoxFuture<'static, bool> {
+        Box::pin(async { false })
+    }
+    fn pending_notes(&self) -> Vec<Value> {
+        Vec::new()
+    }
+    fn accept_notes(&self, _: &[i64]) {}
+}
+
+const LAUNCH_MODEL: &str = "claude-fixture-model";
+const LAUNCH_KEY: &str = "private-fixture-key";
+const MODEL_MISS: &str = "已选供应商或模型在本次发现中缺失，请刷新配置";
+const EFFORT_MISS: &str = "所选模型在本次发现中未声明该思考强度，请刷新模型目录";
+
+async fn launch_probe_fixture(
+    replies: Vec<HttpReply>,
+    effort: bool,
+    custom_provider: bool,
+) -> (Result<RunOutcome, AdapterError>, Value, String, usize) {
+    let mut fixture = Fixture::new();
+    let http = HttpFixture::scripted(None, replies);
+    http.release();
+    let unrelated = HttpFixture::new(None, true);
+    unrelated.release();
+    fixture.row(
+        "unrelated",
+        "claude",
+        config(&unrelated.base, "ANTHROPIC_API_KEY", "other-fixture-key"),
+        "",
+    );
+    let mut cfg = config(&http.base, "ANTHROPIC_API_KEY", LAUNCH_KEY);
+    if effort {
+        cfg["env"]["ANTHROPIC_MODEL"] = json!(LAUNCH_MODEL);
+    }
+    let (provider, slot, customs) = if custom_provider {
+        fixture.sys.set("FIXTURE_CLAUDE_KEY", LAUNCH_KEY);
+        let provider: CustomProvider = serde_json::from_value(json!({
+            "id": "fixture", "agent": "claude", "name": "fixture", "base_url": http.base,
+            "key_env": "FIXTURE_CLAUDE_KEY", "models": [LAUNCH_MODEL], "enabled": true,
+        }))
+        .unwrap();
+        (
+            provider.route_id(),
+            custom_probe_slot(&provider.route_id()),
+            vec![provider],
+        )
+    } else {
+        fixture.row("gateway", "claude", cfg.clone(), "");
+        let provider = configured_record("claude", "gateway", "gateway", &cfg).id();
+        let slot = probe_slot("provider", &json!(provider));
+        (provider, slot, Vec::new())
+    };
+    let route = Route {
+        provider,
+        model: LAUNCH_MODEL.into(),
+        mode: "cli".into(),
+        reasoning_effort: effort.then(|| "high".into()),
+        options: Default::default(),
+    };
+    let exe = fixture.turn_cli();
+    let cache = ProbeCache::new(None);
+    let (result, diagnostic) = run_fixture_route(&fixture, exe, customs, &route, &cache).await;
+    assert_eq!(
+        unrelated.count(),
+        1,
+        "launch retry must reuse the unrelated cached failure"
+    );
+    let serialized = diagnostic.to_string();
+    for private in [
+        LAUNCH_KEY,
+        "FIXTURE_CLAUDE_KEY",
+        "x-api-key",
+        "authorization",
+        "anthropic-version",
+        "X-Private",
+        "private-fixture-header",
+        "private-fixture-response",
+        &http.base,
+    ] {
+        assert!(!serialized.contains(private), "{serialized}");
+    }
+    (result, diagnostic, slot, http.count())
+}
+
+async fn run_fixture_route(
+    fixture: &Fixture,
+    exe: PathBuf,
+    customs: Vec<CustomProvider>,
+    route: &Route,
+    cache: &ProbeCache,
+) -> (Result<RunOutcome, AdapterError>, Value) {
+    let key = probe_key(&fixture.sys, Some(&exe), &customs);
+    let cancel = CancellationToken::new();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let emit = Emit(tx);
+    let selection = select_for_launch(
+        &fixture.sys,
+        Some(exe),
+        &customs,
+        route,
+        &emit,
+        &cancel,
+        cache,
+        &key,
+    )
+    .await;
+    let result = match selection {
+        Ok((discovery, selected, timing, _)) => {
+            assert_eq!(&selected, route);
+            let request = RunRequest {
+                ticket: 1,
+                job: 1,
+                turn: 1,
+                agent: "claude".into(),
+                prompt: "fixture".into(),
+                images: Vec::new(),
+                cwd: fixture.data.path().into(),
+                route: route.clone(),
+                profile: "full".into(),
+                writable: true,
+                session_id: None,
+                bus: None,
+            };
+            run_selected(
+                fixture.sys.clone(),
+                customs,
+                request,
+                Arc::new(LaunchHost),
+                emit,
+                cancel,
+                false,
+                discovery,
+                selected,
+                "danger-full-access",
+                timing,
+            )
+            .await
+        }
+        Err(error) => Err(error),
+    };
+    let mut kinds = Vec::new();
+    let mut misses = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        if let sa_engine::adapter::AdapterEvent::Journal { kind, data } = event {
+            if kind == "catalog.probe_miss" {
+                misses.push(data);
+            }
+            kinds.push(kind);
+        }
+    }
+    assert_eq!(
+        kinds.first().map(String::as_str),
+        Some("catalog.probe_miss")
+    );
+    assert_eq!(misses.len(), 1);
+    let diagnostic = misses.pop().unwrap();
+    assert_eq!(diagnostic["provider"], route.provider);
+    assert_eq!(diagnostic["model"], route.model);
+    (result, diagnostic)
+}
+
+#[tokio::test]
+async fn launch_probe_timeout_then_success_records_both_attempts_and_launches() {
+    let (result, event, slot, requests) = launch_probe_fixture(
+        vec![HttpReply::Timeout, HttpReply::Model(LAUNCH_MODEL)],
+        false,
+        false,
+    )
+    .await;
+    assert_eq!(result.unwrap().text, "fixture launched");
+    assert_eq!(requests, 2);
+    assert_eq!(event["continued"], false);
+    let attempts = event["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0]["reused"], false);
+    assert_eq!(attempts[0]["slots"][&slot]["timeout"], true);
+    assert!(attempts[0]["slots"][&slot]["elapsed_ms"].as_u64().unwrap() > 0);
+    assert_eq!(attempts[1]["slots"][&slot]["http_status"], 200);
+    assert_eq!(attempts[1]["slots"][&slot]["model_count"], 1);
+}
+
+#[tokio::test]
+async fn launch_probe_retries_http_408() {
+    let (result, event, slot, requests) = launch_probe_fixture(
+        vec![
+            HttpReply::Status("408 Request Timeout"),
+            HttpReply::Model(LAUNCH_MODEL),
+        ],
+        false,
+        false,
+    )
+    .await;
+    assert_eq!(result.unwrap().text, "fixture launched");
+    assert_eq!(requests, 2);
+    assert_eq!(event["continued"], false);
+    let attempts = event["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0]["slots"][&slot]["http_status"], 408);
+    assert_eq!(attempts[1]["slots"][&slot]["http_status"], 200);
+}
+
+#[tokio::test]
+async fn launch_probe_two_timeouts_continue_on_the_engine_route() {
+    let (result, event, slot, requests) =
+        launch_probe_fixture(vec![HttpReply::Timeout], false, false).await;
+    assert_eq!(result.unwrap().text, "fixture launched");
+    assert_eq!(requests, 2);
+    assert_eq!(event["continued"], true);
+    let attempts = event["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 2);
+    assert!(
+        attempts
+            .iter()
+            .all(|attempt| attempt["slots"][&slot]["timeout"] == true)
+    );
+}
+
+#[tokio::test]
+async fn launch_probe_definitive_model_misses_keep_the_original_error() {
+    for (reply, status, count) in [
+        (HttpReply::Model("a-different-model"), 200, json!(1)),
+        (HttpReply::Empty, 200, json!(0)),
+        (HttpReply::Status("401 Unauthorized"), 401, Value::Null),
+        (HttpReply::Status("403 Forbidden"), 403, Value::Null),
+        (HttpReply::Status("404 Not Found"), 404, Value::Null),
+    ] {
+        let (result, event, slot, requests) = launch_probe_fixture(vec![reply], false, false).await;
+        let error = result.unwrap_err();
+        assert_eq!(error.message, MODEL_MISS);
+        assert_eq!(error.code.as_deref(), Some(CODE_ROUTE_PROBE_FAILED));
+        assert_eq!(requests, 1);
+        assert_eq!(event["continued"], false);
+        assert_eq!(event["attempts"][0]["slots"][&slot]["http_status"], status);
+        assert_eq!(event["attempts"][0]["slots"][&slot]["model_count"], count);
+    }
+}
+
+#[tokio::test]
+async fn launch_probe_retry_that_becomes_definitive_does_not_continue() {
+    let (result, event, slot, requests) = launch_probe_fixture(
+        vec![
+            HttpReply::Status("503 Service Unavailable"),
+            HttpReply::Status("403 Forbidden"),
+        ],
+        false,
+        false,
+    )
+    .await;
+    assert_eq!(result.unwrap_err().message, MODEL_MISS);
+    assert_eq!(requests, 2);
+    assert_eq!(event["continued"], false);
+    assert_eq!(event["attempts"][1]["slots"][&slot]["http_status"], 403);
+}
+
+#[tokio::test]
+async fn launch_probe_retries_transient_custom_effort_but_keeps_definitive_effort_error() {
+    let (result, event, slot, requests) = launch_probe_fixture(
+        vec![
+            HttpReply::Status("429 Too Many Requests"),
+            HttpReply::Status("503 Service Unavailable"),
+        ],
+        true,
+        true,
+    )
+    .await;
+    assert_eq!(result.unwrap().text, "fixture launched");
+    assert_eq!(requests, 2);
+    assert_eq!(event["continued"], true);
+    assert_eq!(event["attempts"][0]["slots"][&slot]["http_status"], 429);
+    assert_eq!(event["attempts"][1]["slots"][&slot]["http_status"], 503);
+
+    let (result, event, _, requests) =
+        launch_probe_fixture(vec![HttpReply::Model(LAUNCH_MODEL)], true, true).await;
+    assert_eq!(result.unwrap_err().message, EFFORT_MISS);
+    assert_eq!(requests, 1);
+    assert_eq!(event["continued"], false);
+}
+
+#[tokio::test]
+async fn launch_probe_retries_official_initialize_timeout_but_not_confirmed_logout() {
+    let mut fixture = Fixture::new();
+    let blocked = fixture.data.path().join("first-init-blocked");
+    fixture
+        .sys
+        .set("FIXTURE_BLOCK_FIRST_INIT", blocked.to_string_lossy());
+    let route = Route {
+        provider: official_record().id(),
+        model: "official-model".into(),
+        mode: "cli".into(),
+        reasoning_effort: Some("high".into()),
+        options: Default::default(),
+    };
+    let exe = fixture.cli(json!({"loggedIn":true,"apiProvider":"firstParty"}), None);
+    let (result, event) =
+        run_fixture_route(&fixture, exe, vec![], &route, &ProbeCache::new(None)).await;
+    assert!(blocked.exists());
+    assert_eq!(result.unwrap().text, "fixture launched");
+    assert_eq!(event["continued"], false);
+    let attempts = event["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0]["slots"][OFFICIAL_SLOT]["source"], "fresh");
+    assert_eq!(attempts[0]["slots"][OFFICIAL_SLOT]["timeout"], true);
+    assert_eq!(attempts[0]["slots"][OFFICIAL_SLOT]["login_verified"], true);
+    assert_eq!(attempts[1]["slots"][OFFICIAL_SLOT]["timeout"], false);
+    assert_eq!(attempts[1]["slots"][OFFICIAL_SLOT]["model_count"], 1);
+
+    let exe = fixture.cli(json!({"loggedIn":false,"apiProvider":"firstParty"}), None);
+    let (result, event) =
+        run_fixture_route(&fixture, exe, vec![], &route, &ProbeCache::new(None)).await;
+    assert_eq!(result.unwrap_err().message, MODEL_MISS);
+    assert_eq!(event["continued"], false);
+    let attempts = event["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(
+        attempts[0]["slots"][OFFICIAL_SLOT]["outcome"],
+        "unavailable"
+    );
+    assert_eq!(attempts[0]["slots"][OFFICIAL_SLOT]["timeout"], false);
+    assert_eq!(attempts[0]["slots"][OFFICIAL_SLOT]["login_verified"], false);
+}
+
+#[tokio::test]
+async fn launch_probe_retries_auth_status_timeout_without_continuing_past_unverified_login() {
+    async fn exercise(recovers: bool) {
+        let mut fixture = Fixture::new();
+        let blocked = fixture.data.path().join("first-auth-blocked");
+        if recovers {
+            fixture.sys.set("FIXTURE_BLOCK_FIRST_AUTH", blocked.to_string_lossy());
+        }
+        let exe = fixture.cli(
+            json!({"loggedIn":true,"apiProvider":"firstParty"}),
+            (!recovers).then_some(blocked.as_path()),
+        );
+        let route = Route {
+            provider: official_record().id(),
+            model: "official-model".into(),
+            mode: "cli".into(),
+            reasoning_effort: Some("high".into()),
+            options: Default::default(),
+        };
+        let (result, event) =
+            run_fixture_route(&fixture, exe, vec![], &route, &ProbeCache::new(None)).await;
+        assert_eq!(event["continued"], false);
+        let attempts = event["attempts"].as_array().unwrap();
+        assert_eq!(attempts.len(), 2);
+        assert_eq!(attempts[0]["slots"][OFFICIAL_SLOT]["timeout"], true);
+        assert_eq!(attempts[0]["slots"][OFFICIAL_SLOT]["login_verified"], false);
+        assert_eq!(attempts[1]["slots"][OFFICIAL_SLOT]["timeout"], !recovers);
+        assert_eq!(attempts[1]["slots"][OFFICIAL_SLOT]["login_verified"], recovers);
+        if recovers {
+            assert!(blocked.exists());
+            assert_eq!(result.unwrap().text, "fixture launched");
+        } else {
+            assert_eq!(result.unwrap_err().message, MODEL_MISS);
+            assert!(!fixture.data.path().join("initialized").exists());
+        }
+    }
+    tokio::join!(exercise(true), exercise(false));
 }
 
 fn config(base: &str, auth: &str, token: &str) -> Value {
@@ -547,6 +967,10 @@ impl Fixture {
             [port],
         )
         .unwrap();
+        self.proxy_state(state);
+    }
+
+    fn proxy_state(&self, state: Value) {
         std::fs::write(
             self.data.path().join(".cc-switch/live-state.json"),
             json!({"version":1,"apps":{"claude":state}}).to_string(),
@@ -632,12 +1056,218 @@ async fn failed_stack_member_is_only_retried_when_the_gateway_route_needs_it() {
             reasoning_effort: None,
         };
         let probes = Probes::new(&cache, &key, true);
-        discover_with(&fixture.sys, None, &cancel, true, Some(&probes), Some(&route))
+        discover_with(&fixture.sys, None, &cancel, true, Some(&probes), Some(&route), None)
             .await
             .unwrap();
         assert_eq!(failed.count(), expected);
         assert_eq!(default.count(), 1);
         assert_eq!(listener.count(), 1);
+    }
+}
+
+fn stack_launch_route(
+    fixture: &Fixture,
+    listener: &HttpFixture,
+    member: &HttpFixture,
+    default_member: bool,
+) -> (Route, String) {
+    listener.release();
+    member.release();
+    let cfg = config(&member.base, "ANTHROPIC_API_KEY", LAUNCH_KEY);
+    fixture.row("member", "claude", cfg.clone(), "");
+    let default = if default_member { "member" } else { "default" };
+    fixture.proxy(
+        &listener.base,
+        json!({
+            "mode":"proxy","proxy_route":default,"stack":{
+                "enabled":true,"members":["default","member"],"keys":{"selected":"member"}
+            }
+        }),
+    );
+    let provider = configured_record(
+        "cc-switch",
+        "claude-proxy",
+        "CC Switch 路由",
+        &config(&listener.base, "ANTHROPIC_AUTH_TOKEN", "PROXY_MANAGED"),
+    )
+    .id();
+    let member_id = configured_record("claude", "member", "member", &cfg).id();
+    (
+        Route {
+            provider,
+            model: if default_member { LAUNCH_MODEL.into() } else { stack_id("selected", LAUNCH_MODEL) },
+            mode: "cli".into(),
+            reasoning_effort: None,
+            options: Default::default(),
+        },
+        probe_slot("provider", &json!(member_id)),
+    )
+}
+
+#[tokio::test]
+async fn launch_probe_keeps_the_stack_members_definitive_answer_when_the_listener_fails() {
+    for (replies, expected) in [
+        (
+            vec![HttpReply::ModelWithLowEffort(LAUNCH_MODEL)],
+            EFFORT_MISS,
+        ),
+        (vec![HttpReply::Model("another-member-model")], MODEL_MISS),
+        (
+            vec![
+                HttpReply::Empty,
+                HttpReply::Status("503 Service Unavailable"),
+            ],
+            MODEL_MISS,
+        ),
+    ] {
+        let fixture = Fixture::new();
+        let listener = HttpFixture::new(None, true);
+        let member = HttpFixture::scripted(None, replies);
+        let (mut route, member_slot) = stack_launch_route(&fixture, &listener, &member, false);
+        route.reasoning_effort = Some("high".into());
+        let listener_slot = probe_slot("provider", &json!(route.provider));
+        let (result, event) = run_fixture_route(
+            &fixture,
+            fixture.turn_cli(),
+            vec![],
+            &route,
+            &ProbeCache::new(None),
+        )
+        .await;
+        assert_eq!(result.unwrap_err().message, expected);
+        assert_eq!(listener.count(), 2);
+        assert_eq!(event["continued"], false);
+        let attempts = event["attempts"].as_array().unwrap();
+        assert_eq!(attempts.len(), 2);
+        assert_eq!(attempts[0]["slots"][&member_slot]["http_status"], 200);
+        assert!(
+            attempts
+                .iter()
+                .all(|attempt| attempt["slots"][&listener_slot]["http_status"] == 503)
+        );
+    }
+}
+
+#[tokio::test]
+async fn launch_probe_refreshes_the_stale_selected_stack_member() {
+    let fixture = Fixture::new();
+    let listener = HttpFixture::new(None, false);
+    let member = HttpFixture::scripted(
+        None,
+        vec![
+            HttpReply::Model("old-member-model"),
+            HttpReply::Model(LAUNCH_MODEL),
+        ],
+    );
+    let (route, member_slot) = stack_launch_route(&fixture, &listener, &member, false);
+    let exe = fixture.turn_cli();
+    let cache = ProbeCache::new(None);
+    let key = probe_key(&fixture.sys, Some(&exe), &[]);
+    let probes = Probes::new(&cache, &key, false);
+    let initial = discover_with(
+        &fixture.sys,
+        Some(exe.clone()),
+        &CancellationToken::new(),
+        true,
+        Some(&probes),
+        Some(&route),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        select(&initial.catalog, &route).unwrap_err().message,
+        MODEL_MISS
+    );
+    assert_eq!(member.count(), 1);
+    // Only the member should be stale. A cached listener would independently
+    // trigger the existing full refresh and mask a missing member dependency.
+    let listener_slot = probe_slot("provider", &json!(route.provider));
+    cache
+        .evict_used(&key, &probes.observed(&[&listener_slot]))
+        .await;
+
+    let (result, event) = run_fixture_route(&fixture, exe, vec![], &route, &cache).await;
+    assert_eq!(result.unwrap().text, "fixture launched");
+    assert_eq!(member.count(), 2);
+    assert_eq!(event["continued"], false);
+    let attempts = event["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0]["slots"][&listener_slot]["source"], "fresh");
+    assert_eq!(attempts[0]["slots"][&member_slot]["source"], "reused");
+    assert_eq!(attempts[1]["slots"][&member_slot]["source"], "fresh");
+    assert_eq!(attempts[1]["slots"][&member_slot]["http_status"], 200);
+}
+
+#[tokio::test]
+async fn launch_probe_checks_the_default_stack_member_for_unprefixed_models() {
+    for (reply, expected) in [
+        (HttpReply::Model("another-member-model"), MODEL_MISS),
+        (HttpReply::ModelWithLowEffort(LAUNCH_MODEL), EFFORT_MISS),
+    ] {
+        let fixture = Fixture::new();
+        let listener = HttpFixture::new(None, true);
+        let member = HttpFixture::scripted(None, vec![reply]);
+        let (mut route, member_slot) = stack_launch_route(&fixture, &listener, &member, true);
+        route.reasoning_effort = Some("high".into());
+        let (result, event) = run_fixture_route(
+            &fixture, fixture.turn_cli(), vec![], &route, &ProbeCache::new(None),
+        ).await;
+        assert_eq!(result.unwrap_err().message, expected);
+        assert_eq!(listener.count(), 2);
+        assert_eq!(event["continued"], false);
+        let attempts = event["attempts"].as_array().unwrap();
+        assert_eq!(attempts.len(), 2);
+        assert_eq!(attempts[0]["slots"][&member_slot]["http_status"], 200);
+    }
+}
+
+#[tokio::test]
+async fn launch_probe_refuses_a_deleted_or_disabled_stack_mapping() {
+    for stack in [
+        json!({"enabled":true,"members":["default","member"],"keys":{}}),
+        json!({"enabled":false,"members":["default","member"],"keys":{"selected":"member"}}),
+    ] {
+        let fixture = Fixture::new();
+        let listener = HttpFixture::scripted(None, vec![
+            HttpReply::Model("listener-model"),
+            HttpReply::Status("503 Service Unavailable"),
+        ]);
+        let member = HttpFixture::scripted(None, vec![HttpReply::Model(LAUNCH_MODEL)]);
+        let (route, _) = stack_launch_route(&fixture, &listener, &member, false);
+        let exe = fixture.turn_cli();
+        let admitted = discover(&fixture.sys, Some(exe.clone()), &CancellationToken::new()).await.unwrap();
+        assert_eq!(select(&admitted.catalog, &route).unwrap(), route);
+        fixture.proxy_state(json!({"mode":"proxy","proxy_route":"default","stack":stack}));
+
+        let (result, event) =
+            run_fixture_route(&fixture, exe, vec![], &route, &ProbeCache::new(None)).await;
+        assert_eq!(result.unwrap_err().message, MODEL_MISS);
+        assert_eq!(listener.count(), 2, "one admission probe and one launch probe");
+        assert_eq!(event["continued"], false);
+        let attempts = event["attempts"].as_array().unwrap();
+        assert_eq!(attempts.len(), 1);
+        let listener_slot = probe_slot("provider", &json!(route.provider));
+        assert_eq!(attempts[0]["slots"][&listener_slot]["http_status"], 503);
+    }
+}
+
+#[tokio::test]
+async fn launch_probe_can_continue_for_a_mapped_member_after_transient_failures() {
+    for default_member in [false, true] {
+        let fixture = Fixture::new();
+        let listener = HttpFixture::new(None, true);
+        let member = HttpFixture::new(None, true);
+        let (route, member_slot) = stack_launch_route(&fixture, &listener, &member, default_member);
+        let (result, event) = run_fixture_route(
+            &fixture, fixture.turn_cli(), vec![], &route, &ProbeCache::new(None),
+        ).await;
+        assert_eq!(result.unwrap().text, "fixture launched");
+        assert_eq!((listener.count(), member.count()), (2, 2));
+        assert_eq!(event["continued"], true);
+        let attempts = event["attempts"].as_array().unwrap();
+        assert_eq!(attempts.len(), 2);
+        assert_eq!(attempts[1]["slots"][&member_slot]["http_status"], 503);
     }
 }
 
