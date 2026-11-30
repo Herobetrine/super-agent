@@ -664,8 +664,6 @@ async fn failure_cancel_and_wall_deadline_capture_final_bytes_and_hold_writer_ex
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reaching_the_retention_limit_deletes_only_the_oldest_refs() {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
     let f = Fx::new(script(|_| async { Ok("done".into()) }), t1_catalog());
     f.reserve_git_fixture().await;
     let ticket = f.create(f.params().profile("partial")).await;
@@ -701,34 +699,14 @@ async fn reaching_the_retention_limit_deletes_only_the_oldest_refs() {
     f.engine.db().tx(|q| q.run("INSERT INTO turn_checkpoints(id,ticket,job,turn,phase,cwd,main_tree,ref,commit_id,tree,state,elapsed_ms,created,common_dir)
         VALUES(0,?,?,499,'end',?,0,?,?,?,'captured',0,0,?)", &[&ticket,&job,&worktree.to_string_lossy().as_ref(),&lost_ref,&lost_commit,&tree,&source.join(".git").to_string_lossy().as_ref()])).unwrap();
     gone.close().unwrap();
-    // Fill the quota without spawning hundreds of turns.
-    let mut child = Command::new("git")
-        .current_dir(&f.project)
-        .args(["update-ref", "--stdin"])
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_INDEX_FILE")
-        .env_remove("GIT_WORK_TREE")
-        .stdin(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut input = child.stdin.take().unwrap();
-    f.engine.db().tx(|q| {
-        for turn in 500_i64..697 {
-            let reference=format!("refs/sa/checkpoints/t{ticket}/j{job}/{turn}-end");
-            writeln!(input,"create {reference} {head}")?;
-            q.run("INSERT INTO turn_checkpoints(ticket,job,turn,phase,cwd,main_tree,ref,commit_id,tree,state,elapsed_ms,created)
-                VALUES(?,?,?,'end',?,1,?,?,?,'captured',0,0)",&[&ticket,&job,&turn,&f.project.to_string_lossy().as_ref(),&reference,&head,&tree])?;
-        }
-        Ok(())
-    }).unwrap();
-    drop(input);
-    assert!(child.wait().unwrap().success());
+    seed_legacy_refs(&f, ticket, 197);
     f.engine.follow(ticket, "third", false).unwrap();
     completed(&f, ticket).await;
     let rows = points(&f, ticket);
     assert_eq!(rows.len(), 204);
     assert!(rows[0].reason.is_some(), "{:?}", rows[0]);
-    assert!(rows[..4].iter().all(|p| p.state == "pruned"));
+    assert_eq!(rows[0].state, "pending_prune");
+    assert!(rows[1..4].iter().all(|p| p.state == "pruned"));
     assert!(rows[4..].iter().all(|p| p.state == "captured"));
     let reachable = text(git(&f.project, &["rev-list", "--all"]));
     for old in &original[..3] {
@@ -925,9 +903,13 @@ async fn five_second_deadline_kills_git_waiting_for_a_real_ref_lock() {
     let ticket = f.create(f.params().profile("partial")).await;
     let job = f.engine.root(ticket).unwrap()["id"].as_i64().unwrap();
     git(&f.project, &["config", "core.filesRefLockTimeout", "30000"]);
-    let dir = f
-        .project
-        .join(format!(".git/refs/sa/checkpoints/t{ticket}/j{job}"));
+    let journal = fs::canonicalize(&f.data).unwrap();
+    let journal = journal.to_str().unwrap();
+    let digest = format!("{:x}", Sha256::digest(journal.as_bytes()));
+    let dir = f.project.join(format!(
+        ".git/refs/sa/checkpoints/{}/t{ticket}/j{job}",
+        &digest[..32]
+    ));
     fs::create_dir_all(&dir).unwrap();
     // Hold project preparation until admission has allocated the execution ID.
     use sha2::{Digest, Sha256};
@@ -966,4 +948,336 @@ async fn five_second_deadline_kills_git_waiting_for_a_real_ref_lock() {
     );
     assert_eq!(fs::read(ref_lock).unwrap(), b"owned by fixture");
     f.engine.close().await;
+}
+
+fn assert_blob_never_written(repo: &Path, sentinel: &Path) {
+    let oid = text(git(
+        repo,
+        &["hash-object", "--no-filters", sentinel.to_str().unwrap()],
+    ));
+    let reachable = text(git(
+        repo,
+        &["rev-list", "--objects", "--glob=refs/sa/checkpoints/*"],
+    ));
+    assert!(!reachable.is_empty());
+    assert!(
+        !reachable
+            .lines()
+            .any(|line| line.split_whitespace().next() == Some(&oid))
+    );
+    let exists = std::process::Command::new("git")
+        .current_dir(repo)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .args(["cat-file", "-e", &oid])
+        .status()
+        .unwrap();
+    assert!(
+        !exists.success(),
+        "unreachable sentinel blob was written: {oid}"
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn capture_excludes_junction_and_never_stores_its_target() {
+    let f = Fx::new(script(|_| async { Ok("done".into()) }), t1_catalog());
+    f.reserve_git_fixture().await;
+    let ticket = f.create(f.params().profile("partial")).await;
+    let outside = tempfile::tempdir().unwrap();
+    let sentinel = outside.path().join("sentinel");
+    fs::write(
+        &sentinel,
+        b"outside junction sentinel for checkpoint capture",
+    )
+    .unwrap();
+    let junction = f.project.join("alias[1]");
+    // Even entries seeded in the private index from HEAD must disappear.
+    fs::create_dir(&junction).unwrap();
+    fs::write(junction.join("old"), "old tracked content").unwrap();
+    git(&f.project, &["add", "--", "alias[1]/old"]);
+    git(&f.project, &["commit", "-qm", "prior ordinary directory"]);
+    fs::remove_file(junction.join("old")).unwrap();
+    fs::remove_dir(&junction).unwrap();
+    assert!(
+        std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&junction)
+            .arg(outside.path())
+            .status()
+            .unwrap()
+            .success()
+    );
+    f.engine.start().unwrap();
+    completed(&f, ticket).await;
+    fs::remove_dir(junction).unwrap();
+    let rows = points(&f, ticket);
+    assert_eq!(rows.len(), 2);
+    for r in &rows {
+        assert_eq!(r.state, "captured", "{r:?}");
+        assert!(
+            git(
+                &f.project,
+                &[
+                    "--literal-pathspecs",
+                    "ls-tree",
+                    r.tree.as_deref().unwrap(),
+                    "--",
+                    "alias[1]"
+                ]
+            )
+            .is_empty()
+        );
+    }
+    // Still reported after the junction disappears from the live directory.
+    let preview = f.engine.checkpoint_preview(rows[0].id).unwrap();
+    assert!(preview.excluded_paths.contains("alias[1]"));
+    assert_blob_never_written(&f.project, &sentinel);
+    f.engine.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn flattened_gitlink_does_not_make_existing_files_deletable() {
+    let f = Fx::new(
+        script(|ctx| async move {
+            let root = &ctx.req.cwd;
+            fs::rename(
+                root.join("nested/.git"),
+                root.parent().unwrap().join("inner-admin"),
+            )
+            .unwrap();
+            fs::write(root.join("ordinary"), "authored").unwrap();
+            Ok("done".into())
+        }),
+        t1_catalog(),
+    );
+    f.reserve_git_fixture().await;
+    let ticket = f.create(f.params().profile("partial")).await;
+    let nested = f.project.join("nested");
+    fs::create_dir(&nested).unwrap();
+    git(&nested, &["init", "-q"]);
+    fs::write(nested.join("keep"), "existing local file").unwrap();
+    git(&nested, &["add", "."]);
+    git(&nested, &["commit", "-qm", "inner"]);
+    git(&f.project, &["add", "nested"]);
+    git(&f.project, &["commit", "-qm", "outer gitlink"]);
+    f.engine.start().unwrap();
+    completed(&f, ticket).await;
+    let rows = points(&f, ticket);
+    assert_eq!(rows.len(), 2);
+    assert!(
+        text(git(
+            &f.project,
+            &["ls-tree", rows[0].tree.as_deref().unwrap(), "nested"]
+        ))
+        .starts_with("160000 ")
+    );
+    assert_eq!(
+        git(
+            &f.project,
+            &[
+                "cat-file",
+                "blob",
+                &format!("{}:nested/keep", rows[1].tree.as_deref().unwrap())
+            ]
+        ),
+        b"existing local file"
+    );
+    // Exercise the gitlink in the tree independently of the scanner’s exclusion list.
+    f.engine.db().tx(|q| q.run("UPDATE turn_checkpoints SET ignored=json_set(ignored,'$.excluded',json('[]')) WHERE ticket=?", &[&ticket])).unwrap();
+    let p = f.engine.checkpoint_preview(rows[0].id).unwrap();
+    assert_eq!(
+        p.files.iter().map(|c| c.path.as_str()).collect::<Vec<_>>(),
+        ["ordinary"]
+    );
+    assert!(p.external_changes.iter().any(|c| c.path == "nested/keep"));
+    assert_eq!(
+        f.engine
+            .checkpoint_restore(rows[0].id, selected(&["nested/keep"]), &p.token)
+            .unwrap_err()
+            .downcast::<RestoreError>()
+            .unwrap(),
+        RestoreError::UnauthorizedPath
+    );
+    assert_eq!(
+        fs::read(nested.join("keep")).unwrap(),
+        b"existing local file"
+    );
+    // A genuine old capture cannot prove which regular blobs came through
+    // reparse points. Its differences remain readable but cannot be applied.
+    f.engine.db().tx(|q| q.run("UPDATE turn_checkpoints SET ignored=json_remove(ignored,'$.excluded') WHERE ticket=?", &[&ticket])).unwrap();
+    let old = f.engine.checkpoint_preview(rows[0].id).unwrap();
+    assert!(old.files.is_empty());
+    assert!(old.external_changes.iter().any(|c| c.path == "ordinary"));
+    f.engine.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn in_project_journal_is_absent_from_every_checkpoint_tree() {
+    let f = Fx::new(script(|_| async { Ok("done".into()) }), t1_catalog());
+    f.reserve_git_fixture().await;
+    let repo = f.dir.path();
+    git(repo, &["init", "-q"]);
+    let sentinel = f.data.join("private.txt");
+    fs::write(&sentinel, "previously tracked public value").unwrap();
+    git(repo, &["add", "state/private.txt"]);
+    git(repo, &["commit", "-qm", "base"]);
+    fs::write(&sentinel, "journal secret that must never enter git").unwrap();
+    assert!(f.data.join("hub.sqlite3").is_file());
+    let mut params = f.params().profile("partial");
+    params.cwd = repo.to_owned();
+    let ticket = f.begin(params).await;
+    completed(&f, ticket).await;
+    let rows = points(&f, ticket);
+    assert_eq!(rows.len(), 2);
+    for r in rows {
+        assert_eq!(r.state, "captured", "{r:?}");
+        assert!(
+            git(
+                repo,
+                &["ls-tree", r.tree.as_deref().unwrap(), "--", "state"]
+            )
+            .is_empty()
+        );
+        let p = f.engine.checkpoint_preview(r.id).unwrap();
+        assert!(p.excluded_paths.contains("state"));
+    }
+    assert_blob_never_written(repo, &sentinel);
+    f.engine.close().await;
+}
+
+// Populate real old-format refs without running hundreds of adapter turns.
+fn seed_legacy_refs(f: &Fx, ticket: i64, count: i64) -> Vec<String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let job = f.engine.root(ticket).unwrap()["id"].as_i64().unwrap();
+    let head = text(git(&f.project, &["rev-parse", "HEAD"]));
+    let tree = text(git(&f.project, &["rev-parse", "HEAD^{tree}"]));
+    let mut child = Command::new("git")
+        .current_dir(&f.project)
+        .args(["update-ref", "--stdin"])
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let refs = f.engine.db().tx(|q| {
+        let mut refs = Vec::new();
+        for turn in 1000..1000 + count {
+            let name = format!("refs/sa/checkpoints/t{ticket}/j{job}/{turn}-end");
+            writeln!(input, "create {name} {head}")?;
+            q.run("INSERT INTO turn_checkpoints(ticket,job,turn,phase,cwd,main_tree,ref,commit_id,tree,state,elapsed_ms,created)
+                VALUES(?,?,?,'end',?,1,?,?,?,'captured',0,0)", &[&ticket,&job,&turn,&f.project.to_string_lossy().as_ref(),&name,&head,&tree])?;
+            refs.push(name);
+        }
+        Ok(refs)
+    }).unwrap();
+    drop(input);
+    assert!(child.wait().unwrap().success());
+    refs
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_prune_retries_on_capture_and_on_restart_below_quota() {
+    let mut f = Fx::new(script(|_| async { Ok("done".into()) }), t1_catalog());
+    f.reserve_git_fixture().await;
+    git(&f.project, &["init", "-q", "--ref-format=files"]);
+    git(&f.project, &["config", "core.filesRefLockTimeout", "0"]);
+    let ticket = f.create(f.params().profile("partial")).await;
+    let refs = seed_legacy_refs(&f, ticket, 200);
+    let lock = |i: usize| f.project.join(".git").join(format!("{}.lock", refs[i]));
+    let (lock0, lock1) = (lock(0), lock(1));
+    fs::write(&lock0, "held").unwrap();
+    fs::write(&lock1, "held").unwrap();
+    f.engine.start().unwrap();
+    completed(&f, ticket).await;
+    let rows = points(&f, ticket);
+    for (i, row) in rows[..2].iter().enumerate() {
+        assert_eq!(row.state, "pending_prune", "{row:?}");
+        assert!(row.reason.is_some());
+        assert_eq!(
+            text(git(&f.project, &["rev-parse", "--verify", &refs[i]])),
+            row.commit_id.as_deref().unwrap()
+        );
+    }
+    fs::remove_file(lock0).unwrap();
+    f.engine
+        .follow(ticket, "retry on next capture", false)
+        .unwrap();
+    completed(&f, ticket).await;
+    let rows = points(&f, ticket);
+    assert_eq!(rows[0].state, "pruned");
+    assert_eq!(rows[1].state, "pending_prune");
+    assert!(git(&f.project, &["for-each-ref", &refs[0]]).is_empty());
+    assert_eq!(rows.iter().filter(|r| r.state == "captured").count(), 200);
+    fs::remove_file(lock1).unwrap();
+    f.restart(quiet()).await;
+    assert_eq!(points(&f, ticket)[1].state, "pruned");
+    assert!(git(&f.project, &["for-each-ref", &refs[1]]).is_empty());
+    f.engine.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn separate_journals_own_distinct_refs_and_still_prune_legacy_names() {
+    let a = Fx::new(script(|_| async { Ok("done".into()) }), t1_catalog());
+    let mut b = Fx::new(script(|_| async { Ok("done".into()) }), t1_catalog());
+    a.reserve_git_fixture().await;
+    git(&a.project, &["init", "-q"]);
+    git(&a.project, &["commit", "--allow-empty", "-qm", "base"]);
+    let first = a.create(a.params().profile("partial")).await;
+    let mut params = b.params().profile("partial");
+    params.cwd = a.project.clone();
+    let second = b.create(params).await;
+    assert_eq!(first, second);
+    let old = seed_legacy_refs(&a, first, 200);
+    let legacy = points(&a, first);
+    assert_eq!(legacy[0].reference.as_ref(), Some(&old[0]));
+    b.engine.start().unwrap();
+    completed(&b, second).await;
+    a.engine.start().unwrap();
+    completed(&a, first).await;
+    let rows = points(&a, first);
+    let other = points(&b, second);
+    assert_eq!(rows.len(), 202);
+    assert_eq!(other.len(), 2);
+    for (one, two) in rows[200..].iter().zip(&other) {
+        assert_eq!(
+            (one.job, one.turn, one.attempt, &one.phase),
+            (two.job, two.turn, two.attempt, &two.phase)
+        );
+        assert_ne!(one.namespace, two.namespace);
+        assert_ne!(one.reference, two.reference);
+        for row in [one, two] {
+            assert_eq!(row.state, "captured", "{row:?}");
+            assert_eq!(
+                text(git(
+                    &a.project,
+                    &["rev-parse", "--verify", row.reference.as_deref().unwrap()]
+                )),
+                row.commit_id.as_deref().unwrap()
+            );
+        }
+    }
+    for (r, name) in rows[..2].iter().zip(old) {
+        assert_eq!(r.state, "pruned");
+        assert!(git(&a.project, &["for-each-ref", &name]).is_empty());
+    }
+    b.restart(quiet()).await;
+    b.engine
+        .follow(second, "same journal after restart", false)
+        .unwrap();
+    b.engine.start().unwrap();
+    completed(&b, second).await;
+    let reopened = points(&b, second);
+    assert_eq!(reopened.len(), 4);
+    assert!(
+        reopened
+            .iter()
+            .all(|row| row.state == "captured" && row.namespace == other[0].namespace)
+    );
+    a.engine.close().await;
+    b.engine.close().await;
 }

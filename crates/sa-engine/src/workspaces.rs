@@ -262,6 +262,7 @@ pub(crate) fn checkpoint_git(
         "-c", "core.sparseCheckout=false", "-c", "core.attributesFile=", "-c", "core.safecrlf=false"];
     flags.extend_from_slice(args);
     let mut cmd = check_command(cwd, &git_argv(&flags))?;
+    for key in ["GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS"] { cmd.env_remove(key); }
     if let Some(input) = stdin { cmd.stdin(input); }
     if let Some(index) = index {
         // Keep the canonical path for containment checks. Git for Windows

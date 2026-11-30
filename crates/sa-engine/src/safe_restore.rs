@@ -187,7 +187,7 @@ pub fn unfinished(store: &Path) -> Result<Vec<PathBuf>> {
     Ok(pending)
 }
 
-fn is_link(meta: &fs::Metadata) -> bool {
+pub(crate) fn is_link(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -345,7 +345,7 @@ mod platform {
     }
 }
 
-fn pinned_directories(path: &Path) -> Result<Vec<File>> {
+pub(crate) fn pinned_directories(path: &Path) -> Result<Vec<File>> {
     #[cfg(windows)]
     {
         let mut ancestors: Vec<_> = path
