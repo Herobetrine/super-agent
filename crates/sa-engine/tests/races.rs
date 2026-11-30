@@ -134,6 +134,7 @@ impl Race {
             t1_catalog(),
             opts,
         );
+        fx.reserve_git_fixture().await;
         // The startup tick admits only the initial root, so the tests own all
         // subsequent passes until a restart.
         let ticket = fx.begin(fx.params().profile("full")).await;
@@ -179,7 +180,10 @@ impl Race {
                 }
                 self.fx.engine.step();
                 assert_eq!(self.fx.engine.fault(), None);
-                tokio::task::yield_now().await;
+                tokio::select! {
+                    call = self.calls.recv() => return call.expect("adapter channel closed"),
+                    () = tokio::time::sleep(Duration::from_millis(5)) => {}
+                }
             }
         })
         .await
@@ -191,7 +195,7 @@ impl Race {
         tokio::time::timeout(LIMIT, async {
             while self.fx.int(sql) != expected {
                 assert_eq!(self.fx.engine.fault(), None);
-                tokio::task::yield_now().await;
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
@@ -1066,7 +1070,7 @@ async fn cancel_and_child_reply_commit_have_one_winner_in_either_order() {
         race.state(child_id, state).await;
         tokio::time::timeout(LIMIT, async {
             while race.fx.engine.active_count() != 0 {
-                tokio::task::yield_now().await;
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await

@@ -251,6 +251,44 @@ fn check_command(cwd: &Path, argv: &[String]) -> Result<Command> {
     Ok(cmd)
 }
 
+/// Checkpoint Git is the only caller that can install its own private index.
+/// stdout is binary (NUL-delimited paths and blobs); never mix stderr into it.
+pub(crate) fn checkpoint_git(
+    cwd: &Path, args: &[&str], index: Option<&Path>, deadline: Instant, limit: usize, stdin: Option<fs::File>,
+) -> Result<CommandOutput> {
+    use std::io::Read;
+    let mut flags = vec!["--no-replace-objects", "--literal-pathspecs", "-c", "core.autocrlf=false",
+        "-c", "core.splitIndex=false", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false",
+        "-c", "core.sparseCheckout=false", "-c", "core.attributesFile=", "-c", "core.safecrlf=false"];
+    flags.extend_from_slice(args);
+    let mut cmd = check_command(cwd, &git_argv(&flags))?;
+    for key in ["GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS"] { cmd.env_remove(key); }
+    if let Some(input) = stdin { cmd.stdin(input); }
+    if let Some(index) = index {
+        // Keep the canonical path for containment checks. Git for Windows
+        // cannot create index.lock from a verbatim path in GIT_INDEX_FILE.
+        cmd.env("GIT_INDEX_FILE", crate::services::strip_verbatim(index.to_owned()));
+    }
+    cmd.env("GIT_ATTR_NOSYSTEM", "1").env("GIT_OPTIONAL_LOCKS", "0");
+    let (reader, writer) = std::io::pipe()?;
+    cmd.stdout(writer).stderr(Stdio::null());
+    let remaining = deadline.checked_duration_since(Instant::now())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "检查点超时"))?;
+    let output = std::thread::Builder::new().name("checkpoint-git-output".into()).spawn(move || {
+        let mut bytes = Vec::new();
+        reader.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+        Ok::<_, io::Error>(bytes)
+    })?;
+    let mut result = wait_command(&mut cmd, remaining, Some(&|| Instant::now() >= deadline))?;
+    drop(cmd);
+    if result.timed_out || result.cancelled {
+        return Err(io::Error::new(io::ErrorKind::TimedOut, "检查点超时").into());
+    }
+    result.output = output.join().map_err(|_| anyhow::anyhow!("无法读取 Git 检查点输出"))??;
+    ensure!(result.output.len() <= limit, "检查点 Git 输出超过上限");
+    Ok(result)
+}
+
 fn retry_temp_file<T>(mut open: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     for delay_ms in [25, 50, 100, 200] {
         match open() {
@@ -297,16 +335,18 @@ fn wait_command(cmd: &mut Command, timeout: Duration, cancel: Option<&dyn Fn() -
     let mut cancelled = false;
     let mut timed_out = false;
     let status = loop {
+        let remaining = timeout.saturating_sub(start.elapsed());
+        let interval = remaining.min(Duration::from_millis(20));
+        let status = child.wait_for_exit(interval).context(crate::operations::ProcessUnconfirmed)?;
         if cancel.is_some_and(|check| check()) {
             cancelled = true;
             break None;
         }
-        if let Some(status) = child.try_wait().context(crate::operations::ProcessUnconfirmed)? { break Some(status); }
+        if status.is_some() { break status; }
         if start.elapsed() >= timeout {
             timed_out = true;
             break None;
         }
-        std::thread::sleep(Duration::from_millis(20));
     };
     child.shutdown().context(crate::operations::ProcessUnconfirmed)?;
     Ok(CommandOutput {

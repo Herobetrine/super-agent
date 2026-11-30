@@ -39,7 +39,31 @@ impl OwnedProcess {
         Ok(process)
     }
 
-    pub(super) fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+    pub(super) fn wait_for_exit(
+        &mut self,
+        duration: std::time::Duration,
+    ) -> std::io::Result<Option<ExitStatus>> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Foundation::{WAIT_FAILED, WAIT_TIMEOUT};
+            use windows_sys::Win32::System::Threading::WaitForSingleObject;
+            let ms = duration.as_millis().min(u128::from(u32::MAX - 1)) as u32;
+            // The Child owns this handle throughout the wait. Wake immediately
+            // on exit instead of sleeping a whole polling interval per Git step.
+            match unsafe { WaitForSingleObject(self.child.as_raw_handle().cast(), ms) } {
+                WAIT_FAILED => return Err(std::io::Error::last_os_error()),
+                WAIT_TIMEOUT => return Ok(None),
+                _ => {}
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            if let Some(status) = self.child.try_wait()? {
+                return Ok(Some(status));
+            }
+            std::thread::sleep(duration);
+        }
         self.child.try_wait()
     }
 

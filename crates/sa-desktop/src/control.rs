@@ -79,6 +79,13 @@ impl Server {
                     "cancel_job" => {
                         cancel_job(&engine, ticket, args)?;
                     }
+                    "checkpoint_restore" => {
+                        let id = owned(&engine, "turn_checkpoints", args["checkpoint"].as_i64(), ticket)?;
+                        let paths: Vec<String> = serde_json::from_value(args["paths"].clone())?;
+                        let scope = sa_engine::RestoreScope::Paths(paths);
+                        let token = text(&args["token"])?;
+                        tokio::task::block_in_place(|| engine.checkpoint_restore(id, scope, token))?;
+                    }
                     "stop" => {
                         engine.cancel(ticket)?;
                     }
@@ -237,17 +244,20 @@ fn read_request(path: &Path, expected_id: &str, generation: &str) -> Result<(Str
     let command = value["command"].as_str().unwrap_or_default();
     let ticket = value["ticket"].as_i64().unwrap_or_default();
     // Operator actions carry one `args` object; status and pause requests have none.
-    let operator = matches!(command, "cancel_job" | "answer" | "decide" | "retry" | "follow" | "confirm" | "revalidate");
+    let operator = matches!(command, "cancel_job" | "answer" | "decide" | "retry" | "follow" | "confirm" | "revalidate" | "checkpoint_restore");
     let args = value.get("args").cloned().unwrap_or(Value::Null);
     if object.len() != if operator { 6 } else { 5 }
         || (operator && !args.is_object())
         || value["generation"] != generation
         || value["version"] != 1
         || value["id"] != expected_id
-        || !matches!(command, "status" | "pause_after_handoff" | "resume" | "cancel_job" | "answer" | "decide" | "retry" | "follow" | "stop" | "confirm" | "revalidate")
+        || !matches!(command, "status" | "pause_after_handoff" | "resume" | "cancel_job" | "answer" | "decide" | "retry" | "follow" | "stop" | "confirm" | "revalidate" | "checkpoint_restore")
         || ticket <= 0
     {
         bail!("invalid request");
+    }
+    if command == "checkpoint_restore" {
+        text(&args["token"])?;
     }
     Ok((command.to_owned(), ticket, args))
 }
@@ -414,6 +424,7 @@ mod tests {
         let mut server = Server::open(data.path()).unwrap();
         let g = server.generation.clone();
         for (id, value) in [
+            ("unconfirmed", json!({"generation":g,"version":1,"id":"unconfirmed","command":"checkpoint_restore","ticket":1,"args":{"checkpoint":7,"paths":["file"]}})),
             ("noargs", json!({"generation":g,"version":1,"id":"noargs","command":"answer","ticket":1})),
             ("scalar", json!({"generation":g,"version":1,"id":"scalar","command":"retry","ticket":1,"args":5})),
             ("extra", json!({"generation":g,"version":1,"id":"extra","command":"status","ticket":1,"args":{}})),

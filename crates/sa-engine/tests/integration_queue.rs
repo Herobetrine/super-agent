@@ -82,6 +82,7 @@ fn writer() -> Script {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn candidate_waits_for_confirmation_survives_restart_and_rejects_stale_inputs() {
     let mut fx = Fx::new(writer(), t1_catalog());
+    fx.reserve_git_fixture().await;
     let ticket = setup(&fx, vec![passing()]).await;
     let baseline = git(&fx.project, &["rev-parse", "HEAD"]);
     wait(&fx, || {
@@ -238,6 +239,7 @@ async fn continued_prerequisite_supplies_latest_tree_and_dependents_run_together
         }),
         t1_catalog(),
     );
+    fx.reserve_git_fixture().await;
     let ticket = setup(&fx, vec![passing()]).await;
     wait(&fx, || {
         fx.shared.count(|call| call.packet["assignment"] == "b") == 1
@@ -322,6 +324,7 @@ async fn failed_candidate_repairs_original_session_and_exhaustion_finishes_after
             }),
             t1_catalog(),
         );
+        fx.reserve_git_fixture().await;
         let ticket = setup(&fx, vec![candidate_check()]).await;
         if repaired {
             wait(&fx, || {
@@ -382,6 +385,7 @@ async fn isolated_writer_starts_from_all_completed_prerequisite_branches_without
         }),
         t1_catalog(),
     );
+    fx.reserve_git_fixture().await;
     init(&fx.project);
     let ticket = fx.create(fx.params().profile("full")).await;
     fx.engine.set_isolated_writers(ticket, true).unwrap();
@@ -429,6 +433,7 @@ async fn partial_isolated_prerequisite_still_skips_its_dependent_writer() {
         }),
         t1_catalog(),
     );
+    fx.reserve_git_fixture().await;
     init(&fx.project);
     let ticket = fx.create(fx.params().profile("full")).await;
     fx.engine.set_isolated_writers(ticket, true).unwrap();
@@ -446,6 +451,7 @@ async fn partial_isolated_prerequisite_still_skips_its_dependent_writer() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn identical_candidate_tree_runs_the_checks_once_and_records_the_reuse() {
     let fx = Fx::new(writer(), t1_catalog());
+    fx.reserve_git_fixture().await;
     let marker = fx.dir.path().join("integration-runs.txt");
     let check = if cfg!(windows) {
         vec![
@@ -496,6 +502,7 @@ async fn isolated_writer_and_candidate_receive_configured_ignored_resources() {
         }),
         t1_catalog(),
     );
+    fx.reserve_git_fixture().await;
     init(&fx.project);
     std::fs::write(fx.project.join(".gitignore"), "gen/\ntmp/\n").unwrap();
     git(&fx.project, &["add", ".gitignore"]);
@@ -562,6 +569,7 @@ async fn confirmation_while_the_source_is_busy_publishes_between_turns() {
         }),
         t1_catalog(),
     );
+    fx.reserve_git_fixture().await;
     let ticket = setup(&fx, vec![passing()]).await;
     wait(&fx, || {
         fx.engine.integration_queue(ticket).unwrap().iter().any(|i| i.state == "awaiting_confirmation")
@@ -596,6 +604,7 @@ async fn confirmation_while_the_source_is_busy_publishes_between_turns() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn source_commit_after_confirmation_revalidates_and_merges_the_same_task() {
     let fx = Fx::new(writer(), t1_catalog());
+    fx.reserve_git_fixture().await;
     let ticket = setup(&fx, vec![passing()]).await;
     wait(&fx, || {
         fx.engine.integration_queue(ticket).unwrap().iter().any(|i| i.state == "awaiting_confirmation")

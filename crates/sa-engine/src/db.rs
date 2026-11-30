@@ -111,6 +111,7 @@ impl Db {
                 tx.execute_batch(crate::scm::SCHEMA)?;
                 sa_store::schema::init_triage(&tx)?;
                 tx.execute_batch(crate::checkpoints::SCHEMA)?;
+                crate::git_checkpoints::install_schema(&tx)?;
                 tx.execute_batch(crate::execution_policy::SCHEMA)?;
                 tx.execute_batch(sa_store::delivery::SCHEMA)?;
                 tx.execute_batch(sa_store::catalog_cache::SCHEMA)?;

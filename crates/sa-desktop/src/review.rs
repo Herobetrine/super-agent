@@ -9,16 +9,15 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use egui::{Label, RichText, Ui};
 use egui_phosphor::regular as icon;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use sa_engine::safe_restore::{Entry, FILE_CAP, digest, read_bounded, read_file, store_dir, validate_path};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{Read, Write};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 mod restore;
 
-const FILE_CAP: usize = 4 * 1024 * 1024;
 const TOTAL_CAP: usize = 64 * 1024 * 1024;
 const LIST_CAP: usize = 4 * 1024 * 1024;
 const PREVIEW_CAP: usize = 256 * 1024;
@@ -104,10 +103,6 @@ fn display_path(path: &str) -> String {
         .collect()
 }
 
-fn digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
-}
-
 fn display_time(captured: &str) -> String {
     chrono::DateTime::parse_from_rfc3339(captured)
         .map(|time| {
@@ -141,122 +136,6 @@ fn repository(cwd: &Path) -> Result<PathBuf> {
         text
     };
     fs::canonicalize(text).context("无法解析 Git 仓库目录")
-}
-
-fn validate_path(path: &str) -> Result<()> {
-    ensure!(!path.is_empty() && !path.contains('\0'), "无效文件路径");
-    ensure!(
-        Path::new(path)
-            .components()
-            .all(|c| matches!(c, Component::Normal(_))),
-        "文件路径越出项目目录"
-    );
-    ensure!(
-        path.split('/')
-            .all(|p| !p.is_empty() && p != "." && p != ".." && !p.eq_ignore_ascii_case(".git")),
-        "无效项目文件路径"
-    );
-    #[cfg(windows)]
-    ensure!(!path.contains(['\\', ':']), "无效 Windows 项目文件路径");
-    Ok(())
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Entry {
-    kind: String,
-    hash: String,
-    size: usize,
-    executable: bool,
-}
-
-impl Entry {
-    fn fingerprint(&self) -> String {
-        format!(
-            "{}:{}:{}:{}",
-            self.kind, self.hash, self.size, self.executable
-        )
-    }
-    fn value(&self) -> Value {
-        json!({"kind": self.kind, "sha256": self.hash, "size": self.size, "executable": self.executable})
-    }
-}
-
-fn read_file(root: &Path, path: &str) -> Result<(Entry, Vec<u8>)> {
-    validate_path(path)?;
-    let full = root.join(path);
-    // Check the resolved parent before opening a regular file. A leaf symlink
-    // is captured as its target text and is never followed.
-    let mut parent = full.parent().ok_or_else(|| anyhow!("无效父目录"))?;
-    while !parent.exists() {
-        parent = parent.parent().ok_or_else(|| anyhow!("无法解析父目录"))?;
-    }
-    ensure!(
-        fs::canonicalize(parent)?.starts_with(root),
-        "文件父目录链接指向项目外部"
-    );
-    let meta = match fs::symlink_metadata(&full) {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok((
-                Entry {
-                    kind: "missing".into(),
-                    hash: digest(&[]),
-                    size: 0,
-                    executable: false,
-                },
-                Vec::new(),
-            ));
-        }
-        Err(e) => return Err(e.into()),
-    };
-    let (kind, bytes) = if meta.file_type().is_symlink() {
-        let target = fs::read_link(&full)?;
-        let target = target
-            .to_str()
-            .ok_or_else(|| anyhow!("链接目标不是 UTF-8"))?;
-        ("symlink", target.as_bytes().to_vec())
-    } else {
-        ensure!(meta.is_file(), "目录、子模块或特殊文件无法捕获为文件检查点");
-        ensure!(
-            meta.len() <= FILE_CAP as u64,
-            "文件超过 4 MiB，未读取完整内容"
-        );
-        ensure!(
-            fs::canonicalize(&full)?.starts_with(root),
-            "文件链接指向项目外部"
-        );
-        let mut bytes = Vec::new();
-        fs::File::open(&full)?
-            .take(FILE_CAP as u64 + 1)
-            .read_to_end(&mut bytes)?;
-        ensure!(bytes.len() <= FILE_CAP, "文件读取期间超过 4 MiB");
-        let after = fs::symlink_metadata(&full)?;
-        ensure!(
-            after.is_file()
-                && !after.file_type().is_symlink()
-                && fs::canonicalize(&full)?.starts_with(root),
-            "读取期间文件路径发生变化"
-        );
-        ensure!(
-            meta.len() == after.len() && meta.modified()? == after.modified()?,
-            "读取期间文件内容发生变化"
-        );
-        ("file", bytes)
-    };
-    #[cfg(unix)]
-    let executable = {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    };
-    #[cfg(not(unix))]
-    let executable = false;
-    let entry = Entry {
-        kind: kind.into(),
-        hash: digest(&bytes),
-        size: bytes.len(),
-        executable,
-    };
-    Ok((entry, bytes))
 }
 
 fn parse_status(bytes: &[u8]) -> Result<Vec<Change>> {
@@ -407,13 +286,6 @@ fn all_paths(root: &Path) -> Result<Vec<String>> {
     Ok(paths.into_iter().collect())
 }
 
-fn store_dir(data: &Path, root: &Path) -> Result<PathBuf> {
-    let data = fs::canonicalize(data).context("无法解析应用数据目录")?;
-    ensure!(!data.starts_with(root), "检查点数据目录必须位于项目外部");
-    let root_text = root.to_str().ok_or_else(|| anyhow!("项目路径不是 UTF-8"))?;
-    Ok(data.join("review").join(digest(root_text.as_bytes())))
-}
-
 #[derive(Clone, Debug)]
 struct Checkpoint {
     captured: String,
@@ -519,15 +391,6 @@ fn snapshot(root: &Path, store: Option<&Path>) -> Result<BTreeMap<String, Entry>
         files.insert(path, entry);
     }
     Ok(files)
-}
-
-fn read_bounded(path: &Path, cap: usize) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    fs::File::open(path)?
-        .take(cap as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    ensure!(bytes.len() <= cap, "文件超过读取上限");
-    Ok(bytes)
 }
 
 fn save_checkpoint(data: &Path, cwd: &Path) -> Result<Checkpoint> {

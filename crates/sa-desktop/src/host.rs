@@ -886,6 +886,22 @@ impl Host {
     pub fn checkpoints(&self, ticket: i64) -> Result<Vec<Value>> {
         self.read(|q| sa_engine::checkpoints::list(q, ticket))
     }
+
+    // M2.5 calls these on the host worker, like the review/restore operations.
+    #[allow(dead_code)]
+    pub fn turn_checkpoints(&self, ticket: i64) -> Result<Vec<sa_engine::TurnCheckpoint>> {
+        self.engine.turn_checkpoints(ticket)
+    }
+
+    #[allow(dead_code)]
+    pub fn checkpoint_preview(&self, checkpoint: i64) -> Result<sa_engine::CheckpointPreview> {
+        self.engine.checkpoint_preview(checkpoint)
+    }
+
+    #[allow(dead_code)]
+    pub fn checkpoint_restore(&self, checkpoint: i64, scope: sa_engine::RestoreScope, token: &str) -> Result<sa_engine::RestoreReceipt> {
+        self.engine.checkpoint_restore(checkpoint, scope, token)
+    }
     pub fn scm_bindings(&self, ticket: i64) -> Result<Vec<Value>> {
         self.read(|q| sa_engine::scm::bindings(q, ticket))
     }
