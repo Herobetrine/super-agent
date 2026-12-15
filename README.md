@@ -1,20 +1,20 @@
 # Super Agent
 
-[English](README.en.md) | **简体中文**
+**English** | [简体中文](README.zh-CN.md)
 
-在一个 Windows 窗口里指挥 Codex、Claude Code、DeepSeek Harness 和 Antigravity。向主控提出目标，它可以自己回答，也可以分派任务、接收其他 agent 的完整回报，再继续工作。你可以在对话中补充要求、给具体任务留言或停止执行。
+Direct Codex, Claude Code, DeepSeek Harness, and Antigravity from a single Windows window. Give the lead agent a goal: it can answer on its own, or delegate tasks to other agents, receive their full reports, and keep working. You can add requirements mid-conversation, leave messages on specific tasks, or stop execution at any time.
 
-主控根据任务依赖、独立收益和调用成本决定如何分工。同一种执行端可以同时承担多个独立任务，主控也可以独自完成。每张工单同时运行的协作者默认最多 4 个，其余派工排队等待，主控不占名额；上限可在 **Token 与缓存** 中调整或设为不限制。委派层数不设上限。写入任务按目录协调：相同或嵌套目录串行，不重叠目录可以并行。还可为后续写入子任务开启独立 Git 工作区，验证后再合入。实际并发受本机资源和供应商配额影响，调用按各执行端的计费规则计算。
+The lead decides how to split work based on task dependencies, independent value, and call cost. The same executor can take on several independent tasks at once, and the lead can also work alone. Each ticket runs at most 4 collaborators concurrently by default — the rest queue, and the lead does not count against the limit; the cap can be adjusted or removed under **Token & Cache**. Delegation depth is unlimited. Write tasks are coordinated by directory: tasks targeting the same or nested directories run serially, while non-overlapping directories can run in parallel. Write subtasks can also get their own Git worktree, merged back after verification. Actual concurrency depends on local resources and provider quotas, and calls are billed under each executor's own pricing rules.
 
-主控可以在一轮里排好先后顺序（例如实现完成后再交给另一个 agent 审查），也可以让已经结束的协作者在原会话里接着修改，不必为每个环节新开任务。任务结束时用一行结论说明是完成、部分完成还是受阻，以及核对过和没有核对的事项。[协作闭环](docs/dev/collaboration-loop.md)
+The lead can sequence work within a single turn (for example, hand an implementation to another agent for review once it is done), or let a finished collaborator continue editing in its original session instead of opening a new task for every step. When a task ends, it reports a one-line conclusion — completed, partially completed, or blocked — along with what was and was not verified. See [the collaboration loop](docs/dev/collaboration-loop.md).
 
-例如，选中项目后输入「修复导入器无法处理中文文件名的问题。先写出复现步骤，修改后运行相关测试，再请另一个 agent 审查」。打开 **协作** 可看到实际参与的 agent、当前分工和回报。
+For example, select a project and enter: "Fix the importer failing on Chinese filenames. Write reproduction steps first, run the relevant tests after the fix, then have another agent review it." Open **Collaboration** to see the agents actually involved, the current division of work, and their reports.
 
-## 安装与启动
+## Installation and startup
 
-桌面端是纯 Rust 程序（egui）：同一个进程负责界面、调度 CLI、处理模型流与审批、MCP 与技能，并把完整事件写入 SQLite 工单库；它持有工单库的独占锁，退出时回收全部执行端子进程。设计与迁移记录见 [Rust 重构路线](docs/rust-port.md)。
+The desktop app is a pure Rust program (egui): a single process handles the UI, CLI scheduling, model streams and approvals, MCP and skills, and writes complete events to an SQLite ticket database. It holds an exclusive lock on the ticket database and reaps all executor child processes on exit. Design and migration notes are in [the Rust port roadmap](docs/rust-port.md).
 
-从源码构建需要 Windows、Rust stable（1.89 或更高版本）和至少一个已登录的 agent CLI。GNU 工具链需要 [llvm-mingw](https://github.com/mstorsjo/llvm-mingw/releases)，解压方式见 [构建说明](docs/rust-port.md#构建)。在 PowerShell 执行以下命令。
+Building from source requires Windows, Rust stable (1.89 or later), and at least one signed-in agent CLI. The GNU toolchain needs [llvm-mingw](https://github.com/mstorsjo/llvm-mingw/releases); see [the build notes](docs/rust-port.md#构建) for how to unpack it. Run in PowerShell:
 
 ```powershell
 git clone https://github.com/Herobetrine/super-agent.git
@@ -23,117 +23,116 @@ scripts\cargo.cmd build --release -p sa-desktop
 .\Install-Desktop.ps1
 ```
 
-双击桌面的 **Super Agent**，也可以直接运行 `target\release\super-agent.exe`。同一个工单库只能由一个工作台调度；再打开一个窗口时，新窗口自动以只读观察模式打开。重建前先关闭运行中的工作台。
+Double-click **Super Agent** on the desktop, or run `target\release\super-agent.exe` directly. A ticket database can only be scheduled by one workbench: opening a second window automatically puts it in read-only observer mode. Close the running workbench before rebuilding.
 
-升级已有安装时，先停止需要终止的工单并退出旧窗口。新版直接打开原工单库和附件目录，继续使用本机供应商配置；旧工单可以追加指令续跑。旧自动工单遵守创建时的规则。旧版 Electron/Node 与 Python/Qt 实现已移除，需要时可从 Git 历史（提交 `ea08b8a` 及之前）取回。
+To upgrade an existing installation, stop the tickets you need to end and exit the old window first. The new version opens your existing ticket database and attachments directory directly, keeps using your local provider configuration, and old tickets can be resumed with appended instructions. Old auto tickets follow the rules from when they were created. The legacy Electron/Node and Python/Qt implementations have been removed; retrieve them from Git history (commit `ea08b8a` and earlier) if needed.
 
-| Agent | 自动执行入口 | 配置和安装 |
+| Agent | Automatic execution entry | Configuration and installation |
 | --- | --- | --- |
-| Codex | 本机 Codex CLI 的 app-server | [适配说明](docs/codex.md) · [官方安装](https://developers.openai.com/codex/cli/) |
-| Claude Code | 本机 CLI 的双向 JSON 消息流 | [供应商与认证](docs/claude-antigravity.md) · [官方安装](https://code.claude.com/docs/en/setup) |
-| DeepSeek Harness | Node.js 及平台专用的上游 npm 运行时 | [版本、安装命令和配置](docs/deepseek.md) |
-| Antigravity | 本机已认证的 `agy` CLI | [供应商与认证](docs/claude-antigravity.md) · [官方安装](https://antigravity.google/docs/cli/install) |
-| ACP | 操作员配置的 ACP stdio 执行端 | [配置、权限与验证边界](docs/dev/acp.md) |
+| Codex | The local Codex CLI's app-server | [Adapter notes](docs/codex.md) · [Official install](https://developers.openai.com/codex/cli/) |
+| Claude Code | Bidirectional JSON message stream of the local CLI | [Providers & authentication](docs/claude-antigravity.md) · [Official install](https://code.claude.com/docs/en/setup) |
+| DeepSeek Harness | Node.js plus the platform-specific upstream npm runtime | [Version, install commands, configuration](docs/deepseek.md) |
+| Antigravity | The locally authenticated `agy` CLI | [Providers & authentication](docs/claude-antigravity.md) · [Official install](https://antigravity.google/docs/cli/install) |
+| ACP | An operator-configured ACP stdio executor | [Configuration, permissions, verification boundaries](docs/dev/acp.md) |
 
-在 **模型与执行端** 中为每个 agent 选择供应商、模型与目录声明支持的思考强度。模型列表支持搜索和数量显示，刷新会读取当前来源的在线目录或 CLI 模型目录，并处理分页。在线获取失败时会明确标注已保存型号。侧栏底部的 **供应商与轮换**（插头图标）和模型窗口中的 **自定义供应商** 都可添加 API 端点，保存后可返回原模型选择继续配置。
+Under **Models & Executors**, choose each agent's provider and model, and the thinking effort supported by the directory declaration. The model list supports search and shows counts; refreshing reads the current source's online catalog or the CLI's model catalog and handles pagination. If the online fetch fails, saved models are clearly marked as such. The **Providers & Rotation** item at the bottom of the sidebar (plug icon) and **Custom providers** in the model window both let you add API endpoints; after saving, you can return to the original model selection and continue configuring.
 
-## 开始工作
+## Getting started
 
-1. 点击 **新建对话**，选择项目。在输入区选主控和权限，将任务发给主控。使用临时项目时，工作台会创建独立目录。
-2. 输入 `@` 搜索项目内文件，或点击附件按钮。新会话和后续消息都支持附件及拖入项目文件，粘贴图片会保存为 PNG。发送时 Rust 保存字节快照和摘要。Codex、Claude Code 与 Antigravity 原生 Google 来源可接收原生 PNG/JPEG 图片，需要选择支持视觉的模型，每轮最多 4 张、每张 5 MiB、合计 16 MiB。后续消息带新图时更新当前附加图片集。新会话默认只读。
-3. 在 **项目面板** 查看协作任务、定向留言、计划和 Git 变更。计划保存在工单里，下一轮主控可以读取。变更页可逐文件查看暂存、未暂存和未跟踪内容，标记已审阅版本，并保存检查点与后续文件比较。每项目保留最近检查点，覆盖已跟踪文件及未被忽略的未跟踪文件，包括清洁文件。上限为 10000 个路径、单文件 4 MiB、总计 64 MiB。
-4. 左侧会话按项目归组。输入框左下角的 **＋** 打开命令面板，旁边是权限。右下角点击模型名选型，圆形按钮发送。运行时该按钮显示方块，点击停止；要继续补充要求或定向留言，按 `Enter`，`Shift+Enter` 换行。
+1. Click **New conversation** and select a project. In the input area, choose the lead and its permissions, then send the task to the lead. With a temporary project, the workbench creates a dedicated directory.
+2. Type `@` to search files in the project, or click the attachment button. New sessions and follow-up messages both support attachments and dragging project files in; pasted images are saved as PNG. On send, Rust saves a byte snapshot and digest. Codex, Claude Code, and Antigravity with native Google sources can receive native PNG/JPEG images; choose a vision-capable model. At most 4 images per turn, 5 MiB each, 16 MiB in total. A follow-up message with new images updates the current attached image set. New sessions are read-only by default.
+3. Use the **Project panel** to view collaboration tasks, directed messages, plans, and Git changes. Plans are stored in the ticket, so the lead can read them on the next turn. The Changes page lets you inspect staged, unstaged, and untracked content file by file, mark reviewed versions, save checkpoints, and compare files against them later. Each project keeps the most recent checkpoint, covering tracked files and untracked files that are not ignored, including clean files. Limits: 10,000 paths, 4 MiB per file, 64 MiB in total.
+4. Sessions in the sidebar are grouped by project. The **＋** at the bottom-left of the input box opens the command palette; permissions are next to it. Click the model name at the bottom-right to switch models; the round button sends. While running, that button shows a square — click it to stop. To add requirements or a directed message while running, press `Enter`; `Shift+Enter` inserts a newline.
 
-发送新任务时，工作台自动准备工作目录的 Git 仓库：没有仓库就初始化，并将未被现有 `.gitignore` 等规则忽略的文件保存为一次本地初始提交；空目录也会建立初始提交。已经有提交的仓库直接复用，保留分支、暂存区和未提交修改。旧工单实际续跑时也会补做检查。准备失败会在调用模型前报错。这项平台准备同样适用于只读任务，执行端权限仍保持只读；不会配置远端或推送。[详细边界](docs/dev/project-git.md)
+When you send a new task, the workbench automatically prepares a Git repository for the working directory: if there is none, it initializes one and saves every file not ignored by existing `.gitignore` rules as a local initial commit; an empty directory gets an initial commit too. A repository that already has commits is reused as-is, preserving its branches, staging area, and uncommitted changes. Resumed old tickets get the same check. If preparation fails, the error is reported before any model is called. This platform preparation also applies to read-only tasks, while executor permissions remain read-only; no remote is configured and nothing is pushed. See [the detailed boundaries](docs/dev/project-git.md).
 
-### 查看实时进展
+### Watching live progress
 
-在会话中可直接查看主控与协作者的阶段汇报、工具操作、审批和最近活动时间。点击聚合行展开逐项回执，点击 **进展记录** 翻看较早的操作。阶段汇报来自执行者，工具状态来自执行端的原生事件。缺少结束回执时界面保留未知状态。四个执行端暴露的事件粒度各不相同。
+In a session you can view the lead's and collaborators' stage reports, tool actions, approvals, and most recent activity times. Click an aggregate row to expand item-by-item receipts, and click **Progress log** to page through earlier actions. Stage reports come from the executors; tool status comes from the executors' native events. If a closing receipt is missing, the UI keeps the status as unknown. The four executors expose events at different granularities.
 
-输入框底部显示 **用量 · Token 速率 · 缓存命中率**，鼠标悬停时才展示精确数字及各任务详情。平均输出速率按可计时执行的输出 Token 除以执行耗时计算，包含工具调用和等待，排除轮次间空闲；并行任务按各自耗时加权。执行中的速率统计截至最近一次用量报告，不代表模型纯生成速度。缓存命中率为缓存读取 Token 占全部输入（含缓存）的比例，缓存写入不算命中。缺失字段显示“未报告”，无法可靠配对的历史计时不参与速率，部分统计会注明。Claude 仅统计主循环，内部子任务未计入。
+The bottom of the input box shows **Usage · Token rate · Cache hit rate**; exact figures and per-task details appear on hover. Average output rate is output tokens from timed executions divided by execution time, including tool calls and waiting, excluding idle time between turns; parallel tasks are weighted by their own durations. Rates for running tasks are computed up to the most recent usage report and do not represent pure model generation speed. Cache hit rate is cache-read tokens as a share of all input tokens (including cached input); cache writes do not count as hits. Missing fields show "Not reported"; historical timings that cannot be paired reliably are excluded from rates, and some statistics are annotated. Claude figures cover the main loop only; internal subtasks are not counted.
 
-点击侧栏底部的 **Token 与缓存**（仪表图标），可开关增量上下文、按需读取 MCP 参数、精简协作提示，并选择 Claude 缓存时长（沿用执行端、5 分钟或 1 小时）。保存后用于后续轮次，重启后保留；执行端已有的显式缓存策略仍优先。面板支持取消和恢复默认，只读观察窗口可查看已保存值。[行为与验证范围](docs/dev/token-efficiency.md)
+Click **Token & Cache** at the bottom of the sidebar (gauge icon) to toggle incremental context, on-demand reading of MCP parameters, and leaner collaboration prompts, and to choose Claude's cache duration (executor default, 5 minutes, or 1 hour). Settings apply to later turns, persist across restarts, and an executor's own explicit cache policy still takes precedence. The panel supports cancel and restore-defaults; a read-only observer window can view the saved values. See [behavior and verification scope](docs/dev/token-efficiency.md).
 
-订阅额度窗口（Codex 账户窗口、Claude 的 5 小时与每周窗口）用尽时，相关任务会等到额度重置后自动继续，不再直接判为失败。窗口用到九成且 6 小时内会重置时，新派给主控同一供应商的协作者先暂缓，为主控留出余量。窗口用量过半后，输入框底部显示额度占用，悬停可查看各窗口和重置时间。重置时间超过 6 小时（例如周额度）时任务仍会失败，结果里写明重置时间。API Key 来源、多数网关以及 DeepSeek Harness、Antigravity、ACP 不报告窗口，只能在被上游拒绝后进入等待。这是调度控制，不是 Token 硬上限。[用量调度器](docs/dev/usage-governor.md)
+When a subscription quota window (the Codex account window, Claude's 5-hour and weekly windows) is exhausted, affected tasks wait and automatically continue after the quota resets instead of failing outright. When a window is 90% used and resets within 6 hours, collaborators newly assigned to the lead's same provider are held back first, reserving headroom for the lead. Once a window passes half usage, the bottom of the input box shows quota usage; hover to see each window and its reset time. If the reset is more than 6 hours away (for example a weekly quota), the task still fails, with the reset time stated in the result. API key sources, most gateways, and DeepSeek Harness, Antigravity, and ACP do not report windows, so they can only enter the waiting state after being rejected upstream. This is scheduling control, not a hard token cap. See [the usage governor](docs/dev/usage-governor.md).
 
-主控或协作者需要你做决定时，输入框上方会出现问题卡片，可以点选项或直接输入回答。只有提问的任务暂停，其余已派出的工作继续。有待回答问题或待审批请求的会话排在侧栏顶部的 **待你处理**；没有时这个分组不显示。持续运行的主控连续三次给出相同的下一步时，平台会停下来问你，不再自动重试。
+When the lead or a collaborator needs a decision from you, a question card appears above the input box; click an option or type an answer. Only the asking task pauses — other dispatched work continues. Sessions with unanswered questions or pending approval requests are grouped at the top of the sidebar under **Needs your input**; the group is hidden when empty. If a continuously running lead proposes the same next step three times in a row, the platform stops and asks you instead of retrying automatically.
 
-在 **项目面板 → 协作 → 完成检查** 可为项目配置最多 4 条检查命令（参数数组）。写入任务或主控报告完成时，平台在该任务的执行目录运行这些命令；未通过会把输出退回原任务修复，最多两次，之后记为部分完成。对话和协作页把平台运行的检查与 agent 自己的说法分开显示。命令只能由你配置。
+Under **Project panel → Collaboration → Completion checks**, you can configure up to 4 check commands (argument arrays) per project. When a write task or the lead reports completion, the platform runs these commands in that task's execution directory; failures send the output back to the original task for fixes, at most twice, after which the task is recorded as partially completed. The conversation and collaboration pages display platform-run checks separately from the agent's own claims. Commands can only be configured by you.
 
-运行时可点击输入区上方的 **交接后暂停**，正在运行的协作者会收到在安全检查点收尾的通知，当前工作与必要的主控汇总结束后暂停后续调度；点击 **恢复调度** 才会继续，重启也不会解除暂停。另有不调用模型的本机控制接口和只读用量采样脚本，见 [工单观察与暂停](docs/dev/run-observation.md)。
+While running, you can click **Pause after handoff** above the input area: running collaborators receive a notice to wrap up at a safe checkpoint, and after the current work and any necessary lead summary finish, further scheduling pauses. Click **Resume scheduling** to continue; restarting the app does not lift the pause. There is also a local control interface that makes no model calls, plus a read-only usage sampling script — see [ticket observation and pausing](docs/dev/run-observation.md).
 
-窗口在后台时，工单结束或产生新审批会触发 Windows 系统通知。侧边工具栏的铃铛可开关通知，点击通知可回到运行中的工作台并选择对应工单。首次发送会登记本应用的 Windows 通知身份及专属开始菜单快捷方式，实际显示遵循 Windows 通知设置。
+When the window is in the background, a finished ticket or a new approval triggers a Windows system notification. The bell in the side toolbar toggles notifications; clicking one returns you to the running workbench and selects the corresponding ticket. The first notification registers the app's Windows notification identity and a dedicated Start menu shortcut; actual display follows your Windows notification settings.
 
-**项目面板 → 协作** 区分平台派工和 Claude 内部子任务。内部任务显示原生身份、执行状态及最近报告的工具。可以在不打断已有调度器时单独打开某张工单的只读进展窗口，例如 `super-agent.exe --observe --ticket 42`；将数字替换成实际工单号。观察窗口不会启动调度器或发出模型请求。
+**Project panel → Collaboration** distinguishes platform-dispatched work from Claude's internal subtasks. Internal tasks show their native identity, execution status, and most recently reported tool. You can open a read-only progress window for a single ticket without disturbing an existing scheduler, for example `super-agent.exe --observe --ticket 42` — replace the number with the actual ticket ID. An observer window never starts the scheduler or issues model requests.
 
-### MCP 与技能
+### MCP and skills
 
-工作台还支持隔离工作区验证与本地合入、PR/CI 反馈、历史会话分支、单文件检查点恢复、任务相关知识检索和本地评测。具体入口、设计来源及限制见 [社区机制吸纳](docs/dev/community-integration.md)。
+The workbench also supports isolated-workspace verification with local merge-in, PR/CI feedback, history session branching, single-file checkpoint restore, task-relevant knowledge retrieval, and local evaluation. Entry points, design sources, and limitations are in [community mechanism adoption](docs/dev/community-integration.md).
 
-从左侧打开 **MCP 与技能**。新建 stdio 服务时填写已安装的可执行程序和独立参数。连接会以当前系统用户身份启动该程序。也可选 Streamable HTTP，填写 HTTPS 服务地址（回环服务可用 HTTP）。需要 Bearer 令牌时，填写专用于该服务的 `MCP_` 环境变量名称。在启动工作台前设置该变量。
+Open **MCP & Skills** from the left. When creating a stdio service, enter an installed executable and separate arguments. The connection launches the program as the current system user. You can also choose Streamable HTTP and enter an HTTPS service address (loopback services may use HTTP). If a Bearer token is required, enter the name of an `MCP_` environment variable dedicated to that service, and set that variable before starting the workbench.
 
-点击连接以实际读取工具目录，启用并勾选所需服务。可保存为新会话默认，或为草稿单独选择。主控通过 MCP 工具回执继续工作。只读工单禁用这些外部工具，寻求审批和部分审批逐次询问，完全访问和自动模式可以调用已授权的工具。禁用服务或改变启动配置会撤销旧工单的对应绑定。HTTP OAuth 交互登录尚未接入。[MCP 标准传输](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)
+Click connect to actually read the tool catalog, then enable and check the services you need. Save them as the default for new sessions, or select them for a draft individually. The lead continues working through MCP tool receipts. Read-only tickets disable these external tools; approval-seeking and partial-approval modes ask each time; full-access and auto modes can call authorized tools. Disabling a service or changing its startup configuration revokes the corresponding bindings on old tickets. Interactive HTTP OAuth login is not yet wired up. See [MCP standard transports](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports).
 
-服务的 **适用范围** 可选全局或指定工作目录。指定目录的服务只可授予该真实目录及其子目录中的会话；其他项目不能列出或调用它，即使手动提供服务 ID 也会被拒绝。范围变更会撤销旧绑定。路径会解析符号链接，并按目录层级匹配；仓外 Git 工作区需要独立配置。
+A service's **scope** can be global or a specific working directory. A directory-scoped service can only be granted to sessions in that real directory and its subdirectories; other projects cannot list or call it, and manually supplying the service ID is rejected. Changing scope revokes old bindings. Paths resolve symlinks and match by directory hierarchy; Git worktrees outside the repository need separate configuration.
 
-在 **MCP 与技能 → 工作目录默认授权** 中选择并载入目录，再保存授权。目录默认完整覆盖全局默认，子目录优先使用最近祖先目录的配置；已有会话不会自动增加授权。切换草稿项目会重新使用目标目录的默认选择。服务范围限制的是 Super Agent 的工具可用性，不是操作系统文件沙箱；命令行工具可安装在项目内，并通过该目录专用的 MCP 入口接入，避免修改全局 PATH。每个服务最多保留 512 个工具和 1,048,576 个 UTF-16 单位的目录内容，超限会明确拒绝而不截断。
+Under **MCP & Skills → Per-directory default authorization**, select and load a directory, then save the authorization. A directory default fully overrides the global default, and subdirectories prefer the nearest ancestor directory's configuration; existing sessions do not gain authorizations automatically. Switching a draft's project re-applies the target directory's default selection. Service scope limits tool availability inside Super Agent — it is not an OS file sandbox. Command-line tools can be installed inside a project and connected through that directory's dedicated MCP entry, avoiding changes to the global PATH. Each service keeps at most 512 tools and 1,048,576 UTF-16 code units of catalog content; exceeding a limit is rejected explicitly rather than truncated.
 
-工作台读取用户和项目技能目录中的 `SKILL.md`，也可通过选择文件夹登记其他本机技能。先预览说明，再为草稿或新会话默认授权。创建工单时保存所选技能的正文、来源路径和摘要。取消登记保留磁盘文件。[Agent Skills 格式](https://agentskills.io/specification)
+The workbench reads `SKILL.md` files from user and project skill directories, and you can register other local skills by choosing a folder. Preview the description first, then authorize for a draft or as the new-session default. When a ticket is created, the selected skills' body text, source paths, and digests are saved with it. Unregistering keeps the files on disk. See [the Agent Skills format](https://agentskills.io/specification).
 
-### 会话权限与自动目标
+### Session permissions and automatic goals
 
-![Super Agent 工作台：会话列表、对话与项目面板的协作页](docs/images/workbench.png)
+![The Super Agent workbench: session list, conversation, and the Project panel's Collaboration page](docs/images/workbench.png)
 
-新对话默认只读。需要你决定的动作出现在窗口顶部的 **待审批** 中，可检查工单、执行者和请求内容后批准或拒绝。
+New conversations are read-only by default. Actions that need your decision appear under **Pending approval** at the top of the window; you can inspect the ticket, the executor, and the request content before approving or rejecting.
 
-在模型窗口打开 **交给主控选择协作者模型和思考强度** 后，主控可按任务从获准来源的目录中选择协作者模型和强度，并可收紧子任务权限。手动选定的协作者配置用于回退。关闭后，后续派工继承手动配置。主控自身始终使用你指定的模型。此策略可保存为新会话默认、仅用于当前草稿，或在已有工单中切换；已有工单的变更从后续派工生效。
+With **Let the lead choose collaborator models and thinking effort** enabled in the model window, the lead can pick collaborator models and effort from the catalogs of authorized sources for each task, and can tighten subtask permissions. Manually selected collaborator configurations serve as the fallback. With it disabled, later dispatches inherit the manual configuration. The lead itself always uses the model you specified. This policy can be saved as the new-session default, applied to the current draft only, or switched within an existing ticket; changes to an existing ticket take effect from the next dispatch.
 
-展开 **协作** 并选中任务，可以核对本次使用的模型、思考强度和权限。主控的选择范围由工单授权的供应商、执行端及权限上限约束。已接受的任务沿用原路由与会话。子任务继续派工时仍继承自己的权限上限。工单级权限档位在创建后锁定，需要不同档位时请新建对话。
+Expand **Collaboration** and select a task to verify the model, thinking effort, and permissions used this time. The lead's choices are bounded by the ticket's authorized providers, executors, and permission ceiling. Accepted tasks keep their original routing and session. When a subtask delegates further, it still inherits its own permission ceiling. A ticket's permission tier is locked at creation; create a new conversation if you need a different tier.
 
-| 模式 | 行为 |
+| Mode | Behavior |
 | --- | --- |
-| 只读 | 用于问答、审查和旧工单复验。受限执行器禁用写入。 |
-| `ask` | 需要批准的执行请求进入待处理状态。Codex 可以发出原生审批，DeepSeek 的写入轮次需要先获准。 |
-| `partial` | 允许受支持执行器在项目工作区内写入。Codex 需要提升权限时仍可请求审批。Claude Code 和 Antigravity 在此档维持只读。 |
-| `full` | 执行器以当前系统用户的广泛权限无人值守运行，可访问项目外文件并执行命令。 |
-| `auto` | 具有 `full` 的高权限，主控还可跨轮持续推进当前目标。 |
+| Read-only | For Q&A, review, and re-verification of old tickets. Restricted executors disable writes. |
+| `ask` | Execution requests that need approval enter a pending state. Codex can issue native approvals; DeepSeek write turns need approval first. |
+| `partial` | Supported executors may write inside the project workspace. Codex can still request approval when it needs elevated permissions. Claude Code and Antigravity stay read-only in this tier. |
+| `full` | Executors run unattended with the current system user's broad permissions; they can access files outside the project and run commands. |
+| `auto` | Has `full`'s high privileges, and the lead can also keep advancing the current goal across turns. |
 
-**完全访问和自动模式均为高风险授权。** Agent 可以用当前系统用户的权限读取凭据、运行命令、改变项目外的文件，或把数据发送给模型和网络服务。在本次会话明确确认后授权才生效；新对话恢复为只读。
+**Full-access and auto modes are high-risk authorizations.** An agent can use the current system user's permissions to read credentials, run commands, change files outside the project, or send data to model and network services. Authorization takes effect only after explicit confirmation in the session; new conversations revert to read-only.
 
-### 持续自动运行
+### Continuous automatic running
 
-新建的 `auto` 工单完成一个阶段后，会总结经验并搜寻下一步。主控可根据已验证的项目状态提出具体目标、证据和行动，继续下一轮。遇到阶段性阻塞时也会考虑替代路径。主控通过 `SA_LEARN` 保存经验；通过 `SA_EXHAUSTED` 提交结论、已核查事项和替代方案，才可按持续运行协议结束工单。旧版自动工单保留原有的阶段结束规则和 64 轮限制。
+After an `auto` ticket completes a stage, it summarizes what it learned and searches for a next step. The lead can propose concrete goals, evidence, and actions based on the verified project state, then continue into the next round. When it hits a stage-level blocker, it also considers alternative paths. The lead saves lessons via `SA_LEARN`; it can only end a ticket under the continuous-running protocol by submitting, via `SA_EXHAUSTED`, its conclusion, what it checked, and the alternatives. Legacy auto tickets keep their original stage-end rules and 64-round limit.
 
-窗口顶部的**自动运行**栏显示执行阶段或“正在搜寻下一步”、当前目标、最近经验以及退避等待。你可以追加指令调整工作方向。要终止后续调度，点击输入框右侧的方形 **停止** 键，也可以给主控单独发送“停止”。已停止的持续工单在刷新或重开后保持停止状态；输入新的工作指令，点击 **恢复并发送** 并确认，才会继续。
+The **Auto run** bar at the top of the window shows the execution stage or "searching for a next step", the current goal, the most recent lesson, and backoff waits. You can append instructions to steer the work. To end further scheduling, click the square **Stop** button to the right of the input box, or send the lead a standalone "stop". A stopped continuous ticket stays stopped after refresh or reopening; to resume, enter a new work instruction, click **Resume and send**, and confirm.
 
-界面按游标获取近期活动并限制单次预览大小。较早的任务、原生工具结果和完整模型输出保存在本地账本，可用会话菜单导出。
+The UI fetches recent activity by cursor and limits the size of each preview. Earlier tasks, native tool results, and complete model outputs are kept in the local ledger and can be exported from the session menu.
 
-**持续费用。** 搜寻新目标、核查路径、自动重试以及重启后的恢复检查，都可能产生新的模型请求。已完成阶段和暂时没有新成果时也可能继续计费。关闭窗口会中断本机执行，重开后未停止的自动工单可能继续；需要结束运行时，请先停止工单。已产生的费用和文件变更保留。
+**Ongoing costs.** Searching for new goals, checking paths, automatic retries, and post-restart recovery checks can all generate new model requests. Billing can continue even after a stage completes or when there is temporarily no new output. Closing the window interrupts local execution; after reopening, an unstopped auto ticket may continue — stop the ticket first if you need the run to end. Incurred charges and file changes are kept.
 
-**免责声明。** 授权前的确认框会说明数据丢失、信息外传和模型费用风险。软件按 GPLv3 以原样提供，在适用法律允许的范围内不提供担保。系统账户、供应商和外部工具的权限仍然生效。
+**Disclaimer.** The confirmation dialog before authorization explains the risks of data loss, information disclosure, and model charges. The software is provided as-is under GPLv3, without warranty to the extent permitted by applicable law. The permissions of system accounts, providers, and external tools remain in effect.
 
-## 消息完整性与本地数据
+## Message integrity and local data
 
-- SQLite 保存派工、回报、定向信件、任务状态及可导出的原生事件。完整终稿按收到的字符串写入，包括换行。界面可折叠控制消息并缩短过长的预览。
-- 一个 `SA_SEND` 可附带最多 16 个项目相对路径，文件合计不超过 64 MiB。平台按 SHA-256 保存交付时的字节快照，后续项目修改不影响该份快照。
-- 轮内接收取决于执行器。Codex 的活动轮次可使用原生 steering，其余信件按对应执行器的回执或后续轮次投递。模型的上下文窗口和上游事件可见性仍由相应服务决定。
-- 默认工单库位于 `%USERPROFILE%\.local\share\superagent\control-room`，可用 `SUPERAGENT_DATA` 指定独立目录。关闭窗口后可备份整个目录，包括数据库和附件对象。会话、文件内容、工具输出和端点配置可能是私有数据；复现实验时可以只分享经过检查的最小样例。
+- SQLite stores dispatches, reports, directed letters, task states, and exportable native events. Final drafts are written exactly as received, including newlines. The UI can collapse control messages and shorten over-long previews.
+- A single `SA_SEND` can attach up to 16 project-relative paths, with files totaling at most 64 MiB. The platform saves a byte snapshot of each file as delivered, keyed by SHA-256; later project edits do not affect that snapshot.
+- In-turn delivery depends on the executor. Codex's active turns can use native steering; other letters are delivered per the corresponding executor's receipts or in later turns. The model's context window and upstream event visibility are still determined by the respective services.
+- The default ticket database lives in `%USERPROFILE%\.local\share\superagent\control-room`; set `SUPERAGENT_DATA` to use a separate directory. After closing the window you can back up the whole directory, including the database and attachment objects. Sessions, file contents, tool outputs, and endpoint configurations may be private data; when reproducing experiments, share only the smallest reviewed sample.
 
-## 测试与设计来源
+## Testing and design sources
 
-后续架构与实施阶段见[长期架构演进设计](docs/architecture-evolution.md)：围绕需求验收、完整用量、调度、上下文、验证复用和恢复能力逐步完善。该文档为设计提案，明确区分当前能力、计划工作和验收条件。
+The long-term architecture and implementation phases are in [the long-term architecture evolution design](docs/architecture-evolution.md): requirements acceptance, complete usage accounting, scheduling, context, verification reuse, and recovery, improved step by step. That document is a design proposal and clearly distinguishes current capabilities, planned work, and acceptance conditions.
 
-在协作页可以修订需求、捕获交付文件，并为具体需求采用项目完成检查。在快照副本上运行后，可查看命令、退出码、输入版本和输出。启用快照交付核验可汇总全部必需标准，并查看当前项目是否已变，或还缺哪项验证。操作员可以接受具体核验回执对应的交付。接受部分交付时仍会列出未满足项。[需求证据](docs/dev/delivery-evidence.md) · [行为检查与接受记录](docs/dev/delivery-behavior.md) · [可选交付门](docs/dev/delivery-gate.md)
+On the Collaboration page you can revise requirements, capture delivered files, and apply project completion checks to specific requirements. After running on a snapshot copy, you can view the commands, exit codes, input versions, and outputs. Enabling snapshot delivery verification aggregates all required criteria and shows whether the current project has changed, or which verification is still missing. An operator can accept a delivery against specific verification receipts; accepting a partial delivery still lists the unmet items. See [requirements evidence](docs/dev/delivery-evidence.md) · [behavior checks and acceptance records](docs/dev/delivery-behavior.md) · [optional delivery gates](docs/dev/delivery-gate.md).
 
-运行调度器、执行端、扩展和桌面测试（桌面测试通过无障碍树驱动真实窗口）。真实执行器联测需使用本机模型配额，开关与记录见 [Rust 重构路线](docs/rust-port.md#验证记录2026-11-05)。[验证方法](docs/verification.md)
+Run the scheduler, executor, extension, and desktop tests (desktop tests drive a real window through the accessibility tree). Live-executor integration tests consume your local model quota; switches and records are in [the Rust port roadmap](docs/rust-port.md#验证记录2026-11-05). See [verification methods](docs/verification.md).
 
 ```powershell
 scripts\cargo.cmd test --workspace
 ```
 
+Local coordination, independent workers, and persistent messaging were informed by DeepSeek's Super-agent prototype. The permission design also drew on OpenHands' confirmation policy and OpenCode's request/allow/deny rules. [DeepSeek prototype](https://github.com/deepseek-ai/dsh-superagent-prototype/tree/6337fc823ce20251c8de8085948165c81aaa701e) · [OpenHands confirmation policy](https://github.com/OpenHands/software-agent-sdk/blob/main/openhands-sdk/openhands/sdk/security/confirmation_policy.py) · [OpenCode permission rules](https://opencode.ai/docs/permissions/)
 
-本地统筹、独立 worker 和持久化消息参考了 DeepSeek 的 Super-agent 原型。权限设计也参考了 OpenHands 的确认策略及 OpenCode 的请求、允许、拒绝规则。[DeepSeek 原型](https://github.com/deepseek-ai/dsh-superagent-prototype/tree/6337fc823ce20251c8de8085948165c81aaa701e) · [OpenHands 确认策略](https://github.com/OpenHands/software-agent-sdk/blob/main/openhands-sdk/openhands/sdk/security/confirmation_policy.py) · [OpenCode 权限规则](https://opencode.ai/docs/permissions/)
+## License
 
-## 许可证
-
-本项目按 **GPL-3.0-only** 发布。第三方依赖和单独安装的 CLI 适用各自条款。[许可证全文](LICENSE) · [依赖与第三方说明](docs/licenses.md)
+This project is released under **GPL-3.0-only**. Third-party dependencies and separately installed CLIs are under their own terms. [Full license text](LICENSE) · [Dependency and third-party notes](docs/licenses.md)
